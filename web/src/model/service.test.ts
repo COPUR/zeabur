@@ -6,6 +6,7 @@ import {
   serviceTitle,
   canonicalKind,
   domainsOf,
+  sitesOf,
   envSecretsOf,
   failedBefore,
   imageParts,
@@ -69,6 +70,30 @@ describe("a service's domains", () => {
     const api = service("api", { endpointNames: ["api"], routeNames: ["public"] })
     expect(domainsOf(network, api).map((d) => [d.host, d.https])).toStrictEqual([
       ["api.example.com", true],
+    ])
+  })
+})
+
+describe("the domain to open first", () => {
+  test("is one that shows the service, before a redirect and a wildcard", () => {
+    const rules = ["*.example.com", "www.example.com", "example.com"].map((host) =>
+      routeRule({ service: "web", host }),
+    )
+    const network: Network = {
+      endpoints: [],
+      routes: [
+        route({
+          name: "web",
+          rules,
+          redirects: [{ host: "www.example.com", middleware: "to-apex" }],
+        }),
+      ],
+    }
+    const web = service("web", { endpointNames: ["web"], routeNames: ["web"] })
+    expect(sitesOf(network, web).map((d) => d.host)).toStrictEqual([
+      "example.com",
+      "www.example.com",
+      "*.example.com",
     ])
   })
 })
@@ -139,25 +164,25 @@ describe("the service of a pod", () => {
 })
 
 describe("a replica's last restart", () => {
-  const stopped = (name: string, exitCode: number, finishedAt: string, reason = "Error") => ({
+  const stopped = (name: string, exitCode: number, finishedAt: string, outOfMemory = false) => ({
     name,
     ready: true,
     restarts: 1,
-    lastTermination: { exitCode, reason, finishedAt },
+    lastTermination: { exitCode, outOfMemory, finishedAt },
   })
 
   test("is the latest stop of its containers, a clean one too", () => {
     const replica = pod({
       name: "web-0",
       containerStatuses: [
-        stopped("app", 137, "2026-11-29T08:00:00Z", "OOMKilled"),
-        stopped("sidecar", 0, "2026-11-29T09:00:00Z", "Completed"),
+        stopped("app", 137, "2026-11-29T08:00:00Z", true),
+        stopped("sidecar", 0, "2026-11-29T09:00:00Z"),
       ],
     })
     expect(lastStop(replica)).toEqual({
       container: "sidecar",
       code: 0,
-      reason: "Completed",
+      outOfMemory: false,
       finished: "2026-11-29T09:00:00Z",
     })
     expect(lastStop(pod({ name: "web-1" }))).toBeUndefined()

@@ -28,6 +28,7 @@ use zeabur_catalog::templates::{
 use zeabur_catalog::{Catalog, Encoding, RenderError, RenderOptions, Rendered, Template};
 use zeabur_core::problem::{Kind, Problem, ProblemAt};
 use zeabur_graph::fields::{Fields, FieldsError, Step};
+use zeabur_graph::manifest::read_options;
 use zeabur_kube::k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::{ManagedFieldsEntry, ObjectMeta};
 use zeabur_model::kernel::names::ANNOTATION_DISPLAY_NAME;
@@ -467,7 +468,10 @@ pub(crate) struct DeployedTemplates {
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DeployedTemplate {
-    /// Current release revision, when the project keeps release records.
+    /// Revision on the workload, preferring the template's main workload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_revision: Option<u32>,
+    /// Active revision in the release index, used for upgrades and restores.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release_revision: Option<u32>,
     /// The release records cannot be read, so the template cannot be upgraded here.
@@ -565,7 +569,8 @@ fn edit(
                     Problem::new(Kind::Invalid, format!("{key}: {message}")),
                 )
             };
-            let input: Value = serde_saphyr::from_str(&yaml).map_err(|e| invalid(e.to_string()))?;
+            let input: Value = serde_saphyr::from_str_with_options(&yaml, read_options())
+                .map_err(|e| invalid(e.to_string()))?;
             let (comparison, mut edited) = compose(object, input).map_err(invalid)?;
             if !same_identity(object, &edited) {
                 return Err(invalid(
@@ -839,15 +844,16 @@ pub(crate) async fn deployed(
         let mut inputs: BTreeMap<String, String> = annotation(INPUTS_ANNOTATION)
             .and_then(|i| serde_json::from_str(i).ok())
             .unwrap_or_default();
-        items
+        let revision = annotation(super::writes::release_store::REV).and_then(|s| s.parse().ok());
+        let item = items
             .entry((template.clone(), instance.clone()))
             .or_insert_with(|| {
                 let offered = catalog.template(template).ok();
                 DeployedTemplate {
                     sign_in: offered.as_ref().and_then(|t| sign_in(t, &inputs)),
                     main: offered.and_then(|t| t.main),
-                    release_revision: annotation(super::writes::release_store::REV)
-                        .and_then(|s| s.parse().ok()),
+                    workload_revision: revision,
+                    release_revision: None,
                     release_history: Vec::new(),
                     release_unreadable: false,
                     template: template.clone(),
@@ -857,10 +863,17 @@ pub(crate) async fn deployed(
                     inputs,
                 }
             });
+        if item
+            .main
+            .as_ref()
+            .is_some_and(|main| main.kind == workload.kind() && main.name == workload.name())
+        {
+            item.workload_revision = revision;
+        }
     }
     for item in items
         .values_mut()
-        .filter(|item| item.release_revision.is_some())
+        .filter(|item| item.workload_revision.is_some())
     {
         let id = zeabur_release::Identity {
             template: item.template.clone(),
@@ -877,7 +890,7 @@ pub(crate) async fn deployed(
         item.release_history = index
             .history
             .into_keys()
-            .filter(|n| *n != index.active)
+            .filter(|n| *n != index.active && Some(*n) != item.workload_revision)
             .rev()
             .collect();
     }
@@ -1215,7 +1228,7 @@ mod tests {
             .objects
             .into_iter()
             .map(|o| {
-                let zeabur_plan::Write::Create { body } = o.write else {
+                let zeabur_plan::Write::Create { body, .. } = o.write else {
                     panic!("not a create: {:?}", o.target);
                 };
                 (key(&body), body)

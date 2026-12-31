@@ -23,6 +23,7 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub(crate) struct InProcess {
     router: Router,
+    language: Option<zeabur_api::page::Lang>,
 }
 
 impl InProcess {
@@ -43,15 +44,22 @@ impl InProcess {
             Arc::new(SingleCluster(Arc::new(cluster))),
             zeabur_api::Options {
                 settings,
-                gateway_route: zeabur_api::cluster::s3::Route::PortForward,
-                ..zeabur_api::Options::default()
+                ..zeabur_api::Options::local()
             },
         ))
     }
 
     /// `router` as the API; tests pass one over an in-memory cluster.
     pub(crate) const fn new(router: Router) -> Self {
-        Self { router }
+        Self {
+            router,
+            language: None,
+        }
+    }
+
+    pub(crate) const fn with_language(mut self, language: zeabur_api::page::Lang) -> Self {
+        self.language = Some(language);
+        self
     }
 
     /// `GET` `path_and_query`: the answer as `T`, or the problem the API answered with.
@@ -80,18 +88,16 @@ impl InProcess {
         .await
     }
 
-    /// `POST` `bytes` to `path_and_query` as `content_type`.
-    pub(crate) async fn post_bytes<T: DeserializeOwned>(
+    /// `PUT` `bytes` to `path_and_query`.
+    pub(crate) async fn put_bytes<T: DeserializeOwned>(
         &self,
         path_and_query: &str,
-        content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<T, Box<Problem>> {
-        let length = bytes.len();
         self.send(
-            Method::POST,
+            Method::PUT,
             path_and_query,
-            Some((content_type, length)),
+            Some(("application/octet-stream", bytes.len())),
             Body::from(bytes),
         )
         .await
@@ -105,6 +111,9 @@ impl InProcess {
         body: Body,
     ) -> Result<T, Box<Problem>> {
         let mut request = Request::builder().method(method).uri(path_and_query);
+        if let Some(language) = self.language {
+            request = request.header("accept-language", language.code());
+        }
         if let Some((content_type, length)) = content {
             request = request
                 .header("content-type", content_type)

@@ -7,6 +7,7 @@ use crate::attribution::Attribution;
 use crate::is_false;
 use crate::kernel::quantity::{self, ResourceList};
 use crate::source::{ObjectRef, ObjectReference, Source};
+use crate::start_command::StartCommand;
 
 /// One container of a workload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +22,9 @@ pub struct Container {
     /// An init container (including a restartable "sidecar").
     #[serde(default, skip_serializing_if = "is_false")]
     pub init: bool,
+    /// What it runs; absent when it runs its image's own command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_command: Option<StartCommand>,
     /// The `env` entries, in order.
     pub env: Vec<EnvVar>,
     /// The `envFrom` imports, in order.
@@ -97,24 +101,30 @@ pub struct ProbeSummary {
     /// The path (HTTP).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The command and its arguments (exec). No shell reads them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Seconds between checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_seconds: Option<i32>,
+    /// Failures in a row before the probe has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<i32>,
 }
 
-/// A probe's handler.
+/// A probe's handler, by its field in a Kubernetes `Probe`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "openapi", schema(as = ContainerProbeHandler))]
+#[serde(rename_all = "camelCase")]
 pub enum ProbeHandler {
-    /// `httpGet`.
-    #[serde(rename = "HTTP")]
-    Http,
-    /// `tcpSocket`.
-    #[serde(rename = "TCP")]
-    Tcp,
-    /// `grpc`.
-    #[serde(rename = "gRPC")]
+    /// An HTTP `GET`.
+    HttpGet,
+    /// A TCP connection.
+    TcpSocket,
+    /// A gRPC health check.
     Grpc,
-    /// `exec`.
-    #[serde(rename = "exec")]
+    /// A command in the container.
     Exec,
 }
 
@@ -232,6 +242,9 @@ pub enum MountCategory {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Mount {
+    /// A file kept in Files. True when a replica had a file here before the mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_original: Option<bool>,
     /// The volume's name in the pod spec.
     pub name: String,
     /// Where it is mounted.

@@ -5,7 +5,7 @@ description: Delete a project's namespace and everything in it. Check which data
 
 A project is a Kubernetes namespace. At the bottom of a project's **Settings**, click **Delete** in the **Delete project** row. Zeabur OSS deletes that namespace and everything in it: services, databases, volumes, settings, and secrets, as `kubectl delete namespace` does. Deletion can't be undone; only a backup brings the project back.
 
-To stop showing a namespace in Zeabur OSS without deleting anything, use **Remove from Zeabur** in the same place. It removes the project label only.
+To stop showing a namespace as a project without deleting anything, use **Remove from Zeabur OSS** in the same place. It removes the project label only.
 
 ## Before you start
 
@@ -73,7 +73,7 @@ You can close the page. During deletion, the project list shows **Deleting…**,
 
 A namespace waits until every object in it has had its finalizers removed. The controller that added a finalizer removes it after cleanup. If that controller isn't running, the object stays.
 
-After five minutes, the project page lists the objects that still have finalizers. To see what each one waits for, inspect the namespace and the object. For a project `shop`:
+Once the deletion waits for finalizers, the project page lists the objects that still have them. To see what each one waits for, inspect the namespace and the object. For a project `shop`:
 
 ```sh
 kubectl get namespace shop -o yaml
@@ -110,17 +110,15 @@ kubectl patch clusters.postgresql.cnpg.io orders -n shop --type merge -p '{"meta
 
 ## Create a project again with the same name
 
-If another team will use the name of a project you deleted, wait 70 minutes first.
-
-The registry token that Zeabur Builder uses to push images identifies the repository by the project name, not by the namespace UID. After a project is deleted and a project with the same name is created, a token issued for the old project can still push to the new project's repository until it expires. A build token lasts at most 70 minutes (the default build deadline of 60 minutes plus 10 minutes), and a token for uploading a source archive lasts 15 minutes. You don't need to wait if you're deleting and recreating your own project.
-
-Log and usage history are also kept by project name. In a new project with the same name, **Logs** and **Usage** show the deleted project's history until the log and usage storage drops it at the end of its retention period. To keep another team from seeing that history, ask a cluster administrator to delete it from that storage first.
+If another team will use the name of a project you deleted, wait 70 minutes first. A build token of the old project is valid for up to 70 minutes, and until then it can push to the image repository of the new project with the same name. You don't need to wait if you're recreating your own project.
 
 ## Restore a project from a backup
 
 In **Cluster** → **Backups**, the **Projects** table lists the deleted project while it still has backups. Click **Restore** on its row. See [Back up and restore a cluster](../cluster/backups.mdx#restore-from-a-backup) for the steps.
 
-Databases' and volumes' own S3 backups also remain. In a new project, you can [restore as a new database](../deploy/databases.mdx#restore-to-a-new-database-and-switch-services) or [restore files from a backup](./volumes.mdx#restore-files-from-a-backup).
+**Logs** and **Usage** of the restored project start when you restore it. For anything earlier, ask a cluster administrator to query the log and metrics stores.
+
+Databases' and volumes' own S3 backups also remain. While the project still has the original database or volume, you can [restore as a new database](../deploy/databases.mdx#restore-to-a-new-database-and-switch-services) or [restore files from a backup](./volumes.mdx#restore-files-from-a-backup).
 
 ## Do the same with kubectl
 

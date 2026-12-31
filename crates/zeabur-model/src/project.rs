@@ -108,6 +108,29 @@ pub struct Connection {
     pub evidence: Vec<ConnectionEvidence>,
 }
 
+/// A service that uses a database or an object store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Reader {
+    /// The service.
+    pub workload: WorkloadRef,
+    /// The variables it uses it with, by container. Empty when it loads a whole Secret, through
+    /// `envFrom` or a volume, and no variable of its own names the store.
+    pub parts: Vec<ReaderPart>,
+}
+
+/// The variables of a container that belong to its connection to a database or an object store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderPart {
+    /// The container.
+    pub container: String,
+    /// The variables, in the order of the container.
+    pub variables: Vec<String>,
+}
+
 /// Why a [`Connection`] is drawn.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -175,6 +198,32 @@ fn by_name<'a, T>(list: &'a [T], name: &str, key: impl Fn(&T) -> &String) -> Opt
         .and_then(|index| list.get(index))
 }
 
+/// Builds that push to one container's repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct BuildSourceMatch {
+    /// All the candidates by name, including the selected one.
+    pub candidates: Vec<String>,
+    /// Absent when the person still needs to choose.
+    pub build: Option<String>,
+    /// Why this Build was selected.
+    pub reason: Option<BuildMatchReason>,
+}
+
+/// What identifies a container's Build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum BuildMatchReason {
+    /// The person chose it.
+    Choice,
+    /// Only this Build made the image.
+    Digest,
+    /// Only this Build pushes to the repository.
+    Repository,
+}
+
 /// A workload and what it uses: what people think of as "a service".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -197,6 +246,12 @@ pub struct Service {
     pub pods: Vec<crate::PodSummary>,
     /// Its regular containers, then its init containers.
     pub containers: Vec<Container>,
+    /// The names of the Secrets its pods pull images with (`imagePullSecrets`), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_pull_secrets: Vec<String>,
+    /// Builds by container name. A container without a match is absent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub build_sources: BTreeMap<String, BuildSourceMatch>,
     /// The names of the Kubernetes Services selecting its pods, sorted by name; each is in
     /// the document's `endpoints`.
     pub endpoint_names: Vec<String>,
@@ -470,12 +525,14 @@ mod tests {
             },
             pods: Vec::new(),
             containers: Vec::new(),
+            image_pull_secrets: Vec::new(),
             endpoint_names: Vec::new(),
             route_names: Vec::new(),
             data_store: None,
             display_name: None,
             app_name: None,
             config_reload: None,
+            build_sources: BTreeMap::new(),
             image_updates: None,
             run_as: None,
             pod_security: None,

@@ -103,14 +103,15 @@ pub(crate) async fn list(
 ) -> Result<Json<ClusterDisks>, ApiError> {
     let cluster = cluster.as_ref();
     let resource = ResourceRef::of::<StorageClass>();
-    let view = |class: StorageClass| storage::view(&class);
-    let read_classes = read(cluster, &resource, None, view).await;
-    let classes = storage::default_first(read_classes.items);
+    let read_classes = read(cluster, &resource, None, std::convert::identity).await;
+    let known = &read_classes.items;
+    let local = super::components::local_path_drivers(&state, known).await;
+    let classes = storage::views(known, &local);
 
     let resource = ResourceRef::of::<PersistentVolumeClaim>();
     let keep = |claim: PersistentVolumeClaim| {
         let namespace = claim.metadata.namespace.as_deref().unwrap_or_default();
-        Claim::of(storage::claim(namespace, &claim, &classes), &claim)
+        Claim::of(storage::claim(namespace, &claim, known, &local), &claim)
     };
     let mut claims = match cluster
         .list_reduced(&resource, None, WIDE_LIMIT, keep)
@@ -135,13 +136,12 @@ pub(crate) async fn list(
         .items
         .sort_by(|a, b| (&a.namespace, a.name()).cmp(&(&b.namespace, b.name())));
 
-    let query = disks::volume_query(None);
     let resource = ResourceRef::of::<Namespace>();
     let (mut users, namespaces, (volumes, unplaced), asked) = futures_util::join!(
         Users::read(cluster),
         read(cluster, &resource, None, Place::of),
         volumes(cluster),
-        disks::ask(cluster, &state, &query),
+        disks::ask(cluster, &state, disks::Disks::Volumes(None)),
     );
     // Without the namespaces, each one may be a project.
     let unnamed = namespaces.error.is_some();
@@ -157,7 +157,9 @@ pub(crate) async fn list(
     let mounted = users.mounted();
     for claim in &mut claims.items {
         let found = mounted.contains(&(claim.namespace.as_str(), claim.name()));
-        claim.storage.mounted = (found || users.pods_known).then_some(found);
+        claim
+            .storage
+            .set_mounted((found || users.pods_known).then_some(found));
         let volume = claim.storage.volume.as_ref();
         if let Some(volume) = volume.and_then(|name| volumes.get(name)) {
             claim.storage.pinned = Some(volume.pinned);

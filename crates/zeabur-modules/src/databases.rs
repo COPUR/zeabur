@@ -16,10 +16,14 @@
 //! may not read Secrets, and the host, port, database and user are not secret. The Secret that
 //! holds the password is named, so the interface can reveal it as the person when asked.
 
+use std::collections::BTreeMap;
+
 use k8s_openapi::api::batch::v1::{Job, JobCondition};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use k8s_openapi::jiff::Timestamp;
+use kube::Resource;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 #[expect(
@@ -29,12 +33,18 @@ use utoipa::ToSchema;
 use zeabur_kube::DynamicObject;
 use zeabur_model::adapters::Conventions;
 pub(crate) use zeabur_model::adapters::images::tag;
+use zeabur_model::kernel::names::LABEL_DATABASE;
 use zeabur_model::kernel::quantity::bytes;
-use zeabur_model::readiness::{Condition, Readiness};
+use zeabur_model::readiness::{self, Condition, Readiness, Reason};
 use zeabur_model::{Provenance, ServiceStatus, Status, StatusWord};
+use zeabur_plan::ResourceRef;
 
-use crate::backups::{Findings, Location, Outcome, Run, Schedule, Target, TargetKind, Unread};
+use crate::backups::{Location, Outcome, Recorded, Run, Schedule, Target, TargetKind};
+use crate::changes::{Edit, NoChange, edit_spec};
+use crate::database_backups::BackupChanges;
+use crate::database_restore::Restore;
 use crate::database_standing::{Abilities, Standing};
+use crate::merge_patch::{diff, object, spec_of};
 use crate::{Module, Read};
 
 #[expect(
@@ -144,6 +154,41 @@ pub struct DatabaseProvider {
     ///
     /// [cnpg-restart]: https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.1/internal/cmd/plugin/restart/restart.go
     pub restart: bool,
+    /// The changes to its databases' backups; none when Zeabur does not back them up.
+    pub backups: Option<BackupChanges>,
+    /// Makes a new database from a backup of one of its databases, or from a time.
+    pub restore: Option<Restore>,
+    /// Gives a database another shape.
+    pub resize: Option<Resize>,
+    /// The server image Zeabur upgrades; none when the operator chooses it.
+    pub server: Option<ServerImage>,
+}
+
+/// The server image of an operator's databases, which follows the catalog's.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerImage {
+    /// The catalog template whose image it follows.
+    pub template: &'static str,
+    /// The image that a database's object runs.
+    pub of: fn(&StoredJson) -> Option<String>,
+    /// Gives a database an image.
+    pub set: fn(&Database, &str) -> Edit,
+}
+
+/// The edit that gives a database a shape; none when it has it.
+pub type Resize = fn(&Database, Shape<'_>) -> Edit;
+
+/// What a database is resized to.
+#[derive(Debug)]
+pub struct Shape<'a> {
+    /// How many members it runs.
+    pub members: i64,
+    /// What each member asks for and may use, as a container's `resources`; none leaves it.
+    pub resources: Option<StoredJson>,
+    /// The limits in `resources`.
+    pub limits: Option<&'a BTreeMap<String, String>>,
+    /// Each member's storage.
+    pub storage: &'a str,
 }
 
 /// `v1` `Secret`, in the project's namespace.
@@ -205,6 +250,19 @@ pub static PROVIDERS: [DatabaseProvider; 6] = [
         },
         unmanaged: false,
         restart: true,
+        backups: Some(BackupChanges {
+            set_up: crate::cloudnative_pg::writes::set_up_backups,
+            stop: crate::cloudnative_pg::writes::stop_backups,
+            now: Some(crate::cloudnative_pg::writes::back_up_now),
+            record: Some(crate::cloudnative_pg::BACKUPS),
+        }),
+        restore: Some(crate::cloudnative_pg::writes::restored),
+        resize: Some(|database, s| {
+            database.edit(|spec| {
+                crate::cloudnative_pg::writes::reshape(spec, s.members, s.resources, s.storage);
+            })
+        }),
+        server: None,
     },
     DatabaseProvider {
         module: &crate::percona_mongodb::MODULE,
@@ -220,6 +278,29 @@ pub static PROVIDERS: [DatabaseProvider; 6] = [
         },
         unmanaged: false,
         restart: false,
+        backups: Some(BackupChanges {
+            set_up: crate::percona_mongodb::writes::set_up_backups,
+            stop: crate::percona_mongodb::writes::stop_backups,
+            now: Some(crate::percona_mongodb::writes::back_up_now),
+            record: None,
+        }),
+        restore: Some(crate::percona_mongodb::writes::restored),
+        resize: Some(|database, s| {
+            database.edit(|spec| {
+                crate::percona_mongodb::writes::reshape(
+                    spec,
+                    s.members,
+                    s.resources,
+                    s.storage,
+                    database.storage.as_deref(),
+                );
+            })
+        }),
+        server: Some(ServerImage {
+            template: "mongodb",
+            of: crate::percona_mongodb::writes::image,
+            set: crate::percona_mongodb::writes::set_image,
+        }),
     },
     DatabaseProvider {
         module: &crate::mongodb_kubernetes::MODULE,
@@ -229,6 +310,10 @@ pub static PROVIDERS: [DatabaseProvider; 6] = [
         database: |namespace, cluster, _| crate::mongodb_kubernetes::database(namespace, cluster),
         unmanaged: true,
         restart: false,
+        backups: None,
+        restore: None,
+        resize: None,
+        server: None,
     },
     DatabaseProvider {
         module: &crate::moco::MODULE,
@@ -246,6 +331,22 @@ pub static PROVIDERS: [DatabaseProvider; 6] = [
         },
         unmanaged: false,
         restart: false,
+        backups: Some(BackupChanges {
+            set_up: crate::moco::writes::set_up_backups,
+            stop: crate::moco::writes::stop_backups,
+            now: None,
+            record: None,
+        }),
+        restore: Some(crate::moco::writes::restored),
+        resize: Some(|database, s| {
+            database
+                .edit(|spec| crate::moco::writes::reshape(spec, s.members, s.resources, s.storage))
+        }),
+        server: Some(ServerImage {
+            template: "mysql",
+            of: crate::moco::writes::image,
+            set: crate::moco::writes::set_image,
+        }),
     },
     DatabaseProvider {
         module: &crate::mariadb_operator::MODULE,
@@ -258,6 +359,23 @@ pub static PROVIDERS: [DatabaseProvider; 6] = [
         },
         unmanaged: false,
         restart: false,
+        backups: Some(BackupChanges {
+            set_up: crate::mariadb_operator::writes::set_up_backups,
+            stop: crate::mariadb_operator::writes::stop_backups,
+            now: Some(crate::mariadb_operator::writes::back_up_now),
+            record: None,
+        }),
+        restore: Some(crate::mariadb_operator::writes::restored),
+        resize: Some(|database, s| {
+            database.edit(|spec| {
+                crate::mariadb_operator::writes::reshape(spec, s.members, s.resources, s.storage);
+            })
+        }),
+        server: Some(ServerImage {
+            template: "mariadb",
+            of: crate::mariadb_operator::writes::image,
+            set: crate::mariadb_operator::writes::set_image,
+        }),
     },
     DatabaseProvider {
         module: &crate::dragonfly::MODULE,
@@ -267,10 +385,22 @@ pub static PROVIDERS: [DatabaseProvider; 6] = [
         database: |namespace, store, _| crate::dragonfly::database(namespace, store),
         unmanaged: false,
         restart: false,
+        backups: None,
+        restore: None,
+        resize: Some(crate::dragonfly::writes::resized),
+        server: None,
     },
 ];
 
 impl DatabaseProvider {
+    /// The provider whose databases of `engine` Zeabur manages.
+    #[must_use]
+    pub fn managed(engine: Engine) -> Option<&'static Self> {
+        PROVIDERS
+            .iter()
+            .find(|p| p.engine == engine && !p.unmanaged)
+    }
+
     /// The provider whose database object is a `resource` of `group`.
     #[must_use]
     pub fn of_resource(group: &str, resource: &str) -> Option<&'static Self> {
@@ -434,10 +564,9 @@ pub struct Backups {
     /// when no store could be read. Not sent: deleting a project reads it.
     #[serde(skip)]
     pub endpoints: Vec<Option<String>>,
-    /// The bucket as the `Backup` of a MariaDB has it, with its keys and its CA: a backup now and
-    /// a copy take it from here. Not sent.
+    /// MariaDB schedules by name, including paused ones a move can resume. Not sent.
     #[serde(skip)]
-    pub mariadb_s3: Option<crate::mariadb_operator::crd::S3>,
+    pub mariadb: BTreeMap<String, crate::mariadb_operator::crd::BackupSpec>,
     /// The schedules that back it up.
     pub schedules: Vec<Schedule>,
     /// Its backups, newest first.
@@ -490,22 +619,21 @@ pub struct ArchiveFailure {
 /// The times a new database can recover to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryWindow {
-    /// The earliest time: when the oldest backup in the store finished.
-    pub earliest_at: Timestamp,
+    /// The earliest time: when the oldest backup in the store finished. `None` when the operator
+    /// does not say which backups the store still has.
+    pub earliest_at: Option<Timestamp>,
     /// The newest time is this many seconds before now: the archive may not hold the most
     /// recent writes yet.
     pub lag_seconds: u64,
-    /// When archiving began to fail: the newest time is counted from then, not from now.
+    /// When the log in the store ends, such as when archiving began to fail: the newest time is
+    /// counted from then, not from now.
     pub stopped_at: Option<Timestamp>,
-    /// The last event after `earliest_at` that can leave a gap in the log.
+    /// The first event after `earliest_at` that can leave a gap in the log.
     pub archive_break: Option<ArchiveBreak>,
-    /// Nothing records where the newest backup is, so these may be times of another location.
-    pub location_unknown: bool,
 }
 
-/// The last event that can leave a gap in a database's log archive. The provider does not say
-/// whether there is one. With a gap, a restore to a time behind it fails, and the backups still
-/// restore.
+/// The first possible gap in the recovery window. One interval covers all known breaks.
+/// Individual backups can still be restored by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = DatabaseArchiveBreak)]
@@ -514,8 +642,7 @@ pub struct ArchiveBreak {
     pub reason: ArchiveBreakReason,
     /// When.
     pub at: Timestamp,
-    /// When the first backup after it finished. The log has no gap from here on. Absent until
-    /// there is one.
+    /// The finish time of the first usable backup that began after the last break, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub complete_from: Option<Timestamp>,
 }
@@ -527,8 +654,12 @@ pub struct ArchiveBreak {
 pub enum ArchiveBreakReason {
     /// Another instance became the primary: what the old one had not archived may be lost.
     PrimaryChanged,
-    /// The backup schedule was edited: while backups are off, nothing is archived.
+    /// The backup schedule or where the backups go was edited: while backups are off, nothing is
+    /// archived, and what was archived in another place is not in this one.
     ScheduleChanged,
+    /// Backups went to another place: the log from the last backup in the old place to the first in
+    /// the new one is in neither with a backup to start from.
+    NewPlace,
 }
 
 /// How far a restore into a new database is.
@@ -556,6 +687,29 @@ pub enum PerThreadCaches {
     Missing,
 }
 
+/// Every restore of the backup into the new database failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = DatabaseRestoreFailure)]
+pub struct RestoreFailure {
+    /// Why the newest one failed, in the operator's words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// The object that restores the same backup again. Not sent.
+    #[serde(skip)]
+    // Edge: a new object with the failed one's spec, whatever it holds.
+    pub again: Option<StoredJson>,
+}
+
+/// A reason a restore failed that a person can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = DatabaseRestoreCause)]
+pub enum RestoreCause {
+    /// The bucket has no backup from `takenAt` or before.
+    NoEarlierBackup,
+}
+
 /// The backup a database was made from, as Zeabur noted it on the object when it planned the
 /// restore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -566,6 +720,16 @@ pub struct Restored {
     pub from: String,
     /// How far the restore is.
     pub stage: RestoreStage,
+    /// Why the operator's restore result could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<Status>,
+    /// Why the backup is not in it, when a restore can be planned again
+    /// (`…/restore/again/plan`): the database is there, and only its restore failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RestoreFailure>,
+    /// Why the restore failed, when its log says a reason Zeabur knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<RestoreCause>,
     /// The backup's name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
@@ -720,6 +884,45 @@ const PERCONA_SHELL: &str = "mongosh \
     --authenticationDatabase admin";
 
 impl Database {
+    /// The edit of its object that `change` makes, read as `T`; none when nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// When the object does not read as `T`.
+    pub fn edit<T>(&self, change: impl FnOnce(&mut T)) -> Edit
+    where
+        T: Serialize + DeserializeOwned + Default + Clone,
+    {
+        self.try_edit(|spec| {
+            change(spec);
+            Ok(())
+        })
+    }
+
+    /// [`Self::edit`] with a `change` that can fail.
+    ///
+    /// # Errors
+    ///
+    /// When `change` fails, or the object does not read as `T`.
+    pub fn try_edit<T>(&self, change: impl FnOnce(&mut T) -> Result<(), serde_json::Error>) -> Edit
+    where
+        T: Serialize + DeserializeOwned + Default + Clone,
+    {
+        let patch = || {
+            let before: T = spec_of(&self.object)?;
+            let mut after = before.clone();
+            change(&mut after)?;
+            Ok(diff(&object(&after)?, &object(&before)?))
+        };
+        let resource = ResourceRef {
+            group: self.api_group.clone(),
+            version: self.api_group_version.clone(),
+            resource: self.resource.clone(),
+        };
+        let patch = patch().map_err(NoChange::unwritten(&self.kind))?;
+        edit_spec(resource, &self.kind, &self.name, patch)
+    }
+
     /// The terminal of this database, for a cluster Zeabur could read.
     #[must_use]
     pub fn terminal(&self) -> DatabaseShell {
@@ -813,12 +1016,15 @@ impl Database {
             display_name: display_name(&object.metadata),
             provenance: zeabur_graph::provenance(&object.metadata),
             group: None,
-            origin: zeabur_model::ObjectReference::complete(
-                &format!("{}/{}", read.group, read.version),
-                read.kind,
-                Some(namespace),
-                &name,
-            ),
+            origin: zeabur_model::ObjectReference {
+                uid: object.metadata.uid.clone(),
+                ..zeabur_model::ObjectReference::complete(
+                    &format!("{}/{}", read.group, read.version),
+                    read.kind,
+                    Some(namespace),
+                    &name,
+                )
+            },
             engine: provider.engine,
             provider: provider.module.id.to_owned(),
             api_version: format!("{}/{}", read.group, read.version),
@@ -888,32 +1094,16 @@ impl Database {
             engine: Some(self.engine),
         }
     }
+}
 
-    /// Its schedules and backups, as the project's backups read them. A database that does not
-    /// read, whose backup fields do not, or whose backup objects the person may not read
-    /// (`refused`), comes with that failure as an unread input, so its state is unknown and not
-    /// a guess from what is left.
-    #[must_use]
-    pub fn backup_findings(&self, refused: Option<&Status>) -> Findings {
-        let why = self
-            .unread()
-            .or(refused)
-            .into_iter()
-            .chain(&self.backups.errors);
-        Findings {
-            schedules: self.backups.schedules.clone(),
-            runs: self.backups.runs.clone(),
-            restorable: Vec::new(),
-            unclear: Vec::new(),
-            unread: why
-                .map(|error| Unread {
-                    provider: self.provider.clone(),
-                    targets: vec![self.backup_target()],
-                    error: error.clone(),
-                })
-                .collect(),
-        }
-    }
+/// `object` with the label of the database `database`.
+pub fn labelled<K: Resource>(mut object: K, database: &str) -> K {
+    object
+        .meta_mut()
+        .labels
+        .get_or_insert_default()
+        .insert(LABEL_DATABASE.to_owned(), database.to_owned());
+    object
 }
 
 /// The name to show in place of an object's own, from its `metadata`.
@@ -921,45 +1111,59 @@ pub(crate) fn display_name(metadata: &ObjectMeta) -> Option<String> {
     zeabur_model::display_name(metadata.annotations.as_ref(), &Conventions::ZEABUR)
 }
 
+/// The last managed write outside the operator's status updates.
+pub(crate) fn last_write(metadata: &ObjectMeta) -> Option<Timestamp> {
+    metadata
+        .managed_fields
+        .iter()
+        .flatten()
+        .filter(|entry| entry.subresource.is_none())
+        .filter_map(|entry| entry.time.as_ref().map(|t| t.0))
+        .max()
+}
+
 /// The backup an object in `state` was restored from, from Zeabur's annotations in its `metadata`.
-pub(crate) fn restored(metadata: &ObjectMeta, state: State) -> Option<Restored> {
+pub(crate) fn restored(metadata: &ObjectMeta, state: State, copy: Outcome) -> Option<Restored> {
     let annotations = metadata.annotations.as_ref()?;
     Some(Restored {
         from: annotations.get(RESTORED_FROM)?.clone(),
-        stage: match state {
-            State::Ready | State::Degraded | State::Paused => RestoreStage::Restored,
-            State::Failed => RestoreStage::Failed,
-            State::Progressing | State::Unknown => RestoreStage::Restoring,
+        stage: match (state, copy) {
+            (State::Failed, _) | (_, Outcome::Failed) => RestoreStage::Failed,
+            (State::Progressing, _) | (_, Outcome::Running) => RestoreStage::Restoring,
+            (State::Ready | State::Degraded, Outcome::Succeeded) => RestoreStage::Restored,
+            _ => RestoreStage::Unknown,
         },
+        failure: None,
+        cause: None,
+        unread: None,
         backup: annotations.get(RESTORED_BACKUP).cloned(),
         taken_at: annotations.get(RESTORED_TIME).and_then(|t| t.parse().ok()),
     })
 }
 
 /// The runs of the backup Jobs whose owner (a `CronJob` or the backup object) is named in
-/// `owners`. The restore point is the time the Job finished.
+/// `owners`. The restore point is the time the Job finished. `place` reads where the backup went
+/// from the command line of a container: the Job keeps it when the settings change.
 pub(crate) fn job_runs(
     provider: &str,
     target: &Target,
     jobs: &[Job],
     owners: &[String],
+    schedules: &mut [Schedule],
+    place: impl Fn(&[&str]) -> Option<(Location, Option<Recorded>)>,
 ) -> Vec<Run> {
     jobs.iter()
-        .filter(|job| {
-            zeabur_graph::controller_of(&job.metadata).is_some_and(|r| owners.contains(&r.name))
+        .filter_map(|job| {
+            let owner = zeabur_graph::controller_of(&job.metadata)?;
+            owners.contains(&owner.name).then_some((job, owner))
         })
-        .map(|job| {
+        .map(|(job, owner)| {
             let status = job.status.as_ref();
             let finished = status.and_then(|s| s.completion_time.as_ref()).map(|t| t.0);
-            let failed = job_condition(job, "Failed");
-            let outcome = if finished.is_some() {
-                Outcome::Succeeded
-            } else if failed.is_some() {
-                Outcome::Failed
-            } else {
-                Outcome::Running
-            };
-            Run {
+            let outcome = job_outcome(job);
+            let failed = job_failure(job);
+            let (location, recorded) = command_lines(job).find_map(|line| place(&line)).unzip();
+            let run = Run {
                 error: None,
                 name: job.metadata.name.clone().unwrap_or_default(),
                 provider: provider.to_owned(),
@@ -970,26 +1174,116 @@ pub(crate) fn job_runs(
                     &job.metadata,
                 ),
                 message: failed
-                    .and_then(|c| c.message.clone())
+                    .and_then(|c| c.message.clone().or_else(|| c.reason.clone()))
                     .filter(|m| !m.is_empty()),
-                restore_from: finished.map(|t| t.to_string()),
-                location: None,
+                restore_from: finished
+                    .filter(|_| outcome == Outcome::Succeeded)
+                    .map(|t| t.to_string()),
+                location,
                 location_unknown: false,
+                recorded: recorded.flatten(),
                 finished_at: finished,
                 object: None,
+            };
+            if owner.kind == "CronJob" {
+                if target.engine == Some(Engine::Mysql) {
+                    // MOCO has one policy. Its CronJob is named after the cluster.
+                    if let [policy] = schedules {
+                        record_start(policy, &run);
+                    }
+                } else {
+                    record_run(schedules, Some(&owner.name), &run);
+                }
             }
+            run
         })
         .collect()
 }
 
-/// The condition `kind` of a Job, when it is true.
-pub(crate) fn job_condition<'a>(job: &'a Job, kind: &str) -> Option<&'a JobCondition> {
+/// Record starts before limiting the history shown. Manual runs have no parent.
+pub(crate) fn record_run(schedules: &mut [Schedule], name: Option<&str>, run: &Run) {
+    let Some(name) = name else { return };
+    if let Some(schedule) = schedules
+        .iter_mut()
+        .find(|s| s.name.rsplit('/').next() == Some(name) && s.targets == run.targets)
+    {
+        record_start(schedule, run);
+    }
+}
+
+fn record_start(schedule: &mut Schedule, run: &Run) {
+    if let Some(at) = run.time()
+        && run.error.is_none()
+        && schedule.created_at.is_none_or(|made| at >= made)
+    {
+        schedule.last_run = Some(at).max(schedule.last_run);
+    }
+}
+
+/// The command and arguments of each container of a Job.
+fn command_lines(job: &Job) -> impl Iterator<Item = Vec<&str>> {
+    let pod = job.spec.as_ref().and_then(|s| s.template.spec.as_ref());
+    pod.into_iter()
+        .flat_map(|pod| pod.init_containers.iter().flatten().chain(&pod.containers))
+        .map(|container| {
+            let words = container.command.iter().chain(&container.args).flatten();
+            words.map(String::as_str).collect()
+        })
+}
+
+/// A completion time can remain after the conditions are gone.
+pub(crate) fn job_outcome(job: &Job) -> Outcome {
+    let reason = readiness::job(job).reason;
+    if reason == Reason::JobFailed {
+        Outcome::Failed
+    } else if reason == Reason::JobComplete
+        || job
+            .status
+            .as_ref()
+            .is_some_and(|s| s.completion_time.is_some())
+    {
+        Outcome::Succeeded
+    } else {
+        Outcome::Running
+    }
+}
+
+/// A restore Job can report a failure before the operator does.
+pub(crate) fn restore_job(
+    jobs: &[Job],
+    name: &str,
+    metadata: &ObjectMeta,
+) -> (Outcome, Option<String>) {
+    let Some(job) = jobs.iter().find(|job| {
+        job.metadata.name.as_deref() == Some(name)
+            && job
+                .metadata
+                .creation_timestamp
+                .as_ref()
+                .zip(metadata.creation_timestamp.as_ref())
+                .is_none_or(|(job, database)| job.0 >= database.0)
+    }) else {
+        return (Outcome::Unknown, None);
+    };
+    let why = job_failure(job).map(|c| {
+        let detail = c
+            .message
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .or(c.reason.as_deref())
+            .unwrap_or("See its logs.");
+        format!("The Job {name} could not restore the backup. {detail}")
+    });
+    (job_outcome(job), why)
+}
+
+fn job_failure(job: &Job) -> Option<&JobCondition> {
     job.status
         .as_ref()?
         .conditions
         .iter()
         .flatten()
-        .find(|c| c.type_ == kind && c.status == "True")
+        .find(|c| c.type_ == "Failed" && c.status == "True")
 }
 
 /// A quantity as written: a string, or an integer.

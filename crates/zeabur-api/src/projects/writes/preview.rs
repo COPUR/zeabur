@@ -28,9 +28,9 @@
 //!
 //! A deleted claim's data may go with it (the plan's `claimDataMayBeLost` warning names the reclaim
 //! policy). A pod's `emptyDir` volumes live only as long as the pod [k8s-emptydir], so a workload
-//! that rolls or is deleted loses them. A StatefulSet whose `persistentVolumeClaimRetentionPolicy`
-//! says `Delete` takes its claims with it when it is deleted or scaled down
-//! [k8s-statefulset-pvc-retention].
+//! that rolls, is scaled down or is deleted loses them. A StatefulSet whose
+//! `persistentVolumeClaimRetentionPolicy` says `Delete` takes its claims with it when it is deleted
+//! or scaled down [k8s-statefulset-pvc-retention].
 //!
 //! # Removed fields
 //!
@@ -54,6 +54,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 use zeabur_core::problem::{Kind, Problem};
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan reads the objects of the project of any kind"
+)]
+use zeabur_kube::DynamicObject;
 use zeabur_kube::k8s_openapi::api::apps::v1::{
     DaemonSetUpdateStrategy, DeploymentStrategy, StatefulSetPersistentVolumeClaimRetentionPolicy,
     StatefulSetUpdateStrategy,
@@ -62,12 +67,14 @@ use zeabur_kube::k8s_openapi::api::core::v1::{Container, PersistentVolumeClaim, 
 use zeabur_kube::k8s_openapi::api::networking::v1::IngressRule;
 use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use zeabur_kube::k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use zeabur_kube::{Cluster, DynamicObject, NamespaceObjects};
 use zeabur_model::{WorkloadKind, WorkloadRef};
 use zeabur_modules::databases::{DatabaseProvider, Engine, Objects};
 use zeabur_plan::json::{ReadError, list_at, read_at};
-use zeabur_plan::{Change, ObjectName, Plan, PlanRequest, PlannedObject, Warning, Write};
+use zeabur_plan::{
+    Change, CommandUnprovenReason, ObjectName, Plan, PlanRequest, PlannedObject, Warning, Write,
+};
 
+use super::{ProjectObjects, ReadObjects};
 use crate::error::ApiError;
 
 /// What happens to a workload's pods.
@@ -106,6 +113,9 @@ pub struct Rollout {
     pub strategy: Option<String>,
     /// Its strategy allows a moment with no pod serving (on a node, for a DaemonSet).
     pub downtime: bool,
+    /// The container that serves has a readiness probe, for a roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_probe: Option<bool>,
     /// The pod template fields that change, at most ten.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
@@ -303,6 +313,71 @@ pub(crate) fn strategy(
     })
 }
 
+/// Whether `container` of a workload has a readiness probe. Without a name, it is the container
+/// that serves: the first with a port, or the first when none declares one.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
+fn has_readiness(object: &Value, container: Option<&str>) -> Result<bool, ReadError> {
+    let containers = list_at::<Container>(object, "/spec/template/spec/containers")?;
+    let serving = || {
+        containers
+            .iter()
+            .find(|c| c.ports.as_ref().is_some_and(|ports| !ports.is_empty()))
+            .or_else(|| containers.first())
+    };
+    let found = container.map_or_else(serving, |name| containers.iter().find(|c| c.name == name));
+    Ok(found.is_some_and(|c| c.readiness_probe.is_some()))
+}
+
+/// The services that a changed command can take down: their old pods stop before the new ones
+/// run, or do not wait until the new ones work.
+pub(super) fn unproven_commands(
+    changes: &[Change],
+    plan: &Plan,
+    preview: &Preview,
+) -> Result<Vec<Warning>, ReadError> {
+    let mut out = Vec::new();
+    for change in changes {
+        let Change::StartCommand {
+            workload,
+            container,
+            ..
+        } = change
+        else {
+            continue;
+        };
+        let rolls = preview.rollouts.iter().find(|r| {
+            r.workload == *workload
+                && r.actions.contains(&RolloutAction::Roll)
+                && r.replicas != Some(0)
+                && r.strategy.as_deref() != Some("OnDelete")
+        });
+        let after = plan
+            .objects
+            .iter()
+            .find(|o| workload_of(o).as_ref() == Some(workload))
+            .and_then(|o| o.after.as_ref());
+        let (Some(rollout), Some(after)) = (rolls, after) else {
+            continue;
+        };
+        let checked = has_readiness(after, container.as_deref())?;
+        let reason = if rollout.downtime {
+            CommandUnprovenReason::StopsFirst
+        } else if checked {
+            continue;
+        } else {
+            CommandUnprovenReason::NoReadinessProbe
+        };
+        out.push(Warning::CommandUnproven {
+            workload: workload.clone(),
+            reason,
+        });
+    }
+    Ok(out)
+}
+
 fn template_fields(object: &PlannedObject) -> Vec<String> {
     object
         .changes
@@ -333,6 +408,7 @@ fn rollouts(plan: &Plan) -> Result<Vec<Rollout>, ReadError> {
             replicas: replicas(after)?,
             strategy: None,
             downtime: false,
+            readiness_probe: None,
             fields: Vec::new(),
         };
         match (before, after, &object.write) {
@@ -351,6 +427,7 @@ fn rollouts(plan: &Plan) -> Result<Vec<Rollout>, ReadError> {
                     rollout.downtime = downtime;
                     rollout.fields = template_fields(object);
                     rollout.strategy = kind;
+                    rollout.readiness_probe = Some(has_readiness(after, None)?);
                 }
                 if from != rollout.replicas {
                     rollout.actions.push(RolloutAction::Scale);
@@ -374,6 +451,7 @@ fn rollouts(plan: &Plan) -> Result<Vec<Rollout>, ReadError> {
                         replicas: None,
                         strategy: None,
                         downtime: false,
+                        readiness_probe: None,
                         fields: Vec::new(),
                     })
                     .actions
@@ -425,8 +503,9 @@ fn databases(
 }
 
 /// The hosts the Ingresses and `HTTPRoutes` of the namespace serve now.
-fn serving(objects: &NamespaceObjects) -> BTreeSet<String> {
+fn serving(objects: &ReadObjects) -> BTreeSet<String> {
     let ingresses = objects
+        .snapshot
         .ingresses
         .iter()
         .filter_map(|i| i.spec.as_ref()?.rules.as_ref())
@@ -511,7 +590,10 @@ fn data_loss(plan: &Plan, rollouts: &[Rollout]) -> Result<Vec<DataLoss>, ReadErr
                     .any(|a| matches!(a, RolloutAction::Roll | RolloutAction::Stop))
                 && r.strategy.as_deref() != Some("OnDelete")
         });
-        if replaced {
+        // Kubernetes runs one when `replicas` is left out.
+        let scaled_down = object.after.is_some()
+            && replicas(Some(before))?.unwrap_or(1) > replicas(object.after.as_ref())?.unwrap_or(1);
+        if replaced || scaled_down {
             for volume in list_at::<Volume>(before, "/spec/template/spec/volumes")?
                 .into_iter()
                 .filter(|v| v.empty_dir.is_some())
@@ -524,11 +606,6 @@ fn data_loss(plan: &Plan, rollouts: &[Rollout]) -> Result<Vec<DataLoss>, ReadErr
                     volume: Some(volume.name),
                 });
             }
-        }
-        // Kubernetes runs one when `replicas` is left out.
-        let scaled_down = object.after.is_some()
-            && replicas(Some(before))?.unwrap_or(1) > replicas(object.after.as_ref())?.unwrap_or(1);
-        if replaced || scaled_down {
             for container in list_at::<Container>(before, "/spec/template/spec/containers")? {
                 let env = container.env.iter().flatten();
                 let mounts = container.volume_mounts.iter().flatten();
@@ -637,9 +714,8 @@ pub(crate) fn preview(
 }
 
 /// Reads the routes the namespace serves now, when `plan` creates one, and previews it.
-pub(crate) async fn read(
-    cluster: &dyn Cluster,
-    project: &str,
+pub(super) async fn read(
+    objects: &ProjectObjects<'_>,
     plan: &Plan,
     request: &PlanRequest,
 ) -> Result<Preview, ApiError> {
@@ -648,10 +724,7 @@ pub(crate) async fn read(
         .iter()
         .any(|o| o.before.is_none() && matches!(o.target.kind.as_str(), "Ingress" | "HTTPRoute"));
     let serving = if creates_route {
-        cluster
-            .namespace_objects(project)
-            .await
-            .map_or_default(|objects| serving(&objects))
+        objects.get().await.map_or_default(serving)
     } else {
         BTreeSet::new()
     };
@@ -691,6 +764,7 @@ mod tests {
             write,
             change: None,
             warnings: Vec::new(),
+            waits: false,
             raw_before: None,
             fills: Vec::new(),
             after_from_dry_run: false,
@@ -699,7 +773,7 @@ mod tests {
     }
 
     fn create() -> Write {
-        Write::Create { body: json!({}) }
+        Write::create(json!({}))
     }
 
     fn plan_of(objects: Vec<PlannedObject>) -> Plan {

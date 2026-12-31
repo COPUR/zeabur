@@ -5,7 +5,7 @@ import CaretRightIcon from "~icons/ph/caret-right"
 import ClockCounterClockwiseIcon from "~icons/ph/clock-counter-clockwise"
 
 import { isUnread, type Schemas } from "@/api/client"
-import { projectQuery, projectChangesQuery } from "@/api/queries"
+import { projectQuery, projectChangesQuery, withoutOwnedJobs } from "@/api/queries"
 import { useDatabases } from "@/components/databases"
 import { EmptyPage, NothingFound } from "@/components/empty-page"
 import { LoadingRows } from "@/components/page"
@@ -17,8 +17,8 @@ import { shownZone } from "@/lib/stores"
 import { workloadsOf } from "@/model/database-parts"
 import { daysOf, versionsOf, workloadKey } from "@/model/project-changes"
 import { serviceTitle } from "@/model/service"
-import { writerOf } from "@/routes/project/side"
-import { Row } from "@/routes/service/deployment-row"
+import { writerOf } from "@/model/changes"
+import { Row } from "@/components/deployment-row"
 import { Card } from "@zeabur-oss/design-system/components/card"
 import { PageColumn } from "@zeabur-oss/design-system/components/page-column"
 import { PageHeader } from "@zeabur-oss/design-system/components/page-header"
@@ -40,7 +40,7 @@ function useChanged(project: string): Map<string, Changed> {
   const databases = useDatabases(project).data?.items
   return useMemo(() => {
     const named = new Map<string, Changed>()
-    for (const service of data?.services ?? [])
+    for (const service of data ? withoutOwnedJobs(data).services : [])
       named.set(workloadKey(service), {
         title: serviceTitle(service),
         link: serviceLink(project, service, { tab: "deployments" }),
@@ -183,7 +183,8 @@ function Change({ entry, changed }: { entry: Entry; changed: Changed }) {
   const write = useSentence()
   const { locale } = useI18n()
   const time = new Intl.DateTimeFormat(locale, {
-    hour: "numeric",
+    hour: "2-digit",
+    hourCycle: "h23",
     minute: "2-digit",
     timeZone: shownZone(),
   }).format(new Date(entry.at))

@@ -1,4 +1,4 @@
-// A health check as typed, read from the running release or the project document.
+// A health check as typed, read from the project document or a planned object.
 import * as z from "zod/mini"
 
 import type { Schemas } from "@/api/client"
@@ -7,8 +7,10 @@ import { joinWords, splitWords } from "@/lib/shell-words"
 export const probeKinds = ["readiness", "liveness", "startup"] as const
 export type ProbeKind = (typeof probeKinds)[number]
 
+export type ProbeHandler = Schemas.ContainerProbeHandler
+
 export interface ProbeValues {
-  handler: Schemas.ProbeHandler | "none"
+  handler: ProbeHandler | "none"
   path: string
   port: string
   /** One line, with shell quotes around an argument that has spaces. */
@@ -52,49 +54,46 @@ const none: ProbeValues = {
   failureThreshold: "",
 }
 
-const text = (value: string | number | undefined) => (value === undefined ? "" : String(value))
+const text = (value: string | number | null | undefined) => String(value ?? "")
+
+/** The check of a container in the project document. */
+export const probeValues = (probe: Schemas.ProbeSummary | null | undefined): ProbeValues =>
+  probe
+    ? {
+        handler: probe.handler,
+        path: text(probe.path),
+        port: text(probe.port),
+        command: joinWords(probe.command ?? []),
+        periodSeconds: text(probe.periodSeconds),
+        failureThreshold: text(probe.failureThreshold),
+      }
+    : none
+
+const handlers = ["httpGet", "tcpSocket", "grpc", "exec"] as const
 
 /** The check of `container` in a pod template, of its only one when left out; `undefined` when it
  * cannot be read. */
 export function templateProbe(
-  release: unknown,
+  podTemplate: unknown,
   container: string | undefined,
   kind: ProbeKind,
 ): ProbeValues | undefined {
-  const parsed = template.safeParse(release)
+  const parsed = template.safeParse(podTemplate)
   if (!parsed.success) return undefined
   const found = parsed.data.spec.containers.find(
     (c) => container === undefined || c.name === container,
   )?.[`${kind}Probe`]
-  if (!found) return none
-  const { httpGet, tcpSocket, exec, grpc } = found
-  return {
-    handler: httpGet ? "HTTPGet" : tcpSocket ? "TCPSocket" : exec ? "Exec" : grpc ? "GRPC" : "none",
-    path: httpGet?.path ?? "",
+  const handler = handlers.find((name) => found?.[name])
+  if (!found || !handler) return none
+  const { httpGet, tcpSocket, grpc, exec, ...timing } = found
+  return probeValues({
+    ...timing,
+    handler,
+    path: httpGet?.path,
     port: text((httpGet ?? tcpSocket ?? grpc)?.port),
-    command: joinWords(exec?.command ?? []),
-    periodSeconds: text(found.periodSeconds),
-    failureThreshold: text(found.failureThreshold),
-  }
+    command: exec?.command,
+  })
 }
-
-const summaryHandler = {
-  HTTP: "HTTPGet",
-  TCP: "TCPSocket",
-  gRPC: "GRPC",
-  exec: "Exec",
-} as const
-
-/** The check as the project document sums it up, for a workload with no release to read. */
-export const summaryProbe = (summary: Schemas.ProbeSummary | null | undefined): ProbeValues =>
-  summary
-    ? {
-        ...none,
-        handler: summaryHandler[summary.handler],
-        path: summary.path ?? "",
-        port: summary.port ?? "",
-      }
-    : none
 
 /** With the number of a port that the check names: an edit takes a number only. */
 export const numbered = (
@@ -112,9 +111,9 @@ export function probeProblems(values: ProbeValues) {
   const { handler, port, command, periodSeconds, failureThreshold } = values
   const words = splitWords(command)
   return {
-    port: handler !== "none" && handler !== "Exec" && !whole(port),
+    port: handler !== "none" && handler !== "exec" && !whole(port),
     command:
-      handler === "Exec" && (words ? !words[0] && ("missing" as const) : ("unclosed" as const)),
+      handler === "exec" && (words ? !words[0] && ("missing" as const) : ("unclosed" as const)),
     periodSeconds: handler !== "none" && !optional(periodSeconds),
     failureThreshold: handler !== "none" && !optional(failureThreshold),
   }
@@ -127,18 +126,17 @@ const changed = (before: ProbeValues, after: ProbeValues, key: keyof ProbeValues
 function handlerEdit(
   before: ProbeValues,
   after: ProbeValues,
-  handler: Schemas.ProbeHandler,
+  handler: ProbeHandler,
 ): Schemas.ProbeRequest {
-  const other = handler !== before.handler
-  const edited = (key: keyof ProbeValues) => other || changed(before, after, key)
-  const set: Schemas.ProbeRequest = other ? { handler } : {}
-  if (handler === "Exec") {
-    if (edited("command")) set.command = splitWords(after.command)
-    return set
+  const edited = (key: keyof ProbeValues) =>
+    handler !== before.handler || changed(before, after, key)
+  if (handler === "exec")
+    return edited("command") ? { exec: { command: splitWords(after.command) ?? [] } } : {}
+  const check = {
+    ...(edited("port") ? { port: Number(after.port) } : {}),
+    ...(handler === "httpGet" && edited("path") ? { path: after.path.trim() || "/" } : {}),
   }
-  if (edited("port")) set.port = Number(after.port)
-  if (handler === "HTTPGet" && edited("path")) set.path = after.path.trim() || "/"
-  return set
+  return Object.keys(check).length > 0 ? { [handler]: check } : {}
 }
 
 /** The timings that changed; a cleared one goes back to its default. */

@@ -20,7 +20,7 @@
 //! [aip-131]: https://google.aip.dev/131
 //! [aip-132]: https://google.aip.dev/132
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -540,6 +540,9 @@ pub struct RevealedSecret {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretKeys {
+    /// The version of the Secret that held these keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_version: Option<String>,
     /// The Secret's name.
     pub name: String,
     /// The keys of its `data` and `stringData`, sorted.
@@ -558,6 +561,9 @@ pub struct SecretKeysList {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityList {
+    /// Zeabur installations with unfinished steps or installer evidence to inspect.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unfinished: BTreeSet<String>,
     /// Zeabur Catalog's commit.
     pub catalogue_commit: String,
     /// Each capability, sorted by name: existing (with evidence) or not (with what to install).
@@ -590,6 +596,7 @@ impl From<&zeabur_kube::k8s_openapi::api::core::v1::Taint> for Taint {
 /// A node: its roles, health, versions and capacity.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[expect(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub struct NodeView {
     /// `cluster/nodes/<name>`.
     pub id: String,
@@ -613,6 +620,10 @@ pub struct NodeView {
     /// It takes only pods that tolerate a taint someone set (`NoSchedule` or `NoExecute`), not one
     /// Kubernetes sets for a condition or a cordon.
     pub restricted: bool,
+    /// Zeabur keeps it for chosen services, with its own taint.
+    pub reserved: bool,
+    /// It takes only builds.
+    pub builds: bool,
     /// Its address inside the cluster's network (`InternalIP`), when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub internal_ip: Option<String>,
@@ -648,10 +659,6 @@ pub struct NodeView {
     /// What it uses now, from metrics-server (approximate, for autoscaling); absent without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<ResourceList>,
-    /// Its memory by who uses it, from metrics-server; absent without node and pod metrics, or
-    /// when pods or namespaces cannot be listed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory: Option<MemorySplit>,
     /// The kubelet's filesystem (`nodefs`), where pods' logs, writable layers and `emptyDir`
     /// volumes live, from the metrics store; absent when the store has no value for this node.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -661,26 +668,6 @@ pub struct NodeView {
     pub created_at: Option<Timestamp>,
     /// What is wrong with it, worst first.
     pub issues: Vec<crate::cluster::node_health::NodeIssue>,
-}
-
-/// A node's memory by who uses it (see `cluster::memory_split`). The parts add up to the
-/// node's capacity.
-#[expect(
-    clippy::struct_field_names,
-    reason = "the API names every byte count with its unit"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct MemorySplit {
-    /// The operating system, the kubelet and the container runtime: what the node uses less
-    /// what its pods use.
-    pub system_bytes: u64,
-    /// Pods outside projects: Zeabur, its components and Kubernetes' own.
-    pub components_bytes: u64,
-    /// Pods in projects.
-    pub services_bytes: u64,
-    /// Capacity less what the node uses.
-    pub free_bytes: u64,
 }
 
 /// A filesystem's size and use.

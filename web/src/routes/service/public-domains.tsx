@@ -49,7 +49,7 @@ export function PublicDomains(props: Props) {
   const states = useDomainStates(project, service, entries, shown && !idle)
   const { trace } = states
   const hint = (host: string) => (
-    <DnsHint host={host} records={trace.data?.ingressRecords ?? []} suffixes={suffixes} />
+    <DnsHint host={host} records={trace.data?.ingressRecords} suffixes={suffixes} />
   )
   if (idle && refused.length > 0) return <RefusedKinds errors={refused} />
   return (
@@ -74,11 +74,11 @@ export function PublicDomains(props: Props) {
           hint={hint}
           choices={project}
           onCancel={onAdded}
-          onReview={(host, choice) => {
+          onReview={(host, route) => {
             const workload = { kind: service.kind, name: service.name }
             plan({
               title: t("title.addDomain", host),
-              changes: [{ op: "addDomain", workload, hostname: host, ...choice }],
+              changes: [{ op: "addDomain", workload, hostname: host, route }],
             })
             states.choose(host)
             onAdded()

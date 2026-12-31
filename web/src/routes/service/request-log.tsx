@@ -14,6 +14,7 @@ import { EmptyPage, NothingFound } from "@/components/empty-page"
 import { Problem } from "@/components/problem"
 import { Refused } from "@/components/refused"
 import { useI18n, useT } from "@/i18n"
+import { HistoryOff } from "@/components/history-off"
 import { serviceLink } from "@/lib/place"
 import { isNotInstalled, isRefused, listItems, resourceOf, unreadError } from "@/lib/status"
 import { cn } from "@/lib/utils"
@@ -30,11 +31,11 @@ import {
 } from "@/model/request-log"
 import type { Service } from "@/model/service"
 import { ranges, type Range } from "@/model/usage"
-import { ComponentAction } from "@/routes/service/component-action"
-import { useDuration, useRequestTimes } from "@/routes/service/request-format"
+import { ComponentAction } from "@/components/component-action"
+import { useDuration, useRequestTimes } from "@/components/logs/request-format"
 import { RequestHead, RequestRow } from "@/routes/service/request-row"
 import { Button, buttonVariants } from "@zeabur-oss/design-system/components/button"
-import { Input } from "@zeabur-oss/design-system/components/input"
+import { FilterField } from "@/components/filter-field"
 import { Select } from "@zeabur-oss/design-system/components/select"
 import { Skeleton } from "@zeabur-oss/design-system/components/skeleton"
 
@@ -72,6 +73,26 @@ function useRequestList(project: string, service: Service, search: RequestSearch
   return { log, more, newest }
 }
 
+/** What stands in for the list when there is none to show. */
+function insteadOfList(log: ReturnType<typeof useRequestList>["log"]): ReactNode {
+  if (log.data?.historyUnavailable === "disabled-by-admin")
+    return (
+      <div className="p-4">
+        <HistoryOff />
+      </div>
+    )
+  if (isUnread(log))
+    return (
+      <div className="flex-1 p-4">
+        <Problem problem={toProblem(log.error)} />
+      </div>
+    )
+  const error = unreadError(log.data?.requests)
+  if (error && log.data)
+    return <Unread error={error} log={log.data} onRetry={() => void log.refetch()} />
+  return undefined
+}
+
 export function RequestLog({
   project,
   service,
@@ -86,8 +107,7 @@ export function RequestLog({
   onSearch: Change
 }) {
   const { log, more, newest } = useRequestList(project, service, search)
-  const error = unreadError(log.data?.requests)
-  const unread = isUnread(log) || error !== undefined
+  const instead = insteadOfList(log)
   const { data: capabilities } = useQuery(capabilitiesQuery)
   const why = whyNoRequests(search, service, capabilities)
   const unrecorded = isUnrecorded(log.data, why)
@@ -95,15 +115,9 @@ export function RequestLog({
     <div className="flex min-h-105 flex-1 flex-col overflow-hidden rounded-xl border border-v2-border bg-card">
       <div className="flex flex-wrap items-center gap-2 border-b border-main p-3">
         {picker}
-        {unread || unrecorded ? null : <Filters search={search} onSearch={onSearch} />}
+        {instead || unrecorded ? null : <Filters search={search} onSearch={onSearch} />}
       </div>
-      {isUnread(log) ? (
-        <div className="flex-1 p-4">
-          <Problem problem={toProblem(log.error)} />
-        </div>
-      ) : error && log.data ? (
-        <Unread error={error} log={log.data} onRetry={() => void log.refetch()} />
-      ) : (
+      {instead ?? (
         <>
           {unrecorded ? null : (
             <StatusBar search={search} onSearch={onSearch} counts={log.data?.counts} />
@@ -214,14 +228,12 @@ function SearchText({
     return () => window.clearTimeout(timer)
   })
   return (
-    <Input
-      type="search"
-      size="sm"
+    <FilterField
+      wide
       value={text}
       maxLength={170}
-      onChange={(event) => setTyped({ ...typed, text: event.target.value })}
-      aria-label={t("requests.search")}
-      placeholder={t("requests.search")}
+      onChange={(text) => setTyped({ ...typed, text })}
+      label={t("requests.search")}
       className="min-w-36 flex-1"
     />
   )
@@ -495,7 +507,7 @@ function Unread({
           missing={[`get ${resourceOf(error)}`]}
         >
           <p className="type-meta text-muted-foreground">
-            {t(log.source.via === "zeabur-proxy" ? "logs.historyRoles" : "logs.historyProxyHint")}
+            {t(log.source.via === "project-member" ? "logs.historyRoles" : "logs.historyProxyHint")}
           </p>
         </Refused>
       </div>
@@ -504,7 +516,7 @@ function Unread({
     <EmptyPage
       framed
       icon={WarningIcon}
-      title={t("logs.historyUnavailable")}
+      title={t(error.code === 400 ? "logs.queryRejected" : "logs.historyUnavailable")}
       text={
         <span className="font-mono break-words" translate="no">
           {error.details ? error.message : `${log.source.service}: ${error.message}`}

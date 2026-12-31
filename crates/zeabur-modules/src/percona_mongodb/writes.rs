@@ -1,13 +1,19 @@
 //! What Zeabur writes for a `PerconaServerMongoDB`: its backups in its own spec, a backup now,
 //! its shape, and per-thread caches for MongoDB 8.
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde::{Deserialize, Serialize};
+use zeabur_plan::Change;
 
 use super::crd::{
     BackupSource, BackupSpec, PerconaServerMongoDBBackup, PerconaServerMongoDBRestore, RestoreSpec,
     Retention, S3, Storage, Task,
 };
-use crate::database_backups::{Names, Target};
+use crate::backups::Recorded;
+use crate::changes::{Changes, Edit, NoChange, created};
+use crate::database_backups::{KeysSecret, Names, Target, key_changes};
+use crate::database_restore::{Copy, KeptSecret, Start, database, made_for, own_account};
+use crate::databases::{Database, labelled};
 use crate::merge_patch::{ClaimEdit, Json, Object, object, patched, spec_of};
 
 /// The image of the backup agents when the cluster names none.
@@ -298,14 +304,18 @@ pub fn with_backups(
         &before.unwrap_or_default(),
     );
     storages.insert(STORAGE.to_owned(), Json::Object(written));
-    backup.enabled = Some(true);
-    if backup.image.is_none() {
-        backup.image = Some(Json::String(PBM_IMAGE.to_owned()));
-    }
+    enable_backup(&mut backup);
     backup.storages = Some(storages);
     backup.tasks = Some(tasks);
     spec.backup = Some(backup);
     Ok(())
+}
+
+fn enable_backup(backup: &mut BackupEdit) {
+    backup.enabled = Some(true);
+    backup
+        .image
+        .get_or_insert_with(|| Json::String(PBM_IMAGE.to_owned()));
 }
 
 /// Backups off: the agents stop, and the storage and tasks stay for turning them on again.
@@ -313,14 +323,16 @@ pub fn without_backups(spec: &mut ClusterEdit) {
     spec.backup.get_or_insert_default().enabled = Some(false);
 }
 
-/// A backup storage as the cluster has it.
-#[derive(Deserialize)]
-struct StoredStorage {
-    s3: Option<Json>,
+/// The name of the first restore into the cluster `cluster`.
+pub(super) fn restore_name(cluster: &str) -> String {
+    format!("{cluster}-restore")
 }
 
 /// The spec of the copy `name` that starts from a backup, whose users are in the Secret `users`,
-/// and the restore of the backup at `destination` in the storage `store` into it.
+/// and the restore of the backup at `destination` into it.
+///
+/// `recorded` is the storage as the backup has it: the backup may be in an earlier one than the
+/// cluster's. Its keys are those of the Secret `keys`, the one the cluster uses now.
 ///
 /// A logical dump holds the system users, so `users` has the original's values. The operator runs
 /// a restore through the backup agents, so the copy has them on even when the original has not,
@@ -328,29 +340,35 @@ struct StoredStorage {
 ///
 /// # Errors
 ///
-/// When the original's storage does not read.
+/// When the recorded storage does not read.
 pub fn restore(
     spec: &mut ClusterEdit,
     name: &str,
     users: String,
     version: Option<&str>,
-    store: Option<&str>,
+    recorded: Option<&Json>,
+    keys: Option<&str>,
     destination: &str,
 ) -> Result<PerconaServerMongoDBRestore, serde_json::Error> {
+    let s3 = recorded
+        .map(|storage| -> Result<Json, serde_json::Error> {
+            let mut storage = Object::deserialize(storage)?;
+            if let Some(keys) = keys {
+                storage.insert(
+                    "credentialsSecret".to_owned(),
+                    Json::String(keys.to_owned()),
+                );
+            }
+            Ok(Json::Object(storage))
+        })
+        .transpose()?;
     let backup = spec.backup.get_or_insert_default();
-    let s3 = backup
-        .storages
-        .as_ref()
-        .and_then(|s| s.get(store.unwrap_or(STORAGE)))
-        .map(StoredStorage::deserialize)
-        .transpose()?
-        .and_then(|s| s.s3);
-    backup.enabled = Some(true);
+    enable_backup(backup);
     backup.tasks = Some(Vec::new());
     spec.secrets.get_or_insert_default().users = Some(users);
     per_thread_caches(spec, version);
     Ok(PerconaServerMongoDBRestore::new(
-        &format!("{name}-restore"),
+        &restore_name(name),
         RestoreSpec {
             cluster_name: Some(name.to_owned()),
             backup_source: Some(BackupSource {
@@ -536,6 +554,101 @@ pub fn per_thread_caches(spec: &mut ClusterEdit, version: Option<&str>) {
     );
 }
 
+/// The keys Secret, and the storage and task in the cluster's spec.
+pub(crate) fn set_up_backups(
+    database: &Database,
+    target: &Target,
+    current: Option<&Target>,
+    keys: KeysSecret,
+) -> Changes {
+    let mut changes = key_changes(database, target, keys)?;
+    changes.extend(database.try_edit(|spec| with_backups(spec, &database.name, target, current))?);
+    Ok(changes)
+}
+
+/// The backup agents off.
+pub(crate) fn stop_backups(database: &Database) -> Changes {
+    Ok(Vec::from_iter(database.edit(without_backups)?))
+}
+
+/// A `PerconaServerMongoDBBackup` named `name`, once the members run with the backup agents.
+pub(crate) fn back_up_now(database: &Database, name: &str) -> Result<Change, NoChange> {
+    if !database.backups.ready {
+        return Err(NoChange::Refused(format!(
+            "Wait for database {} to restart with backups before backing it up.",
+            database.name
+        )));
+    }
+    let store = database.backups.store.as_ref();
+    let storage = store.map_or(STORAGE, |s| s.name.as_str());
+    let backup = backup(&database.name, storage, name);
+    created(
+        &labelled(backup, &database.name),
+        "PerconaServerMongoDBBackup",
+    )
+}
+
+/// The account of its Pods, the copy, and the restore of the backup into it.
+pub(crate) fn restored(
+    source: &Database,
+    _namespace: &str,
+    name: &str,
+    metadata: ObjectMeta,
+    start: &Start,
+) -> Result<Copy, serde_json::Error> {
+    let Start::Backup(backup) = start else {
+        return Ok(Copy::default());
+    };
+    let mut spec: ClusterEdit = spec_of(&source.object)?;
+    let runners = spec.replsets.iter_mut().flatten();
+    let own = own_account(
+        &source.name,
+        name,
+        runners.map(|r| &mut r.service_account_name),
+    );
+    let users = KeptSecret {
+        from: source.connection.secret_name.clone(),
+        into: format!("{name}-secrets"),
+    };
+    let recorded = match &backup.recorded {
+        Some(Recorded::Storage(storage)) => Some(storage),
+        _ => None,
+    };
+    let store = source.backups.store.as_ref();
+    let mut restore = restore(
+        &mut spec,
+        name,
+        users.into.clone(),
+        source.version.as_deref(),
+        recorded,
+        store.and_then(|s| s.secret_name.as_deref()),
+        &backup.from,
+    )?;
+    restore.metadata.labels = Some(made_for(name));
+    let mut objects: Vec<Json> = own
+        .map(serde_json::to_value)
+        .transpose()?
+        .into_iter()
+        .collect();
+    objects.push(database(source, metadata, &spec)?);
+    objects.push(serde_json::to_value(restore)?);
+    Ok(Copy {
+        objects,
+        kept: vec![users],
+    })
+}
+
+/// The server image that `object` runs.
+pub(crate) fn image(object: &Json) -> Option<String> {
+    let image = spec_of::<ClusterEdit>(object).ok()?.image?;
+    image.as_str().map(str::to_owned)
+}
+
+/// `database` with the server image `image`.
+pub(crate) fn set_image(database: &Database, image: &str) -> Edit {
+    database.edit(|spec: &mut ClusterEdit| spec.image = Some(image.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{from_value, json, to_value};
@@ -577,6 +690,27 @@ mod tests {
             destination: None,
             time: DEFAULT_TIME,
             keep_days: 7,
+        }
+    }
+
+    #[test]
+    fn a_restored_copy_runs_the_backup_agent_with_an_image() {
+        for (backup, expected) in [
+            (json!({}), PBM_IMAGE),
+            (json!({"image":"mine:1"}), "mine:1"),
+        ] {
+            let mut spec: ClusterEdit = from_value(json!({"backup":backup})).unwrap();
+            restore(
+                &mut spec,
+                "copy",
+                "users".into(),
+                None,
+                None,
+                None,
+                "s3://bucket/db",
+            )
+            .unwrap();
+            assert_eq!(to_value(spec.backup).unwrap()["image"], expected);
         }
     }
 

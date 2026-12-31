@@ -7,7 +7,7 @@ import {
   fromDotenv,
   keyEditsOf,
   problemsOf,
-  removedFromEnv,
+  parseDotenv,
   toDotenv,
   type EnvRow,
   type KeyRef,
@@ -53,14 +53,20 @@ describe("moving a variable into a Secret", () => {
     expect(changesOf([moved])).toEqual([
       {
         container: "app",
-        changes: [{ name: "TOKEN", op: "set", valueFrom: { secretName: "web-env", key: "TOKEN" } }],
+        changes: [
+          {
+            name: "TOKEN",
+            op: "set",
+            valueFrom: { secretKeyRef: { name: "web-env", key: "TOKEN" } },
+          },
+        ],
       },
     ])
   })
 
   test("writes the value into the key", () => {
     expect(keyEditsOf([moved])).toEqual([
-      { kind: "Secret", name: "web-env", changes: [{ key: "TOKEN", op: "set", value: "t" }] },
+      { kind: "Secret", name: "web-env", changes: [{ key: "TOKEN", op: "add", value: "t" }] },
     ])
   })
 
@@ -83,7 +89,7 @@ describe("moving a variable into a Secret", () => {
         op: "data",
         kind: "Secret",
         name: "web-env",
-        changes: [{ key: "TOKEN", op: "set", value: "t" }],
+        changes: [{ key: "TOKEN", op: "add", value: "t" }],
       },
     ])
   })
@@ -115,15 +121,14 @@ describe("a row that reads a key", () => {
       { container: "app", changes: [{ name: "TOKEN", op: "remove" }] },
     ])
     expect(keyEditsOf([removed])).toEqual([])
-    expect(removedFromEnv([removed], "app")).toEqual(["TOKEN"])
   })
 })
 
 test("the .env text holds only the rows with a value, and keeps the others", () => {
   const rows = [env("PORT", "80"), ref("TOKEN", token)]
   expect(toDotenv(rows)).toBe("PORT=80")
-  const next = fromDotenv(rows, "app", [{ name: "PORT", value: "81", line: 1 }])
-  expect(next.map((row) => [row.name, row.value, row.removed]).sort()).toEqual([
+  const next = fromDotenv(rows, "app", parseDotenv("PORT=81"))
+  expect(next?.map((row) => [row.name, row.value, row.removed]).sort()).toEqual([
     ["PORT", "81", false],
     ["TOKEN", "", false],
   ])
@@ -178,7 +183,13 @@ describe("the editor's first rows", () => {
         op: "env",
         workload,
         container: "app",
-        changes: [{ name: "PORT", op: "set", valueFrom: { secretName: "web-env", key: "PORT" } }],
+        changes: [
+          {
+            name: "PORT",
+            op: "set",
+            valueFrom: { secretKeyRef: { name: "web-env", key: "PORT" } },
+          },
+        ],
       },
       {
         op: "data",
@@ -203,7 +214,13 @@ test("a reference staged elsewhere stays a reference and writes nothing", () => 
         op: "env",
         workload,
         container: "app",
-        changes: [{ name: "URL", op: "set", valueFrom: { configMapName: "shared", key: "URL" } }],
+        changes: [
+          {
+            name: "URL",
+            op: "set",
+            valueFrom: { configMapKeyRef: { name: "shared", key: "URL" } },
+          },
+        ],
       },
     ],
     workload,
@@ -213,7 +230,9 @@ test("a reference staged elsewhere stays a reference and writes nothing", () => 
   expect(changesOf(rows)).toEqual([
     {
       container: "app",
-      changes: [{ name: "URL", op: "set", valueFrom: { configMapName: "shared", key: "URL" } }],
+      changes: [
+        { name: "URL", op: "set", valueFrom: { configMapKeyRef: { name: "shared", key: "URL" } } },
+      ],
     },
   ])
 })

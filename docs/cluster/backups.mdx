@@ -3,7 +3,7 @@ title: Back up a cluster and restore from a backup
 description: Set up an S3 backup location and schedule for Velero, check backup results, and restore projects from backups.
 ---
 
-Open **Cluster** → **Backups**. The first line says whether backups work and what to do next. The **Projects** table shows the newest time each project can be restored to, the data in it that has no backup, and **Restore**. Projects you deleted that still have backups are listed too.
+Open **Cluster** → **Backups**. The first line says whether backups work and what to do next. The **Projects** table shows the newest time each project can be restored to, the data in it that has no backup, and **Restore**. Deleted projects are listed too when one of the ten latest backups that can be restored has them. For an older backup, choose **Restore from this backup** in its menu under **History**.
 
 Velero runs cluster backups. It saves the Kubernetes objects of the selected namespaces to S3-compatible storage. Velero from Zeabur Catalog doesn't copy the files in volumes. Databases such as PostgreSQL and MongoDB have their own backups. Configure them in each database's **Backups** tab. See [Deploy databases](../deploy/databases.mdx). To back up only a single service's volumes, use [K8up volume backups](../configure/volumes.mdx).
 
@@ -15,13 +15,13 @@ Under **Settings**, **How each kind of data is backed up** shows what backs up w
 | Volumes | K8up | The service's **Settings** → **Backups** |
 | Whole project | Velero | **Cluster** → **Backups** |
 
-To see how far back one project can be restored, open the project, then **Data** → **Backups**. It lists each database and disk, with **Restore** or **Start backups** on each row.
+To see how far back one project can be restored, open the project, then **Data** → **Backups**. It lists the databases and disks. Depending on their status, rows may offer **Restore**, **Start backups**, or **Back up now**.
 
 ## Before you begin
 
 - Without Velero, the page shows **Turn on backups**. Fill in where the backups go and click **Turn on backups**: Zeabur OSS installs Velero, sets the location, and sets a daily schedule, and shows each change before it applies it. You can also [install Velero as a component](./components.mdx).
-- Have an S3-compatible bucket, endpoint, and keys ready, or register them under **Settings** on the same page. See [S3 destinations](./s3-destinations.mdx).
-- You need permission to read and create backup locations, schedules, backups, restores, and secrets in Velero's namespace. Member roles in the Zeabur OSS Chart don't include Velero permissions, so you'll usually need an admin account.
+- Have an S3-compatible bucket and keys ready, and its endpoint unless it's on AWS S3. To save them for reuse, click **Add storage location** on the same page. See [Storage locations](./s3-destinations.mdx).
+- You need permission to read and create backup locations, schedules, backups, restores, and secrets in Velero's namespace. Restoring a deleted project or restoring to a new project also needs permission to create namespaces. Member roles in the Zeabur OSS Chart don't include Velero permissions, so you'll usually need an admin account.
 
 <Callout type="warn">
 Store backups outside the cluster, such as in Cloudflare R2, Backblaze B2, or AWS S3. If you store them in the same cluster, losing the cluster also means losing the backups. The form warns you if the endpoint appears to be inside the cluster.
@@ -34,13 +34,15 @@ Store backups outside the cluster, such as in Cloudflare R2, Backblaze B2, or AW
 
 ### Choose a bucket
 
-Under **Settings**, click **Set a location**, or **Edit** on the location's row. If you've registered S3 destinations, the **S3 destination** menu selects the first one by default and fills in its location and keys. To enter them yourself, select **Enter manually**.
+Under **Settings**, click **Set a location**, or **Edit** on the location's row. If you've registered storage locations, the **Storage location** menu selects the first one by default and fills in its details and keys. To enter them yourself, select **Enter manually**.
+
+Set the location here, not in the settings of the Velero component. If the component already has one, Zeabur OSS doesn't overwrite it. Change it in the component, or set `configuration.backupStorageLocation` to `[]` there, wait for Helm to finish, and then set it here.
 
 For manual entry, fill in **Bucket**, **Access key ID**, and **Secret access key**. Leave **Endpoint** blank for AWS S3. For R2, B2, or MinIO, enter the provider's S3 address. Under **Advanced**, **Region** defaults to `us-east-1` when left blank, **Folder** keeps these backups separate from other files, and **CA certificate** is for an endpoint whose certificate a private CA signs.
 
-Velero trusts the CA of the selected destination, or the one you enter, through the Secret `zeabur-backup-ca` in Velero's namespace. When you later change the destination's CA, edit the location and apply the changes again so that Velero gets the new CA.
+Velero trusts the CA of the selected storage location, or the one you enter, through the Secret `zeabur-backup-ca` in Velero's namespace. When you later change the storage location's CA, click **Edit** on the **Where backups go** row, select the destination again under **Storage location** or paste the new **CA certificate**, then review and apply so that Velero gets the new CA.
 
-![Backup location form with the r2-backups S3 destination selected and its endpoint and bucket filled in](../images/shots/backup-location-form.avif)
+![Backup location form with the r2-backups storage location selected and its endpoint and bucket filled in](../images/shots/backup-location-form.avif)
 
 When editing an existing configuration, leave both key fields blank to keep the current keys. To replace them, fill in both fields.
 
@@ -51,7 +53,7 @@ When editing an existing configuration, leave both key fields blank to keep the 
 
 Click **Review changes**, confirm the bucket, the endpoint, and the backup location and stored keys that Zeabur OSS creates or updates, then apply.
 
-Click **Edit** on the location again and wait for **Status** to change from **Not checked yet** to **Reachable**. If it shows **Not reachable**, check the bucket, endpoint, and keys before setting a schedule.
+Click **Edit** on the location again and wait for **Status** to show **Reachable, no backup yet** or **Reachable**. If it shows **Can't reach**, check the bucket, endpoint, and keys before setting a schedule.
 
 ![Backup location showing the bucket, endpoint, and Reachable status](../images/shots/backup-location.avif)
 
@@ -66,12 +68,14 @@ Click **Edit** on the location again and wait for **Status** to change from **No
    ![Schedule form set to 03:00 UTC daily, 7 days of retention, and the entire cluster](../images/shots/backup-schedule-form.avif)
 
 3. Click **Review changes**, confirm the time and scope, then apply. Zeabur OSS creates or updates a Velero Schedule named `zeabur`. It turns on volume file backups only when Velero's node agent runs in the cluster.
-4. Click **Back up now** on the **Schedule** row, review the changes, then apply. This backup uses the scope and retention you just set without waiting for the schedule.
+4. Click **Back up now** at the top of the page or on the **Schedule** row, review the changes, then apply. This backup uses the scope and retention you just set without waiting for the schedule.
 5. Find the backup in **History**. Wait until it changes from running to backed up. **Details** in its menu shows the item count and the date it is kept until.
 
    ![Backup history showing each backup's status, item count, and retention date](../images/shots/backup-list.avif)
 
 Schedules created outside Zeabur OSS are marked as set up outside Zeabur. Edit them where they were created.
+
+Excluded projects stay out even when the schedule covers the whole cluster. In **History**, open **Details** for the backup to see its schedule, scope, and storage location. If a file copy failed, Velero marks the backup as partial. Open the details to see why or choose a complete backup.
 
 ## Restore from a backup
 
@@ -104,7 +108,7 @@ If the original project still exists, the backup restores to a new project while
 
    Then click **Start restore** again.
 
-4. Velero starts as soon as you apply the changes. If a deleted project was created again after your review, Velero keeps what is in it and restores only what is missing. The restore is listed under **Restore** at the top of the page, and in **History**.
+4. Once the changes are applied, Velero starts the restore. It appears under **Restore** at the top of the page and in **History**. If someone recreated the deleted project after your review, the restore is refused. The old backup is no longer available for this project in the restore form. Follow the kubectl instructions below to restore it under a different name.
 
 </Step>
 <Step>
@@ -185,7 +189,7 @@ spec:
 
 To restore under the original name, omit `namespaceMapping` and `resourceModifier`. You don't need to create the ConfigMap either. Zeabur OSS makes the Restore the owner of each ConfigMap it creates, so the ConfigMap is deleted with the Restore. If you create one yourself, delete it after the restore finishes with `kubectl -n velero delete configmap blog-restored`.
 
-If the original project was deleted, its routes can come back too. Run `kubectl get ingress -A` to confirm that no other project uses the same domain, then create a Restore that restores only routes:
+If the original project was deleted, its routes can come back too. Run `kubectl get ingress -A`, and `kubectl get httproute -A` if the cluster uses Gateway API, to confirm that no other project uses the same domain, then create a Restore that restores only routes:
 
 ```yaml
 apiVersion: velero.io/v1
@@ -212,7 +216,7 @@ kubectl -n blog-restored patch cronjob <name> -p '{"spec":{"suspend":false}}'
 
 Velero stores Kubernetes objects in backups as they are, secrets included. Secret values are only base64-encoded, which anyone can decode. When you install Velero from Zeabur Catalog, it generates a random 32-character key: `key` in the secret `velero-backup-key`, in the `velero` namespace. The backup location sets `customerKeyEncryptionSecret: velero-backup-key/key`, and the storage service uses this key to encrypt every object, including object lists and secrets (SSE-C).
 
-When you add a backup location under **Cluster** → **Backups**, Zeabur OSS also sets `customerKeyEncryptionSecret`. If `velero-backup-key` doesn't exist, Zeabur OSS creates it. Existing keys stay unchanged. Existing backup locations also stay unchanged, and older backups that didn't use a key remain readable.
+When you add a backup location under **Cluster** → **Backups**, Zeabur OSS also sets `customerKeyEncryptionSecret`. If `velero-backup-key` doesn't exist, Zeabur OSS creates it. Existing keys stay unchanged. Existing backup locations also stay unchanged. If you add the key to one yourself, older backups may need [another step](#restore-a-backup-made-without-a-key).
 
 SSE-C sends the key to the storage service with every request. The service encrypts the data before storing it, so the endpoint must use HTTPS. SeaweedFS, AWS S3, Cloudflare R2, and Backblaze B2 support SSE-C. MinIO accepts it only over HTTPS. Storage services that don't support SSE-C reject the upload, and the backup fails.
 
@@ -223,10 +227,40 @@ This key is also inside the backups it encrypts. If the cluster fails and you lo
 </Callout>
 
 ```sh
-kubectl -n velero get secret velero-backup-key -o yaml > velero-keys.yaml
+kubectl -n velero get secret velero-backup-key -o jsonpath='{.data.key}' | base64 -d
 ```
 
-When restoring to a new cluster, create this secret first, then install Velero and point it to the same bucket.
+The output is the key, 32 characters long. If you saved the whole secret as YAML, `data.key` holds the same key in base64.
+
+### Restore to a new cluster
+
+1. Go to **Cluster** → **Components** and open **Velero**. Under **More settings**, paste the saved key into **Backup encryption key**, then click **Install**.
+2. Under **Cluster** → **Backups**, click **Set a location** and enter the same bucket and folder as before. The backups in the bucket appear within a few minutes.
+3. [Restore your projects](#restore-from-a-backup).
+
+### Change the key
+
+Open **Velero** under **Cluster** → **Components** and paste a new key into **Backup encryption key** under **More settings**. It needs exactly 32 ASCII letters, digits, or symbols, without spaces. New backups use the new key right away.
+
+Older backups can only be read with the key they were made with, so keep the old key until they expire. To restore one, put the old key back first, then change to the new key again after the restore.
+
+While Velero has another key, a restore from an older backup doesn't start, and the review says that the backup was made with another key. If the bucket holds backups that Velero can't list with the current key, **History** says how many there are and names the newest.
+
+### Restore a backup made without a key
+
+After you add a key to a backup location, SeaweedFS still reads backups made without one. MinIO refuses them, and the restore fails with `The encryption parameters are not applicable to this object`. Take the key out of the backup location first:
+
+```sh
+kubectl -n velero patch backupstoragelocation default --type merge \
+  -p '{"spec":{"config":{"customerKeyEncryptionSecret":null}}}'
+```
+
+Restore the backup, then put the key back. Backups made in between aren't encrypted.
+
+```sh
+kubectl -n velero patch backupstoragelocation default --type merge \
+  -p '{"spec":{"config":{"customerKeyEncryptionSecret":"velero-backup-key/key"}}}'
+```
 
 ### If you copy volume files with Velero
 
@@ -246,17 +280,19 @@ Kopia repositories keep using the password they were created with. If yours was 
 
 ## Common failures
 
-- **Not reachable**: Check the bucket, endpoint, region, and keys, and read Velero's message in the location's form.
+- **Can't reach**: Check the bucket, endpoint, region, and keys, and read the explanation in the location's form. Velero's own message is in its logs.
 - The connection succeeds, but the backup fails because the storage service rejects the upload: Confirm that the service supports SSE-C and the endpoint uses HTTPS. See [Backup encryption](#backup-encryption).
+- **Some backups need the backup key they were made with**: Put the earlier key back in Velero, as in [Change the key](#change-the-key). If the key never changed, check that the bucket's access keys can read objects, because the storage service refuses both cases in the same way.
+- **Velero can't read some backups in the bucket**: Read Velero's message under **History**. Velero tries again every minute.
 - **Back up now** is missing: You need a schedule created by Zeabur OSS first, and the schedule needs a backup location.
 - **Restore** is unavailable: You don't have permission to create a Restore in Velero's namespace. Velero writes objects using its own permissions during a restore, so only administrators can restore backups. See [Permissions](../reference/permissions.mdx). Ask an administrator to restore the backup with an admin account.
 - **Some items weren't backed up**: The rest were saved. Run `velero backup describe <backup> --details` to see which items failed, fix the issue, then run another backup.
 - The backup failed: Open **Details** in its **History** row to read Velero's reason. If Velero restarted during the backup, the next one runs on schedule. You can also click **Back up now** to run a replacement.
-- **Volumes** shows **Objects only; files in volumes aren't copied**: Velero's node agent doesn't run, or the schedule was created outside Zeabur OSS without `defaultVolumesToFsBackup`. To keep the files, use the database's own backups or [K8up volume backups](../configure/volumes.mdx).
+- **Disks** shows **Objects only; files on disks aren't copied**: Velero's node agent doesn't run, or the schedule was created outside Zeabur OSS without `defaultVolumesToFsBackup`. To keep the files, use the database's own backups or [K8up volume backups](../configure/volumes.mdx).
 - The changes have expired: Click **Review changes** again.
 
 ## Pause and clean up
 
 Under **Settings**, click **Pause** on the **Schedule** row, review the changes, then apply to stop future backups. Click **Resume** to start them again. Existing backups and the backup location stay in place. Each backup expires on the date it is kept until.
 
-Zeabur OSS doesn't have an action to delete backups or schedules. To delete them immediately, use `velero backup delete` or `velero schedule delete`. Removing an [S3 destination](./s3-destinations.mdx) deletes only the destination itself. Keys already copied to Velero, schedules, and backups in S3 stay in place.
+Zeabur OSS doesn't have an action to delete backups or schedules. To delete them immediately, use `velero backup delete` or `velero schedule delete`. Removing a [storage location](./s3-destinations.mdx) deletes only the storage location itself. Keys already copied to Velero, schedules, and backups in S3 stay in place.

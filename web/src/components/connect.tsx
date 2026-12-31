@@ -1,4 +1,4 @@
-import { reading, type Reading } from "@/api/client"
+import { reading, type Reading, type Schemas } from "@/api/client"
 import { useQuery } from "@tanstack/react-query"
 import { useId, useState } from "react"
 
@@ -8,11 +8,14 @@ import { LoadingRows } from "@/components/page"
 import { PlanDrawer } from "@/components/plan/plan-drawer"
 import { usePlanStep, type PlanAsk } from "@/components/plan/planner"
 import { Problem } from "@/components/problem"
+import { UnansweredDatabases } from "@/components/refused"
 import { useT, type Translate } from "@/i18n"
+import { kindName } from "@/i18n/kind-name"
 import {
   candidates,
   connectChanges,
   connected,
+  connectionImports,
   nameProblem,
   namesOf,
   pgExtras,
@@ -21,6 +24,7 @@ import {
   type Connectable,
   type NameProblem,
 } from "@/model/connect"
+import { engineName, unanswered, type DatabaseSummary } from "@/model/databases"
 import type { Service } from "@/model/service"
 import { storeTitle } from "@/model/rename"
 import { Button } from "@zeabur-oss/design-system/components/button"
@@ -39,6 +43,17 @@ interface Choice {
 }
 
 const keyOf = (s: { kind: string; name: string }) => `${s.kind}/${s.name}`
+
+/** Databases of two engines can have one name. */
+const storeKey = ({ engine, name }: Pick<Connectable, "engine" | "name">) => `${engine}/${name}`
+
+/** Its title, with the engine when another of `all` has the same one. */
+const labelIn = (all: DatabaseSummary[], database: DatabaseSummary) => {
+  const title = storeTitle(database)
+  return all.some((d) => d !== database && storeTitle(d) === title)
+    ? `${title} (${engineName(database.engine)})`
+    : title
+}
 
 const bucketOf = (database: Connectable, choice: Choice) => choice.bucket ?? database.buckets?.[0]
 
@@ -197,6 +212,7 @@ function ConnectFields({
         choice={choice}
         onChange={onChange}
         named={!fixed}
+        showImports
         tried={tried}
       />
     </div>
@@ -215,6 +231,30 @@ const toggled = (choice: Choice, key: string, on: boolean): Choice => ({
   picked: on ? [...choice.picked, key] : choice.picked.filter((k) => k !== key),
 })
 
+function ImportNotes({ database, targets, choice }: Omit<ConnectionProps, "onChange">) {
+  const t = useT()
+  const notes = targets.flatMap((target) => {
+    const { names, unknown } = connectionImports(target)
+    const overrides = variablesFor(database, target, choice).flatMap(({ name }) => {
+      const source = names.get(name)
+      return source
+        ? [t("connect.override", target.name, name, kindName(t, source.kind), source.name ?? "")]
+        : []
+    })
+    return [
+      ...overrides,
+      ...unknown.map((source) =>
+        t("connect.unknown", target.name, kindName(t, source.kind), source.name ?? ""),
+      ),
+    ]
+  })
+  return [...new Set(notes)].map((note) => (
+    <p key={note} className="type-meta text-secondary">
+      {note}
+    </p>
+  ))
+}
+
 /** The variables the picked services get; nothing while none is picked. */
 export function ConnectionVariables({
   database,
@@ -222,10 +262,12 @@ export function ConnectionVariables({
   choice,
   onChange,
   named = true,
+  showImports = false,
   tried,
 }: ConnectionProps & {
   /** Name the service even when it is the only one. */
   named?: boolean
+  showImports?: boolean
   tried: boolean
 }) {
   const t = useT()
@@ -249,6 +291,7 @@ export function ConnectionVariables({
           onValue={(name) => onChange({ ...choice, name })}
         />
       </FormField>
+      {showImports ? <ImportNotes database={database} targets={picked} choice={full} /> : null}
       <EngineOption database={database} choice={choice} onChange={onChange} />
       <div className="flex flex-col gap-1.5">
         <span className="w-fit type-body font-medium text-main">{t("connect.adds")}</span>
@@ -330,6 +373,11 @@ export function UsedBy({
             ? t("connect.usedByPicked", names, name)
             : t("connect.usedByHint")}
       </p>
+      <ImportNotes
+        database={database}
+        targets={picked}
+        choice={{ ...choice, name, bucket: bucketOf(database, choice) }}
+      />
     </fieldset>
   )
 }
@@ -337,7 +385,7 @@ export function UsedBy({
 /** The databases a service can be connected to, and those without a user for it. */
 function useChoosable(project: string, enabled: boolean) {
   const read = reading(useQuery({ ...databasesQuery(project), enabled }))
-  const all: Connectable[] = read.state === "known" ? read.data.items : []
+  const all = read.state === "known" ? read.data.items : []
   return { read, usable: all.filter((d) => d.app), unusable: all.filter((d) => !d.app) }
 }
 
@@ -349,35 +397,39 @@ function DatabaseField({
   database,
   onChoose,
 }: {
-  read: Reading<unknown>
-  usable: Connectable[]
-  unusable: Connectable[]
+  read: Reading<Schemas.DatabaseList>
+  usable: DatabaseSummary[]
+  unusable: DatabaseSummary[]
   database?: Connectable
-  onChoose: (database: Connectable) => void
+  onChoose: (database: DatabaseSummary) => void
 }) {
   const t = useT()
   if (read.state === "loading") return <LoadingRows label={t("common.loading")} rows={2} />
   if (read.state === "failed") return <Problem error={read.error} />
+  const missing = unanswered(read.data)
   return (
     <>
+      <UnansweredDatabases operators={missing} line />
       {usable.length === 0 ? (
-        <p className="type-meta text-muted-foreground">{t("connect.noDatabases")}</p>
+        missing.length > 0 ? null : (
+          <p className="type-meta text-muted-foreground">{t("connect.noDatabases")}</p>
+        )
       ) : (
         <FormField label={t("connect.database")}>
           <Select
             size="sm"
-            value={database?.name ?? ""}
+            value={database ? storeKey(database) : ""}
             translate="no"
-            onValueChange={(name) => {
-              const next = usable.find((d) => d.name === name)
+            onValueChange={(key) => {
+              const next = usable.find((d) => storeKey(d) === key)
               if (next) onChoose(next)
             }}
-            items={usable.map((d) => ({ value: d.name, label: storeTitle(d) }))}
+            items={usable.map((d) => ({ value: storeKey(d), label: labelIn(usable, d) }))}
           />
         </FormField>
       )}
       {unusable.map((d) => (
-        <p key={d.name} className="type-meta text-muted-foreground">
+        <p key={storeKey(d)} className="type-meta text-muted-foreground">
           {t("connect.noApp", d.name)}
         </p>
       ))}
@@ -401,7 +453,7 @@ export function ConnectDrawer({
   const choosable = useChoosable(project, !fixedDatabase)
   const [chosen, setChosen] = useState<string>()
   const database =
-    fixedDatabase ?? choosable.usable.find((d) => d.name === chosen) ?? choosable.usable[0]
+    fixedDatabase ?? choosable.usable.find((d) => storeKey(d) === chosen) ?? choosable.usable[0]
   const everyone = useTargets(project)
   const targets = service ? [service] : everyone
   const [choice, setChoice] = useState<Choice>(() => newChoice(service ? [keyOf(service)] : []))
@@ -444,7 +496,7 @@ export function ConnectDrawer({
             {...choosable}
             database={database}
             onChoose={(next) => {
-              setChosen(next.name)
+              setChosen(storeKey(next))
               setChoice((c) => ({ ...c, name: undefined, extras: false }))
             }}
           />

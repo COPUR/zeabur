@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import type { Schemas } from "@/api/client"
 import {
   changesOf,
-  editedCount,
+  freeName,
   nameFromPath,
   problemsOf,
   rowState,
@@ -37,10 +37,24 @@ const added = (id: string, mountPath: string, size = "1Gi"): VolumeRow => ({
 })
 
 describe("volume rows", () => {
+  test("paths belong to a container and names to the pod", () => {
+    const api = { ...existing("/data", "1Gi"), container: "api", readOnly: true }
+    const worker = { ...added("new", "/data"), container: "worker" }
+    expect(problemsOf([worker], [api]).get("new")).toBeUndefined()
+    expect(problemsOf([worker], [{ ...api, name: "data" }]).get("new")).toBe("nameTaken")
+    expect(problemsOf([api, worker]).get(api.id)).toBeUndefined()
+    expect(problemsOf([api, { ...worker, container: "api" }]).get(api.id)).toBe("pathTaken")
+    expect(problemsOf([worker, { ...added("other", "/data"), container: "api" }]).get("new")).toBe(
+      "nameTaken",
+    )
+  })
+
   test("a name follows the mount path's last part", () => {
     expect(nameFromPath("/var/lib/data")).toBe("data")
     expect(nameFromPath("/srv/My_Files/")).toBe("my-files")
     expect(nameFromPath("/")).toBe("data")
+    expect(freeName("/data", new Set())).toBe("data")
+    expect(freeName("/data", new Set(["data", "data-2"]))).toBe("data-3")
   })
 
   test("a row is the same until a field moves from what the cluster has", () => {
@@ -52,7 +66,6 @@ describe("volume rows", () => {
   })
 
   test("an empty added row counts for nothing", () => {
-    expect(editedCount([existing("/data", "1Gi"), added("n", "")])).toBe(0)
     expect(changesOf([added("n", "  ")], workload)).toEqual([])
     expect(problemsOf([added("n", "")]).size).toBe(0)
   })
@@ -74,7 +87,7 @@ describe("volume rows", () => {
         added("d", "/opt/x"),
         added("e", "/tmp"),
       ],
-      new Set(["/tmp"]),
+      [{ mountPath: "/tmp" }],
     )
     expect(Object.fromEntries(problems)).toEqual({
       "/data": "shrinks",

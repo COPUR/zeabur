@@ -133,6 +133,9 @@ pub struct MySQLClusterStatus {
     /// The index of the primary member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_primary_index: Option<i64>,
+    /// When the operator finished restoring the data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_time: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
     /// The last backup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupStatus>,
@@ -204,6 +207,9 @@ pub struct BackupStatus {
 pub struct BackupPolicySpec {
     /// A cron expression.
     pub schedule: String,
+    /// The time zone of the backup CronJob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     /// What happens when a backup is due while one runs: `Forbid` skips it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency_policy: Option<String>,

@@ -165,6 +165,7 @@ export const buildRun = (over: Partial<Schemas.ProjectBuildRun> = {}): Schemas.P
   name: "run",
   phases: [],
   tags: [],
+  takesUpload: false,
   ...over,
 })
 
@@ -224,7 +225,7 @@ export const database = (over: Partial<Schemas.Database> = {}): Schemas.Database
   apiGroup: "postgresql.cnpg.io",
   apiGroupVersion: "v1",
   apiVersion: "postgresql.cnpg.io/v1",
-  backups: { ready: false, runs: [], schedules: [], standing: { state: "off" } },
+  backups: { ready: false, runs: [], schedules: [], standing: { state: "off", health: "warn" } },
   claims: [],
   connection: { host: "pg-rw.shop.svc", passwordKey: "password", port: 5432, secretName: "pg-app" },
   engine: "postgresql",
@@ -297,10 +298,12 @@ export const componentPlan = (
 ): Schemas.ComponentPlan => ({
   action: "install",
   catalogVersion: "v1",
+  progress: { component: "keel", action: "install", verdict: "needsReview", next: "review" },
   checks: [],
   components: [],
   done: false,
   leftovers: [],
+  forms: {},
   releases: [],
   secrets: [],
   steps: [],
@@ -367,6 +370,7 @@ const catalogTemplate = (
   tagline: "",
   license: "",
   homepage: "",
+  documentation: "https://example.com/",
   version: "1",
   revision: "r1",
   labels: {},

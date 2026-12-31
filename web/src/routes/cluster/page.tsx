@@ -1,16 +1,19 @@
 import { useQuery } from "@tanstack/react-query"
 
-import { clusterAlertsQuery, clusterGapsQuery } from "@/api/queries"
+import { shownData } from "@/api/client"
+import { clusterAlertsQuery, clusterGapsQuery, clusterHealthQuery } from "@/api/queries"
+import { useStaleSince } from "@/api/stale"
 import { AlertList, RecentNote } from "@/components/alerts"
-import { Unusable } from "@/components/refused"
+import { UnreadKinds, Unusable } from "@/components/refused"
 import { hasNews } from "@/model/alerts"
 import { ClusterGaps } from "@/components/gaps"
 import { FoldedRows, PageState, Sheet } from "@/components/section"
 import { useT } from "@/i18n"
 import { ClusterProblem } from "@/components/cluster-problem"
 import { ClusterFrame } from "@/routes/cluster/frame"
-import { AttentionEntry, useAttention } from "@/routes/cluster/attention"
-import { HealthSection } from "@/routes/cluster/health"
+import { AttentionEntry } from "@/components/cluster-attention"
+import { useAttention } from "@/routes/cluster/attention"
+import { HealthSection, troubled } from "@/routes/cluster/health"
 import { UsageSection } from "@/routes/cluster/usage"
 import { Section } from "@/routes/cluster/section"
 import { RemovedServer } from "@/routes/cluster/server-remove"
@@ -52,12 +55,16 @@ function Suggestions() {
   const t = useT()
   const gaps = useQuery(clusterGapsQuery)
   const items = gaps.data?.items ?? []
-  if (items.length === 0) return null
+  const errors = gaps.data?.errors ?? []
+  if (!items.length && !errors.length) return null
   return (
     <Section id="cluster-gaps" title={t("suggestions.title")}>
-      <Sheet>
-        <ClusterGaps gaps={items} />
-      </Sheet>
+      <UnreadKinds errors={errors} />
+      {items.length > 0 ? (
+        <Sheet>
+          <ClusterGaps gaps={items} />
+        </Sheet>
+      ) : null}
     </Section>
   )
 }
@@ -66,9 +73,25 @@ const ATTENTION_SHOWN = 5
 
 /** The cluster's own problems, then its maintenance. */
 function useRows() {
-  const { problems, items, ...read } = useAttention()
+  const t = useT()
+  const { problems, items, missing, pending, ...read } = useAttention()
+  const gaps = useQuery(clusterGapsQuery)
+  const health = useQuery(clusterHealthQuery)
+  const data = shownData(health)
+  const stale = useStaleSince()
+  const sources = [...missing]
+  if (!health.isSuccess) sources.push(t("cluster.apiServer"))
+  if (!gaps.isSuccess || gaps.data.errors.length) sources.push(t("suggestions.title"))
+  const notice = sources.length
+    ? t("cluster.partlyChecked", t("common.list", sources))
+    : stale
+      ? t("cluster.notChecked")
+      : undefined
   return {
     ...read,
+    pending: pending || gaps.isPending || health.isPending,
+    troubled: data && troubled(data),
+    notice,
     rows: [
       ...problems.map((problem) => ({
         key: problem.id,
@@ -80,19 +103,16 @@ function useRows() {
   }
 }
 
-/** What to say while nothing is listed. */
-const quietWords = (checked: boolean, unreachable: boolean) => {
-  if (checked) return "cluster.allClear"
-  return unreachable ? "cluster.cannotCheck" : "cluster.notChecked"
-}
-
 function Attention() {
   const t = useT()
-  const { rows, pending, checked, unreachable } = useRows()
-  if (pending) return null
+  const { rows, pending, notice, unreachable, troubled } = useRows()
+  if (pending || (rows.length === 0 && troubled)) return null
   if (rows.length === 0)
     return (
-      <PageState health={checked ? "ok" : "idle"} sentence={t(quietWords(checked, unreachable))} />
+      <PageState
+        health={notice ? "idle" : "ok"}
+        sentence={unreachable ? t("cluster.cannotCheck") : (notice ?? t("cluster.allClear"))}
+      />
     )
   return (
     <Section id="cluster-attention" title={t("attention.title")} count={rows.length}>
@@ -106,9 +126,7 @@ function Attention() {
             )
           }
         </FoldedRows>
-        {checked ? null : (
-          <p className="px-5 py-3 type-meta text-secondary">{t("cluster.partlyChecked")}</p>
-        )}
+        {!notice ? null : <p className="px-5 py-3 type-meta text-secondary">{notice}</p>}
       </Sheet>
     </Section>
   )

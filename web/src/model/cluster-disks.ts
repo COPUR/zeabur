@@ -1,7 +1,7 @@
 // The disks of the whole cluster as the server found them: whose each is, and whether a Pod mounts
 // it. Which place and how much room to say is up to the page, as for a project's disks.
 import type { Schemas } from "@/api/client"
-import { placeOf, sharesServer, type Disk } from "@/model/disk"
+import { placeOf, sharesServer, uidOf, type Disk } from "@/model/disk"
 import { diskOrder, type DiskService, type ListedDisk } from "@/model/project-disks"
 import { classNamed } from "@/model/storage"
 import { databaseFill } from "@/model/volume-use"
@@ -27,6 +27,7 @@ function diskOf(row: Schemas.ClusterDisk, classes: Schemas.StorageClassView[]): 
   const storageClass = classNamed({ classes: { items: classes } }, row.storageClass)
   return {
     claims,
+    uid: uidOf(storage),
     storageClass,
     unlimited: sharesServer(storage, storageClass),
     size: row.size ?? undefined,
@@ -36,7 +37,7 @@ function diskOf(row: Schemas.ClusterDisk, classes: Schemas.StorageClassView[]): 
 }
 
 function clusterDisk(row: Schemas.ClusterDisk, classes: Schemas.StorageClassView[]): ClusterDisk {
-  const { claims, storage, usedBy } = row
+  const { claims, usedBy } = row
   const common = {
     key: claims.join(),
     project: row.namespace,
@@ -54,13 +55,15 @@ function clusterDisk(row: Schemas.ClusterDisk, classes: Schemas.StorageClassView
     case "database":
       return { ...common, kind: "database", database: usedBy }
     default:
-      // Who uses a component's disk is not looked up, so nothing is said of it.
-      return {
-        ...common,
-        kind: "other",
-        mounted: row.project ? (storage[0]?.mounted ?? undefined) : undefined,
-      }
+      return { ...common, kind: "other", ...podUse(row) }
   }
+}
+
+/** Whether a Pod mounts a disk with no known user. Who uses a component's disk is not looked up,
+ * so nothing is said of it. */
+function podUse({ project, storage }: Schemas.ClusterDisk) {
+  const [stored] = project ? storage : []
+  return { mounted: stored?.mounted ?? undefined, unusedSince: stored?.unusedSince ?? undefined }
 }
 
 /** The list does not say what a service is for, so its icon is that of its kind. */

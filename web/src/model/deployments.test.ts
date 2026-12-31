@@ -58,11 +58,55 @@ const named = (rows: HistoryRow[]) =>
   )
 
 const history = (releases: Schemas.WorkloadRelease[], runs: Schemas.ProjectBuildRun[]) => {
-  const { now, earlier } = historyOf(releasesOf(releases), [build], runs)
+  const { now, earlier } = historyOf(
+    releasesOf(releases),
+    [build],
+    runs,
+    Object.fromEntries(releases.flatMap((r) => r.images.map((i) => [i, i.split(":main-")[0]]))),
+    [build.name],
+  )
   return { now: named(now), earlier: named(earlier) }
 }
 
 describe("A service's history", () => {
+  test("credits only the chosen producer of an identical digest", () => {
+    const alternate = { ...build, name: "other" }
+    const runs = [
+      run("other-run", 1, { build: "other", digest: digest("a") }),
+      run("chosen-run", 1, { digest: digest("a") }),
+    ]
+    const releases = releasesOf([release(1, image("a"), { current: true })])
+    const rows = (chosen: string[]) =>
+      named(
+        historyOf(
+          releases,
+          [alternate, build],
+          runs,
+          { [image("a")]: build.repository ?? "" },
+          chosen,
+        ).now,
+      )
+    expect(rows(["web"])).toEqual(["web-1 from chosen-run"])
+    expect(rows([])).toEqual(["web-1"])
+  })
+
+  test("keeps deployed runs when the source changes", () => {
+    const next = { ...build, name: "nightly" }
+    const { now, earlier } = historyOf(
+      releasesOf([release(1, image("a"), { current: true })]),
+      [build, next],
+      [
+        run("deployed", 1, { digest: digest("a") }),
+        run("unused", 2, { digest: digest("b") }),
+        run("failed", 3, { build: next.name, phase: "Failed" }),
+      ],
+      { [image("a")]: build.repository ?? "" },
+      [next.name],
+    )
+    expect(named(now)).toEqual(["web-1 from deployed"])
+    expect(named(earlier)).toEqual(["failed"])
+  })
+
   test("holds the running release and a build under way apart from what came before", () => {
     expect(
       history(

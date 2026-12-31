@@ -21,10 +21,10 @@ import { useI18n, useT } from "@/i18n"
 import { formatDate } from "@/lib/format"
 import { workloadRef } from "@/lib/objects"
 import { cn } from "@/lib/utils"
-import { buildsOf } from "@/model/builds"
+import { buildsOf, isBuilt } from "@/model/builds"
 import { isTask, type Network, type Service } from "@/model/service"
 import { serviceSettingsSections } from "@/modules/service-settings"
-import { refusedPlaces } from "@/routes/project/data"
+import { refusedPlaces } from "@/model/refused-places"
 import { Button } from "@zeabur-oss/design-system/components/button"
 
 // One chunk for the rows: a chunk of its own for each moves shared code onto the first page load.
@@ -38,6 +38,7 @@ const StorageRows = lazy(() => rows().then((m) => ({ default: m.StorageRows })))
 const StorageBackups = lazy(() => rows().then((m) => ({ default: m.StorageBackups })))
 const ScheduleRow = lazy(() => rows().then((m) => ({ default: m.ScheduleRow })))
 const TaskRows = lazy(() => rows().then((m) => ({ default: m.TaskRows })))
+const StartCommandRow = lazy(() => rows().then((m) => ({ default: m.StartCommandRow })))
 const SecurityRow = lazy(() => rows().then((m) => ({ default: m.SecurityRow })))
 const DisplayNameRow = lazy(() => rows().then((m) => ({ default: m.DisplayNameRow })))
 
@@ -79,7 +80,7 @@ function Settings({ project, service, network, unreadable, onDelete }: Props) {
       {task ? null : (
         <SettingsGroup title={t("form.health")}>
           <SettingRows id="health-checks">
-            <HealthCheckRows project={project} service={service} network={network} />
+            <HealthCheckRows service={service} network={network} />
           </SettingRows>
         </SettingsGroup>
       )}
@@ -97,6 +98,7 @@ function Settings({ project, service, network, unreadable, onDelete }: Props) {
         {/* A Job's pod template can't change. */}
         {service.kind === "Job" ? null : (
           <SettingRows id="security">
+            {task ? null : <StartCommandRow project={project} service={service} />}
             {serviceSettingsSections
               .filter((s) => s.applies(service))
               .map(({ module, Section }) => (
@@ -118,7 +120,7 @@ function Source({ project, service }: { project: string; service: Service }) {
   const t = useT()
   const data = useQuery(buildsQuery(project)).data
   const builds = buildsOf(service, data?.builds)
-  const built = builds.length > 0
+  const built = isBuilt(service, builds)
   const job = service.kind === "Job"
   if (job && !built) return null
   const build = (

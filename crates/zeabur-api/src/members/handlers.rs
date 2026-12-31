@@ -229,16 +229,17 @@ pub(crate) async fn setup_link(
             ));
         }
         directory.all_read(namespace, &username)?;
-        clear(cluster.as_ref(), namespace, &directory, &username).await?;
     }
-    let (url, name, expires_at) = issue(
-        cluster.as_ref(),
-        namespace,
-        &issuer,
-        &user,
-        (state.clock)(),
-        seconds,
-    )
+    let now = (state.clock)();
+    let namespace = namespace.to_owned();
+    let member = username.clone();
+    let (url, name, expires_at) = zeabur_apply::to_end(async move {
+        let cluster = cluster.as_ref();
+        if link.reset {
+            clear(cluster, &namespace, &member).await?;
+        }
+        issue(cluster, &namespace, &issuer, &user, now, seconds).await
+    })
     .await?;
     Ok((
         StatusCode::CREATED,
@@ -284,8 +285,8 @@ pub(crate) fn credential<'a>(
         })
 }
 
-/// Removes a member's passkey or linked account. Sessions it started keep renewing until they
-/// end or are signed out; your own last passkey is refused.
+/// Removes a member's passkey or linked account. Sessions last authenticated with it end at
+/// once. Issued access tokens work until expiry. Your own last passkey is refused.
 #[utoipa::path(delete, path = "/api/v1/members/{username}/credentials/{id}", tag = "members",
     operation_id = "removeMemberCredential",
     params(("username" = String, Path, description = "The member's user name"),

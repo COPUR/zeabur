@@ -32,16 +32,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
-use zeabur_catalog_engine::objects::CHART_NAMESPACE;
 use zeabur_core::problem::{Denied, Kind, Problem, Status};
-use zeabur_kube::helm_controller::helmchartconfigs::HelmChartConfig;
-use zeabur_kube::helm_controller::helmcharts::HelmChart;
 use zeabur_kube::k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
-use zeabur_kube::k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret};
+use zeabur_kube::k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod, Secret};
 use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::k8s_openapi::jiff::tz::TimeZone;
-use zeabur_kube::{Cluster, ClusterExt as _, DynamicObject, ResourceRef};
+use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
+use zeabur_kube::{Cluster, ClusterExt as _, DynamicObject, LogOptions, ResourceRef};
+use zeabur_model::adapters::selector;
 use zeabur_model::kernel::s3::is_ca_bundle;
 use zeabur_model::{AccessReview, Health, Listed, PodSecurityLevel};
 use zeabur_modules::alertmanager::AlertmanagerEvent;
@@ -51,13 +49,16 @@ use zeabur_modules::velero::crd::{
     Backup as VeleroBackup, BackupStorageLocation, PodVolumeBackup, Restore as VeleroRestore,
     Schedule as VeleroSchedule,
 };
+use zeabur_modules::velero::sync_log::{UnreadBackup, unread_backups};
 use zeabur_modules::velero::{self, cluster as v};
 use zeabur_modules::{Reading, k8up};
+use zeabur_plan::json::{add, test};
 use zeabur_plan::{FILLED_AT_APPLY, Fill, Write};
 
+use crate::cluster::object_store::made_with_another_key;
 use crate::cluster::restore_copy::{self, routes};
 use crate::cluster::{backup_download, s3_destinations};
-use crate::error::{ApiError, Problems, get_read, list_read, read_problem};
+use crate::error::{ApiError, Problems, get_read, invalid, list_read, read_problem};
 use crate::extract::Json;
 use crate::handlers::{AppState, Person};
 use crate::notifications::Notice;
@@ -69,8 +70,6 @@ use crate::writes::{ClusterWrite, Sealer, WriteTarget};
 pub(crate) const GROUP: &str = "velero.io";
 /// The most backups an answer lists, newest first.
 const SHOWN: usize = 100;
-/// What a plan's YAML shows for the keys.
-const HIDDEN: &str = "(hidden)";
 
 /// The cluster's backups as Velero keeps them.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
@@ -82,14 +81,14 @@ pub struct ClusterBackups {
     pub error: Option<Status>,
     /// The namespace Velero's server works in; Velero's default when no server was found.
     pub namespace: String,
-    /// A Deployment of Velero's server is `Available`. Without one, no schedule runs.
-    pub server_available: bool,
     /// Where backups go.
     pub locations: Listed<v::Location>,
     /// When they run.
     pub schedules: Listed<v::ScheduleView>,
     /// The newest backups, newest first, a hundred at most.
     pub backups: Listed<v::BackupView>,
+    /// The backups in the buckets that Velero cannot read, so `backups` does not list them.
+    pub unread: Vec<UnreadBackup>,
     /// The newest restores, newest first, a hundred at most.
     pub restores: Listed<v::RestoreView>,
     /// How many backups there are; absent when `backups` was not read.
@@ -124,9 +123,12 @@ pub enum VerdictState {
     /// Velero is not installed.
     NotInstalled,
     /// A location, schedule or backup list could not be read, or an object in it does not match
-    /// its definition, so what the others say may not be the whole truth: `error` says why. Or
-    /// Zeabur does not work out the times of `schedule`, so it may have missed some.
+    /// its definition, so what the others say may not be the whole truth: `error` says why.
     Unknown,
+    /// Zeabur does not work out the times of `schedule`, so it may have missed some.
+    TimesUnknown,
+    /// No Deployment of Velero's server is `Available`, so no schedule runs.
+    ServerDown,
     /// There is no main location: none is the default and none is named `default`.
     NoLocation,
     /// Velero's last check could not reach the main location.
@@ -141,15 +143,33 @@ pub enum VerdictState {
     Missed,
     /// A schedule runs, and no backup has finished yet.
     Waiting,
-    /// The newest backup failed, or failed for some items.
+    /// The newest backup failed.
     Failed,
+    /// The newest backup failed for some items.
+    Partial,
     /// A backup is running.
     Running,
+    /// Every active schedule makes its backups, and the bucket holds older ones that Velero cannot
+    /// read: `unread` names them.
+    Unread,
+    /// As `unread`, and all of those were made with another backup key.
+    OtherKey,
     /// The newest backup succeeded, and every active schedule makes its backups.
     Ok,
 }
 
-/// What the Backups tab says first: the state, how it shows, and the backup it is about.
+/// A location Velero cannot use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = BackupVerdictLocation)]
+pub struct BrokenLocation {
+    /// The S3 destination its keys came from, else its own name.
+    pub name: String,
+    /// What Velero's last check of it met.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<v::LocationProblem>,
+}
+
+/// What the Backups tab and Home say first: the state, how it shows, and the backup it is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = BackupVerdict)]
@@ -158,16 +178,19 @@ pub struct Verdict {
     pub state: VerdictState,
     /// How it shows.
     pub health: Health,
-    /// The backup it is about: the newest one with a known outcome, for `failed`, `running`
-    /// and `ok`.
+    /// The backup it is about: the newest one with a known outcome, for `failed`, `partial`,
+    /// `running` and `ok`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
-    /// The schedule it is about, for `scheduleRefused`, `missed` and an `unknown` time.
+    /// The schedule it is about, for `scheduleRefused`, `missed` and `timesUnknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
-    /// For `failed` and `locationUnavailable`: when the first backup of the current run of
-    /// failures started. Absent when none has failed yet. For `missed`: the first time without a
-    /// backup.
+    /// The location it is about, for `locationUnavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<BrokenLocation>,
+    /// For `failed`, `partial` and `locationUnavailable`: when the first backup of the current run
+    /// of failures started. Absent when none has failed yet. For `missed`: the first time without
+    /// a backup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<Timestamp>,
     /// Velero's own words, for `scheduleRefused`.
@@ -181,11 +204,17 @@ pub struct Verdict {
 impl Verdict {
     const fn of(state: VerdictState) -> Self {
         let health = match state {
-            VerdictState::NotInstalled | VerdictState::Paused => Health::Idle,
-            VerdictState::NoLocation | VerdictState::NoSchedule | VerdictState::Unknown => {
-                Health::Warn
+            VerdictState::NotInstalled | VerdictState::Unknown | VerdictState::TimesUnknown => {
+                Health::Idle
             }
-            VerdictState::LocationUnavailable
+            VerdictState::NoLocation
+            | VerdictState::NoSchedule
+            | VerdictState::Paused
+            | VerdictState::Partial
+            | VerdictState::Unread
+            | VerdictState::OtherKey => Health::Warn,
+            VerdictState::ServerDown
+            | VerdictState::LocationUnavailable
             | VerdictState::ScheduleRefused
             | VerdictState::Missed
             | VerdictState::Failed => Health::Fail,
@@ -197,6 +226,7 @@ impl Verdict {
             health,
             backup: None,
             schedule: None,
+            location: None,
             since: None,
             reason: None,
             error: None,
@@ -213,9 +243,11 @@ impl Verdict {
 
     /// The verdict over what Velero holds: the main location first, then the schedules, then
     /// the newest backup. A schedule that makes no backups comes before them. A running backup
-    /// counts even while every schedule is paused.
+    /// counts even while every schedule is paused. `keys_from` is the S3 destination of the
+    /// default location.
     fn read(
         locations: &[v::Location],
+        keys_from: Option<&str>,
         schedules: &[v::ScheduleView],
         backups: &[v::BackupView],
     ) -> Self {
@@ -224,6 +256,13 @@ impl Verdict {
         };
         if location.phase == v::LocationPhase::Unavailable {
             return Self {
+                location: Some(BrokenLocation {
+                    name: keys_from
+                        .filter(|_| location.default)
+                        .unwrap_or(&location.name)
+                        .to_owned(),
+                    problem: location.problem,
+                }),
                 since: failing_since(backups),
                 ..Self::of(VerdictState::LocationUnavailable)
             };
@@ -243,9 +282,13 @@ impl Verdict {
             Some(Outcome::Running) => about(VerdictState::Running),
             _ if schedules.iter().all(|s| s.paused) => Self::of(VerdictState::Paused),
             None => Self::of(VerdictState::Waiting),
-            Some(Outcome::Failed | Outcome::PartiallyFailed) => Self {
+            Some(outcome @ (Outcome::Failed | Outcome::PartiallyFailed)) => Self {
                 since: failing_since(backups),
-                ..about(VerdictState::Failed)
+                ..about(if outcome == Outcome::Failed {
+                    VerdictState::Failed
+                } else {
+                    VerdictState::Partial
+                })
             },
             Some(_) => schedules
                 .iter()
@@ -254,10 +297,22 @@ impl Verdict {
                     || about(VerdictState::Ok),
                     |s| Self {
                         schedule: Some(s.name.clone()),
-                        ..Self::of(VerdictState::Unknown)
+                        ..Self::of(VerdictState::TimesUnknown)
                     },
                 ),
         }
+    }
+
+    /// This verdict, unless it says that nothing is wrong while Velero cannot read `unread`.
+    fn with(self, unread: &[UnreadBackup]) -> Self {
+        if !unread.is_empty() && matches!(self.state, VerdictState::Waiting | VerdictState::Ok) {
+            return Self::of(if unread.iter().all(|b| b.other_key) {
+                VerdictState::OtherKey
+            } else {
+                VerdictState::Unread
+            });
+        }
+        self
     }
 
     /// The verdict when an active one of `schedules` makes no backups: Velero refused it, or it
@@ -315,10 +370,7 @@ fn next_run(schedules: &[v::ScheduleView], now: Timestamp) -> Option<Timestamp> 
 
 /// The location Zeabur edits: the default one, else the one named `default`.
 fn main_location(locations: &[v::Location]) -> Option<&v::Location> {
-    locations
-        .iter()
-        .find(|l| l.default)
-        .or_else(|| locations.iter().find(|l| l.name == v::LOCATION))
+    v::location_for(locations, None, |l| (&l.name, l.default))
 }
 
 /// What to plan.
@@ -361,10 +413,10 @@ pub enum BackupsPlanRequest {
         #[serde(default = "default_cron")]
         #[schema(default = "0 3 * * *")]
         cron: String,
-        /// How many days each backup is kept.
-        #[serde(rename = "keepDays", default = "default_keep_days")]
+        /// Days to keep backups. Omit to keep the current retention or start with a week.
+        #[serde(rename = "keepDays", skip_serializing_if = "Option::is_none")]
         #[schema(minimum = 1, maximum = 365, default = 7)]
-        keep_days: u32,
+        keep_days: Option<u32>,
         /// The namespaces to back up; empty for every namespace.
         #[serde(default)]
         namespaces: Vec<String>,
@@ -401,10 +453,6 @@ pub enum BackupsPlanRequest {
 
 fn default_cron() -> String {
     v::DEFAULT_CRON.to_owned()
-}
-
-const fn default_keep_days() -> u32 {
-    v::DEFAULT_KEEP_DAYS
 }
 
 impl std::fmt::Debug for BackupsPlanRequest {
@@ -771,13 +819,20 @@ where
     K: kube::Resource<DynamicType = ()> + serde::de::DeserializeOwned,
 {
     let resource = read.resource();
-    match crate::cluster::modules::read_in(cluster, read, namespace)
+    let result = crate::cluster::modules::read_in(cluster, read, namespace)
         .await
-        .map_err(|e| ApiError::from(e.into_problem(&resource.key())))?
-    {
+        .map_err(|e| ApiError::from(e.into_problem(&resource.key())))?;
+    Ok(parsed(&result))
+}
+
+fn parsed<K>(result: &Reading<Status>) -> Option<Parsed<K>>
+where
+    K: kube::Resource<DynamicType = ()> + serde::de::DeserializeOwned,
+{
+    match result {
         Reading::Objects(objects) => {
             let mut parsed = Parsed::default();
-            for object in &objects {
+            for object in objects {
                 match zeabur_modules::try_parsed(object) {
                     Ok(object) => parsed.objects.push(object),
                     Err(error) => parsed.unparsed.push(Unparsed {
@@ -788,13 +843,13 @@ where
                     }),
                 }
             }
-            Ok(Some(parsed))
+            Some(parsed)
         }
-        Reading::NotInstalled(_) => Ok(None),
-        Reading::Refused(refusal) => Ok(Some(Parsed {
-            refusal: Some(refusal),
+        Reading::NotInstalled(_) => None,
+        Reading::Refused(refusal) => Some(Parsed {
+            refusal: Some(refusal.clone()),
             ..Parsed::default()
-        })),
+        }),
     }
 }
 
@@ -813,10 +868,10 @@ fn unread(
         locations: Listed::Error(error.clone()),
         schedules: Listed::Error(error.clone()),
         backups: Listed::Error(error.clone()),
+        unread: Vec::new(),
         restores: Listed::Error(error.clone()),
         error: Some(error),
         namespace: namespace.unwrap_or(velero::server::DEFAULT).to_owned(),
-        server_available: false,
         total_backups: None,
         can_change: AccessReview::default(),
         can_restore: AccessReview::default(),
@@ -872,25 +927,40 @@ pub(super) struct VeleroBackups {
 
 /// The backups Velero keeps; none when it is not installed.
 pub(super) async fn velero_backups(cluster: &dyn Cluster) -> Result<VeleroBackups, ApiError> {
-    let failed = |error| VeleroBackups {
-        error: Some(error),
-        ..VeleroBackups::default()
-    };
-    let namespace = match velero_namespace(cluster).await? {
-        Velero::In(namespace) => namespace,
-        Velero::Several(namespaces) => {
-            return Ok(failed(several_veleros(&namespaces).0.to_status()));
-        }
-        Velero::NotInstalled(_) => return Ok(VeleroBackups::default()),
-        Velero::Refused(error) => return Ok(failed(error)),
-    };
-    let read = reading::<VeleroBackup>(cluster, &velero::BACKUPS, Some(&namespace))
+    Ok(backup_history(cluster, &velero_namespace(cluster).await?)
         .await?
-        .unwrap_or_default();
-    Ok(VeleroBackups {
+        .0)
+}
+
+pub(super) async fn backup_history(
+    cluster: &dyn Cluster,
+    at: &Velero,
+) -> Result<(VeleroBackups, Option<Reading<Status>>), ApiError> {
+    let error = match at {
+        Velero::In(namespace) => {
+            let runs = crate::cluster::modules::read_in(cluster, &velero::BACKUPS, Some(namespace))
+                .await
+                .map_err(|e| ApiError::from(e.into_problem(&velero::BACKUPS.resource().key())))?;
+            return Ok((history(&parsed(&runs).unwrap_or_default()), Some(runs)));
+        }
+        Velero::Several(namespaces) => Some(several_veleros(namespaces).0.to_status()),
+        Velero::NotInstalled(_) => None,
+        Velero::Refused(error) => Some(error.clone()),
+    };
+    Ok((
+        VeleroBackups {
+            error,
+            ..VeleroBackups::default()
+        },
+        None,
+    ))
+}
+
+fn history(read: &Parsed<VeleroBackup>) -> VeleroBackups {
+    VeleroBackups {
         error: read.error().cloned(),
-        backups: newest_first(&read, &BTreeMap::new(), &[], &Parsed::default()),
-    })
+        backups: newest_first(read, &BTreeMap::new(), &[], &Parsed::default()),
+    }
 }
 
 /// The cluster's backups through Velero: its locations with whether Velero reaches them, its
@@ -970,7 +1040,7 @@ async fn read_velero(
             ..unread(Some(namespace), error, providers)
         });
     }
-    let server_available = server_available(cluster, namespace).await?;
+    let servers = servers(cluster, namespace).await?;
     let bytes = v::volume_bytes(&volumes.objects);
     let mut readable_locations: Vec<v::Location> =
         locations.objects.iter().map(v::location).collect();
@@ -981,41 +1051,43 @@ async fn read_velero(
         .objects
         .iter()
         .map(|s| {
-            // Velero reads the times in its server's clock, which is UTC unless set otherwise.
-            let timing = v::Timing::of(s, now, |after| {
-                cron::next(&s.spec.schedule, &TimeZone::UTC, after)
-            });
-            let mut view = v::schedule(s, &readable_locations, &listed, timing);
-            let found = readable_locations
-                .iter()
-                .any(|l| Some(&l.name) == view.location.as_ref());
-            if !found {
-                view.location_errors.extend(locations.error().cloned());
-            }
-            if view.last_success.is_none() {
-                view.history_errors.extend(backups.error().cloned());
-            }
-            view
+            let view = v::schedule(s, &readable_locations, &listed, timing(s, now));
+            unsure(
+                view,
+                &readable_locations,
+                locations.error(),
+                backups.error(),
+            )
         })
         .collect();
     listed.truncate(SHOWN);
     readable_locations.sort_by(|a, b| (!a.default, &a.name).cmp(&(!b.default, &b.name)));
     let keys_from = keys_from(cluster, namespace, &readable_locations).await;
     readable_schedules.sort_by(|a, b| (!a.zeabur, &a.name).cmp(&(!b.zeabur, &b.name)));
-    let can_change = may_create(cluster, "schedules", namespace).await;
-    let can_restore = may_create(cluster, "restores", namespace).await;
     // What cannot be read may be the main location, a schedule or the newest backup, so no
     // verdict about them is certain.
     let missing = locations
         .error()
         .or_else(|| schedules.error())
         .or_else(|| backups.error());
-    let verdict = missing.map_or_else(
-        || Verdict::read(&readable_locations, &readable_schedules, &listed),
-        |error| Verdict::unknown(error.clone()),
-    );
+    let (unread, log_error) =
+        unread_in_buckets(cluster, &servers, &locations.objects, &backups).await;
+    let verdict = if !servers.iter().any(available) {
+        Verdict::of(VerdictState::ServerDown)
+    } else if let Some(error) = missing {
+        Verdict::unknown(error.clone())
+    } else {
+        Verdict::read(
+            &readable_locations,
+            keys_from.as_deref(),
+            &readable_schedules,
+            &listed,
+        )
+        .with(&unread)
+    };
     Ok(ClusterBackups {
         verdict,
+        unread,
         next_run: schedules
             .error()
             .is_none()
@@ -1024,47 +1096,176 @@ async fn read_velero(
         notice: Notice::default(),
         error: None,
         namespace: namespace.to_owned(),
-        server_available,
         locations: locations.listed(readable_locations, v::Location::unreadable),
         schedules: schedules.listed(readable_schedules, v::ScheduleView::unreadable),
         total_backups: backups.refusal.is_none().then_some(total_backups),
         backups: backups.listed(listed, v::BackupView::unreadable),
         restores: restores.listed(newest_restores(&restores), v::RestoreView::unreadable),
-        can_change,
-        can_restore,
+        can_change: may_create(cluster, "schedules", namespace).await,
+        can_restore: may_create(cluster, "restores", namespace).await,
         keys_from,
-        errors: volumes.refusal.into_iter().collect(),
+        errors: volumes.refusal.into_iter().chain(log_error).collect(),
         providers: providers(None),
     })
 }
 
-/// Whether a Deployment of Velero's server in `namespace` ([`velero::server::LABELS`]) has the
-/// condition `Available` and a replica available: a Deployment scaled to zero is `Available` too.
-async fn server_available(cluster: &dyn Cluster, namespace: &str) -> Result<bool, ApiError> {
-    let deployments: Vec<Deployment> = cluster.list(Some(namespace)).await.map_err(|error| {
-        read_problem(
-            error,
-            "Velero's Deployment",
-            list_read("apps", "deployments", Some(namespace)),
-        )
-    })?;
-    Ok(deployments.iter().any(|d| {
+/// `view` with what could not be read of its location and of its backups.
+fn unsure(
+    mut view: v::ScheduleView,
+    known: &[v::Location],
+    locations: Option<&Status>,
+    backups: Option<&Status>,
+) -> v::ScheduleView {
+    if !known
+        .iter()
+        .any(|l| Some(&l.name) == view.location.as_ref())
+    {
+        view.location_errors.extend(locations.cloned());
+    }
+    if view.last_success.is_none() {
+        view.history_errors.extend(backups.cloned());
+    }
+    view
+}
+
+/// When `schedule` runs. Velero reads its times in its server's clock, which is UTC unless set
+/// otherwise.
+fn timing(schedule: &VeleroSchedule, now: Timestamp) -> v::Timing {
+    v::Timing::of(schedule, now, |after| {
+        cron::next(&schedule.spec.schedule, &TimeZone::UTC, after)
+    })
+}
+
+/// The Deployments of Velero's server in `namespace` ([`velero::server::LABELS`]).
+async fn servers(cluster: &dyn Cluster, namespace: &str) -> Result<Vec<Deployment>, ApiError> {
+    let mut deployments: Vec<Deployment> =
+        cluster.list(Some(namespace)).await.map_err(|error| {
+            read_problem(
+                error,
+                "Velero's Deployment",
+                list_read("apps", "deployments", Some(namespace)),
+            )
+        })?;
+    deployments.retain(|d| {
         let labels = d.metadata.labels.as_ref();
-        let server = velero::server::LABELS.iter().any(|(key, value)| {
+        velero::server::LABELS.iter().any(|(key, value)| {
             labels.and_then(|l| l.get(*key)).map(String::as_str) == Some(*value)
-        });
-        let Some(status) = &d.status else {
-            return false;
-        };
-        server
-            && status.available_replicas.is_some_and(|n| n > 0)
+        })
+    });
+    Ok(deployments)
+}
+
+/// Whether `deployment` has the condition `Available` and a replica available: a Deployment
+/// scaled to zero is `Available` too.
+fn available(deployment: &Deployment) -> bool {
+    deployment.status.as_ref().is_some_and(|status| {
+        status.available_replicas.is_some_and(|n| n > 0)
             && status
                 .conditions
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
                 .any(|c| c.type_ == "Available" && c.status == "True")
-    }))
+    })
+}
+
+/// How long before the end of a location's last sync its errors are looked for: Velero records only
+/// when a sync ended. Only a sync that imports many backups takes longer, and the next one logs
+/// each backup that it cannot read again.
+const SYNC_TAKES: SignedDuration = SignedDuration::from_secs(30);
+/// The most bytes read of the server's log. It is a few kilobytes, unless a backup runs at the same
+/// time: Velero logs each object of it.
+const SYNC_LOG_BYTES: i64 = 8 << 20;
+
+/// The backups in the buckets of `locations` that Velero's last syncs could not read, and why
+/// the log of Velero's `servers` was not read, or not to its end. Nothing when `backups` were
+/// refused: a backup that Velero read since would be among them.
+async fn unread_in_buckets(
+    cluster: &dyn Cluster,
+    servers: &[Deployment],
+    locations: &[BackupStorageLocation],
+    backups: &Parsed<VeleroBackup>,
+) -> (Vec<UnreadBackup>, Option<Status>) {
+    let synced = |l: &BackupStorageLocation| Some(l.status.as_ref()?.last_synced_time.as_ref()?.0);
+    let oldest = locations.iter().filter_map(synced).min();
+    let (Some(oldest), None) = (oldest, &backups.refusal) else {
+        return (Vec::new(), None);
+    };
+    let options = LogOptions {
+        since_time: Some(oldest - SYNC_TAKES),
+        limit_bytes: Some(SYNC_LOG_BYTES),
+        ..LogOptions::default()
+    };
+    let log = match server_log(cluster, servers, options).await {
+        Ok(log) => log,
+        Err(error) => return (Vec::new(), Some(error)),
+    };
+    let listed = backups
+        .objects
+        .iter()
+        .filter_map(|b| b.metadata.name.as_deref())
+        .chain(backups.unparsed.iter().map(|b| b.name.as_str()))
+        .collect();
+    let found = locations
+        .iter()
+        .flat_map(|location| unread_backups(&log, location, &listed))
+        .collect();
+    let cut = i64::try_from(log.len()).is_ok_and(|read| read >= SYNC_LOG_BYTES);
+    let error = cut.then(|| {
+        Status::new(
+            503,
+            "ServiceUnavailable",
+            "Velero's log is too long to look for backups that it could not read.",
+        )
+    });
+    (found, error)
+}
+
+/// The part `options` ask for of the log of a running pod of `servers`; empty without one.
+async fn server_log(
+    cluster: &dyn Cluster,
+    servers: &[Deployment],
+    options: LogOptions,
+) -> Result<String, Status> {
+    let Some(namespace) = servers
+        .first()
+        .and_then(|d| d.metadata.namespace.as_deref())
+    else {
+        return Ok(String::new());
+    };
+    let pods: Vec<Pod> = cluster
+        .list(Some(namespace))
+        .await
+        .map_err(|e| crate::views::unread(list_read("", "pods", Some(namespace)), e))?;
+    let running = pods.iter().find_map(|pod| {
+        let spec = servers
+            .iter()
+            .filter_map(|d| d.spec.as_ref())
+            .find(|spec| {
+                pod.metadata
+                    .labels
+                    .as_ref()
+                    .is_some_and(|labels| selector::matches(&spec.selector, labels))
+            })?;
+        let phase = pod.status.as_ref()?.phase.as_deref()?;
+        (phase == "Running").then_some((pod.metadata.name.as_deref()?, spec))
+    });
+    let Some((pod, spec)) = running else {
+        return Ok(String::new());
+    };
+    let options = LogOptions {
+        container: spec
+            .template
+            .spec
+            .as_ref()
+            .and_then(|s| s.containers.first())
+            .map(|c| c.name.clone()),
+        ..options
+    };
+    cluster
+        .pod_logs(namespace, pod, &options)
+        .await
+        .map_err(|e| crate::views::unread(get_read("", "pods/log", Some(namespace), pod), e))
 }
 
 /// Why K8up's schedules could not be read cluster-wide: not installed, or refused.
@@ -1161,10 +1362,6 @@ fn unreadable(e: &impl std::fmt::Display) -> ApiError {
     ))
 }
 
-fn invalid(detail: String) -> ApiError {
-    ApiError::from(Problem::new(Kind::Invalid, detail))
-}
-
 /// The creation of the object `after` as the write of a plan. `after` is the body the write sends,
 /// so it is a `Value`: an edge.
 #[expect(
@@ -1172,8 +1369,7 @@ fn invalid(detail: String) -> ApiError {
     reason = "a plan write carries the raw object of any kind"
 )]
 fn create(resource: &ResourceRef, namespace: &str, name: &str, after: Value) -> ClusterWrite {
-    let shown = after.clone();
-    ClusterWrite::create(WriteTarget::of(resource, namespace, name), after, &shown)
+    ClusterWrite::create(WriteTarget::of(resource, namespace, name), after)
 }
 
 /// The change of `before` into `after`: a creation, or a patch of `spec` that refuses an object
@@ -1204,29 +1400,45 @@ where
         return Ok(None);
     }
     let operations = vec![
-        json!({"op": "test", "path": "/metadata/resourceVersion", "value": version(Some(before))}),
-        json!({"op": "add", "path": "/spec", "value": after.get("spec")}),
+        test("/metadata/resourceVersion", json!(version(Some(before)))),
+        add("/spec", json!(after.get("spec"))),
     ];
     Ok(Some(ClusterWrite::new(
         WriteTarget::of(resource, namespace, name),
         Write::patch(before.meta().uid.as_deref(), operations),
-        Some(&current),
-        Some(&after),
     )))
 }
 
 /// The location Zeabur edits: the default one, else the one named `default`.
-pub(crate) fn chosen_location(
-    locations: &[BackupStorageLocation],
-) -> Option<&BackupStorageLocation> {
-    locations
-        .iter()
-        .find(|l| v::location(l).default)
-        .or_else(|| {
-            locations
-                .iter()
-                .find(|l| l.metadata.name.as_deref() == Some(v::LOCATION))
-        })
+fn chosen_location(locations: &[BackupStorageLocation]) -> Option<&BackupStorageLocation> {
+    v::location_for(locations, None, location_fields)
+}
+
+fn location_fields(location: &BackupStorageLocation) -> (&str, bool) {
+    (
+        location.metadata.name.as_deref().unwrap_or_default(),
+        location.spec.default == Some(true),
+    )
+}
+
+/// The location that holds `backup`: the one it names, and no other when that one is gone. Velero
+/// writes the name into every backup it runs; without one it is the default location.
+pub(crate) fn location_of<'a>(
+    backup: &VeleroBackup,
+    locations: &'a [BackupStorageLocation],
+) -> Result<&'a BackupStorageLocation, ApiError> {
+    let named = backup.spec.storage_location.as_deref();
+    v::location_for(locations, named, location_fields).ok_or_else(|| {
+        let backup = backup.metadata.name.as_deref().unwrap_or_default();
+        ApiError::from(Problem::new(
+            Kind::NotFound,
+            format!(
+                "Backup {backup} is in the storage location {}, which Velero doesn't have. \
+                     Add the location again to use the backup.",
+                named.unwrap_or(v::LOCATION)
+            ),
+        ))
+    })
 }
 
 fn zeabur_schedule(schedules: &[VeleroSchedule]) -> Option<&VeleroSchedule> {
@@ -1292,7 +1504,6 @@ async fn location_writes(
             }
             value(&secret)
         };
-        let shown = annotated(v::credentials_secret(namespace, HIDDEN))?;
         // Keys copied from a destination are read again at apply, so the newest keys are written.
         let written = if destination.is_some() {
             FILLED_AT_APPLY
@@ -1300,15 +1511,11 @@ async fn location_writes(
             file.as_str()
         };
         let write = match existing.as_ref() {
-            None => Write::Create {
-                body: annotated(v::credentials_secret(namespace, written))?,
-            },
+            None => Write::create(annotated(v::credentials_secret(namespace, written))?),
             Some(existing) => {
                 let mut operations = vec![
-                    json!({"op": "test", "path": "/metadata/resourceVersion",
-                           "value": version(Some(existing))}),
-                    json!({"op": "add", "path": "/stringData",
-                           "value": { v::CREDENTIALS_KEY: written }}),
+                    test("/metadata/resourceVersion", json!(version(Some(existing)))),
+                    add("/stringData", json!({ v::CREDENTIALS_KEY: written })),
                 ];
                 operations.extend(s3_destinations::mark_ops(
                     &existing.metadata,
@@ -1321,8 +1528,6 @@ async fn location_writes(
         let mut write = ClusterWrite::new(
             WriteTarget::of(&secrets(), namespace, v::CREDENTIALS),
             write,
-            None,
-            Some(&shown),
         );
         if let Some(destination) = destination {
             write.fill = Some(Fill::S3CredentialsFile {
@@ -1376,25 +1581,18 @@ async fn ca_write(
         })?
         .map(typed)
         .transpose()?;
-    let shown = value(&v::ca_secret(namespace, pem))?;
-    let write = existing.as_ref().map_or_else(
-        || Write::Create {
-            body: shown.clone(),
-        },
-        |existing| {
-            let operations = vec![
-                json!({"op": "test", "path": "/metadata/resourceVersion",
-                       "value": version(Some(existing))}),
-                json!({"op": "add", "path": "/stringData", "value": { v::CA_KEY: pem }}),
-            ];
-            Write::patch(existing.metadata.uid.as_deref(), operations)
-        },
-    );
+    let write = if let Some(existing) = &existing {
+        let operations = vec![
+            test("/metadata/resourceVersion", json!(version(Some(existing)))),
+            add("/stringData", json!({ v::CA_KEY: pem })),
+        ];
+        Write::patch(existing.metadata.uid.as_deref(), operations)
+    } else {
+        Write::create(value(&v::ca_secret(namespace, pem))?)
+    };
     Ok(ClusterWrite::new(
         WriteTarget::of(&secrets(), namespace, v::CA),
         write,
-        None,
-        Some(&shown),
     ))
 }
 
@@ -1432,7 +1630,6 @@ async fn backup_key_write(
     let mut write = ClusterWrite::create(
         WriteTarget::of(&secrets(), namespace, v::BACKUP_KEY),
         value(&v::backup_key_secret(namespace, FILLED_AT_APPLY))?,
-        &value(&v::backup_key_secret(namespace, HIDDEN))?,
     );
     sealer.seal(
         &mut write,
@@ -1504,11 +1701,17 @@ fn copy_namespace(into: &str, source: &Namespace) -> Result<Value, ApiError> {
 /// The backup `backup` in Velero's namespace `namespace`, once it has finished and holds
 /// `source`.
 async fn finished_backup(
+    state: &AppState,
     cluster: &dyn Cluster,
     namespace: &str,
     backup: &str,
     source: &str,
-) -> Result<(), ApiError> {
+    whole_project: bool,
+) -> Result<Option<v::Inventory>, ApiError> {
+    use velero::holds::Holds;
+    if source.is_empty() {
+        return Err(invalid("Choose the namespace to restore.".to_owned()));
+    }
     let found: VeleroBackup = cluster
         .find_object(&velero::BACKUPS.resource(), Some(namespace), backup)
         .await
@@ -1532,10 +1735,30 @@ async fn finished_backup(
             "Backup {backup} has not finished, so it cannot be restored."
         )));
     }
-    if let Some(problem) = v::restore_problem(&view.namespaces, source) {
-        return Err(invalid(problem));
+    let missing = || invalid(format!("The backup doesn't hold the namespace {source}."));
+    if whole_project && found.spec.holds_whole_projects() != Holds::Yes {
+        return Err(invalid(format!(
+            "Zeabur can't confirm that the backup covers the whole project {source}."
+        )));
     }
-    Ok(())
+    let inventory = match found.spec.takes_namespace(source) {
+        Holds::Yes => None,
+        Holds::No => return Err(missing()),
+        Holds::Unclear => {
+            let list = backup_download::resource_list(state, cluster, backup).await?;
+            if !list
+                .get("v1/Namespace")
+                .is_some_and(|names| names.iter().any(|name| name == source))
+            {
+                return Err(missing());
+            }
+            Some(v::inventory(&list, source))
+        }
+    };
+    let locations = locations(cluster, namespace)
+        .await?
+        .ok_or_else(not_installed)?;
+    location_of(&found, &locations).map(|_location| inventory)
 }
 
 /// The namespace `source` as it is in `backup`, with only the fields Velero brings back: its
@@ -1582,7 +1805,7 @@ async fn restore_writes(
     made: Option<&str>,
     computed: &mut Computed,
 ) -> Result<Vec<ClusterWrite>, ApiError> {
-    finished_backup(cluster, namespace, backup, source).await?;
+    let inventory = finished_backup(state, cluster, namespace, backup, source, true).await?;
     let original = namespace_object(cluster, source).await?;
     let name = made.unwrap_or_default();
     let mut writes = Vec::new();
@@ -1620,20 +1843,16 @@ async fn restore_writes(
                 &ResourceRef::of::<ConfigMap>(),
                 namespace,
                 name,
-                modifier.clone(),
+                modifier,
             ));
             // Velero reads the resource modifier as it starts the restore, so the modifier is made
             // first and gets its owner after.
             let body = v::owned_by(name, FILLED_AT_APPLY);
-            let mut after = modifier.clone();
-            json_patch::merge(&mut after, &body);
             owned = Some(ClusterWrite {
                 fill: Some(Fill::OwnerUid),
                 ..ClusterWrite::new(
                     WriteTarget::of(&ResourceRef::of::<ConfigMap>(), namespace, name),
                     Write::MergePatch { uid: None, body },
-                    Some(&modifier),
-                    Some(&after),
                 )
             });
             Some(into)
@@ -1643,7 +1862,7 @@ async fn restore_writes(
         source: source.to_owned(),
         into: into.unwrap_or(source).to_owned(),
         same_name: into.is_none(),
-        inventory: None,
+        inventory,
         error: None,
     });
     let object = value(&v::restore_object(namespace, name, backup, source, into))?;
@@ -1723,7 +1942,7 @@ async fn attach_writes(
     made: Option<&str>,
     computed: &mut Computed,
 ) -> Result<Vec<ClusterWrite>, ApiError> {
-    finished_backup(cluster, namespace, backup, source).await?;
+    finished_backup(state, cluster, namespace, backup, source, false).await?;
     namespace_object(cluster, source).await?.ok_or_else(|| {
         ApiError::from(Problem::new(
             Kind::NotFound,
@@ -1922,14 +2141,7 @@ async fn compute(
     Ok(computed)
 }
 
-/// The catalog's Velero component can render just one location, named default. Both
-/// explicit settings and migrated inputs live in the same layer. An empty list hands
-/// the retained location to Backups. Recheck on apply before writing even the keys.
-#[expect(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "the component layer holds arbitrary Helm values"
-)]
+/// An empty list hands the retained location to Backups.
 async fn check_location_owner(
     cluster: &dyn Cluster,
     writes: &[ClusterWrite],
@@ -1942,50 +2154,32 @@ async fn check_location_owner(
     if !writes.iter().any(|w| w.target == location) {
         return Ok(());
     }
-    let namespace = Some(CHART_NAMESPACE);
-    let name = velero::server::DEFAULT;
-    let config = cluster
-        .find::<HelmChartConfig>(namespace, name)
-        .await
-        .map_err(|e| {
-            read_problem(
-                e,
-                "HelmChartConfig velero",
-                get_read("helm.cattle.io", "helmchartconfigs", namespace, name),
-            )
-        })?;
-    let configured = config
-        .as_ref()
-        .and_then(|c| c.spec.values.as_ref())
-        .and_then(|values| values.pointer("/configuration/backupStorageLocation"))
-        .and_then(Value::as_array)
-        .is_some_and(|locations| {
-            locations.iter().any(|l| {
-                l.get("name").and_then(Value::as_str).unwrap_or(v::LOCATION) == v::LOCATION
-            })
-        });
-    let chart = cluster
-        .find::<HelmChart>(namespace, name)
-        .await
-        .map_err(|e| {
-            read_problem(
-                e,
-                "HelmChart velero",
-                get_read("helm.cattle.io", "helmcharts", namespace, name),
-            )
-        })?;
-    let legacy = chart
-        .as_ref()
-        .and_then(|c| c.metadata.annotations.as_ref())
-        .and_then(|a| a.get(zeabur_catalog::migrate::INPUTS))
-        .is_some_and(|inputs| zeabur_catalog::migrate::has_velero_location(inputs));
-    if configured || legacy {
+    if location_in_settings(cluster).await? {
         return Err(ApiError::from(Problem::new(
             Kind::Conflict,
-            "The Velero component manages the default backup location. Change the destination in its settings, or set configuration.backupStorageLocation to [] there, wait for Helm to finish, then try again in Backups.",
+            "Velero's settings hold the backup location. Move it out of the settings first, then try again. The steps: https://oss.zeabur.com/docs/zeabur/upgrade/catalog-v4#velero",
         )));
     }
     Ok(())
+}
+
+pub(super) async fn location_in_settings(cluster: &dyn Cluster) -> Result<bool, ApiError> {
+    let path = "configuration.backupStorageLocation";
+    let set = super::components::helm_value(cluster, velero::server::DEFAULT, path).await?;
+    Ok(set.is_some_and(|locations| locations.as_array().is_some_and(|l| !l.is_empty())))
+}
+
+/// Whether the location that Catalog v3 made still signs in with the keys the chart mounts, which
+/// Catalog v4 no longer does. It stays when the settings give it up and when Velero is removed.
+/// Catalog v3 fixed its `caCertRef` to the Secret `velero-ca`.
+pub(super) async fn location_reads_chart_keys(cluster: &dyn Cluster) -> Result<bool, ApiError> {
+    let found = locations(cluster, velero::server::DEFAULT).await?;
+    let made =
+        (found.into_iter().flatten()).find(|l| l.metadata.name.as_deref() == Some(v::LOCATION));
+    Ok(made.is_some_and(|l| {
+        let ca = l.spec.object_storage.ca_cert_ref;
+        l.spec.credential.is_none() && ca.is_some_and(|ca| ca.name == "velero-ca")
+    }))
 }
 
 /// Works out what setting the backup location or Zeabur's schedule, pausing or resuming it,
@@ -2003,6 +2197,11 @@ pub(crate) async fn plan(
     Person(cluster): Person,
     Json(request): Json<BackupsPlanRequest>,
 ) -> Result<Json<BackupsPlan>, ApiError> {
+    if let BackupsPlanRequest::Schedule { cron, .. } = &request
+        && !cron::numeric(cron)
+    {
+        return Err(invalid("Enter five cron fields, such as 0 3 * * *."));
+    }
     let sealer = crate::writes::sealer(&state, cluster.as_ref()).await?;
     let namespace = installed_velero(cluster.as_ref()).await?;
     let Found::Read(objects) = objects(cluster.as_ref(), &namespace).await? else {
@@ -2027,15 +2226,18 @@ pub(crate) async fn plan(
         &sealer,
     )
     .await?;
-    if let (Some(copy), BackupsPlanRequest::Restore { backup, .. }) =
-        (computed.copy.as_mut(), &request)
-    {
+    if let (Some(copy), BackupsPlanRequest::Restore { backup, .. }) = (
+        computed.copy.as_mut().filter(|c| c.inventory.is_none()),
+        &request,
+    ) {
         match backup_download::resource_list(&state, cluster.as_ref(), backup).await {
             Ok(list) => copy.inventory = Some(v::inventory(&list, &copy.source)),
+            Err(e) if made_with_another_key(&e) => return Err(e),
             Err(e) => copy.error = Some(e.0.to_status()),
         }
     }
     check_location_owner(cluster.as_ref(), &computed.writes).await?;
+    crate::writes::review(cluster.as_ref(), &mut computed.writes).await?;
     let restoring = restores(&request);
     let (backup, restore) = if !restoring {
         (made.clone(), None)
@@ -2115,8 +2317,8 @@ fn created<'a>(writes: &'a [ClusterWrite], resource: &ResourceRef) -> Option<&'a
         .find(|t| t.is(&resource.group, &resource.resource))
 }
 
-/// Carries out a backups plan: checks each write is one this module makes, dry-runs every
-/// write, then writes.
+/// Carries out a backups plan: checks each write is one this module makes, then
+/// writes.
 #[utoipa::path(post, path = "/api/v1/cluster/backups/apply", tag = "cluster",
     operation_id = "applyClusterBackups", request_body = BackupsApply,
     responses((status = 200, body = BackupsApplied),
@@ -2171,8 +2373,6 @@ mod tests {
             ..ClusterWrite::new(
                 WriteTarget::of(&ResourceRef::of::<ConfigMap>(), "velero", "b-1"),
                 Write::MergePatch { uid: None, body },
-                None,
-                None,
             )
         };
         let owned = v::owned_by("b-1", FILLED_AT_APPLY);
@@ -2188,14 +2388,14 @@ mod tests {
     }
 
     #[test]
-    fn a_schedule_left_out_is_daily_at_three_kept_a_week() {
+    fn a_schedule_left_out_is_daily_at_three_and_leaves_retention_alone() {
         let request: BackupsPlanRequest =
             serde_json::from_value(serde_json::json!({"op":"schedule"})).unwrap();
         assert_eq!(
             request,
             BackupsPlanRequest::Schedule {
                 cron: "0 3 * * *".to_owned(),
-                keep_days: 7,
+                keep_days: None,
                 namespaces: Vec::new(),
             }
         );

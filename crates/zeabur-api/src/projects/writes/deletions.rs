@@ -107,9 +107,14 @@ pub(super) fn refuse_unread_users(
 /// Whether `changes` delete an object with what goes with it (`owned`): what only a workload
 /// uses, or what Zeabur made for a database.
 pub(super) fn takes_dependents(changes: &[Change]) -> bool {
-    changes
-        .iter()
-        .any(|c| matches!(c, Change::Delete { owned: true, .. }))
+    changes.iter().any(|c| {
+        matches!(
+            c,
+            Change::Delete { owned: true, .. }
+                | Change::StopKeepingFile { .. }
+                | Change::RemoveBuild { .. }
+        )
+    })
 }
 
 /// Refuses (`409`) a reviewed `DELETE` that `fresh`, the plan made again from the same changes
@@ -128,11 +133,16 @@ pub(super) fn still_deleted(
     fresh: &[ReviewedWrite],
 ) -> Result<(), ApiError> {
     let deletes = |w: &&ReviewedWrite| matches!(w.write, Write::Delete { .. });
-    let Some(stale) = reviewed
-        .iter()
-        .filter(deletes)
-        .find(|r| !fresh.iter().filter(deletes).any(|f| f.target == r.target))
-    else {
+    let uid = |w: &ReviewedWrite| {
+        let Write::Delete { uid, .. } = &w.write else {
+            return None;
+        };
+        uid.clone()
+    };
+    let Some(stale) = reviewed.iter().filter(deletes).find(|r| {
+        let same = |f: &&ReviewedWrite| f.target == r.target && uid(f) == uid(r);
+        !fresh.iter().filter(deletes).any(|f| same(&f))
+    }) else {
         return Ok(());
     };
     Err(ApiError::from(Problem::new(
@@ -169,6 +179,7 @@ pub(super) async fn reclaim_policies(
     request: &PlanRequest,
     resume: &[ResumedObject],
     snapshot: &zeabur_graph::Snapshot,
+    owners: &[zeabur_graph::OwnerObject],
     http_routes: &[zeabur_model::http_route::HttpRoute],
     objects: &[Fetched],
 ) -> Result<BTreeMap<String, String>, ApiError> {
@@ -206,7 +217,7 @@ pub(super) async fn reclaim_policies(
             .iter()
             .find(|f| &f.resource == resource && f.name == name)
         {
-            let data = zeabur_plan::data_claims(resource, &found.object, snapshot)?;
+            let data = zeabur_plan::data_claims(resource, &found.object, snapshot, owners)?;
             claims.extend(data.made);
             claims.extend(data.named);
         }

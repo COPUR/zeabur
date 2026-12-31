@@ -30,6 +30,7 @@ pub mod cluster;
 pub mod crd;
 pub mod holds;
 pub mod server;
+pub mod sync_log;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 #[expect(
@@ -136,9 +137,13 @@ fn may_hold(read: &Read, name: &str, targets: Vec<Target>) -> Unread {
     }
 }
 
-/// How a backup in `phase` went.
-pub(crate) const fn outcome(phase: Option<&BackupPhase>) -> Outcome {
-    match phase {
+/// A finished backup can still have errors. `status.progress` is no evidence: it can be stale.
+fn backup_outcome(backup: &Backup) -> Outcome {
+    let status = backup.status.as_ref();
+    match status.and_then(|s| s.phase.as_ref()) {
+        Some(BackupPhase::Completed) if status.and_then(|s| s.errors).unwrap_or_default() > 0 => {
+            Outcome::PartiallyFailed
+        }
         Some(BackupPhase::Completed) => Outcome::Succeeded,
         Some(BackupPhase::PartiallyFailed) => Outcome::PartiallyFailed,
         Some(BackupPhase::Failed | BackupPhase::FailedValidation) => Outcome::Failed,
@@ -155,10 +160,6 @@ pub(crate) const fn outcome(phase: Option<&BackupPhase>) -> Outcome {
         | None => Outcome::Running,
         Some(BackupPhase::Deleting) => Outcome::Unknown,
     }
-}
-
-fn backup_outcome(backup: &Backup) -> Outcome {
-    outcome(backup.status.as_ref().and_then(|s| s.phase.as_ref()))
 }
 
 /// Whether one of `backups` holds the project `namespace` and is in its store. A backup that does
@@ -275,6 +276,7 @@ pub fn findings(
             restore_from: None,
             location: None,
             location_unknown: false,
+            recorded: None,
             object: Some(BACKUPS.object(object_namespace, object_name)),
         };
         let backup = match try_parsed::<Backup>(object) {
@@ -515,11 +517,11 @@ mod tests {
     fn standing(
         schedules: &[DynamicObject],
         backups: &[DynamicObject],
-    ) -> Vec<(crate::backups::CoverageState, bool, Vec<String>)> {
+    ) -> Vec<(crate::database_standing::BackupState, bool, Vec<String>)> {
         let volumes = ["data".to_owned()];
         let found = findings("shop", schedules, backups, &volumes);
         crate::backups::coverage(
-            &crate::backups::targets("shop", &volumes, &[]),
+            &crate::backups::targets("shop", &volumes),
             std::slice::from_ref(&found),
         )
         .into_iter()
@@ -545,27 +547,27 @@ mod tests {
 
     #[test]
     fn a_backup_that_leaves_out_pods_or_claims_is_no_backup_of_a_volume() {
-        use crate::backups::CoverageState;
+        use crate::database_standing::BackupState;
         for left_out in ["pods", "persistentvolumeclaims"] {
             let filters = serde_json::json!({"excludedResources": [left_out]});
             let volume = &standing(
                 &[filtered("Schedule", "daily", &filters)],
                 &[filtered("Backup", "daily-1", &filters)],
             )[0];
-            assert_eq!(volume, &(CoverageState::Unscheduled, false, Vec::new()));
+            assert_eq!(volume, &(BackupState::Unscheduled, false, Vec::new()));
         }
         let settings = serde_json::json!({"includedResources": ["configmaps", "secrets"]});
         for target in standing(
             &[filtered("Schedule", "daily", &settings)],
             &[filtered("Backup", "daily-1", &settings)],
         ) {
-            assert_eq!(target, (CoverageState::Unscheduled, false, Vec::new()));
+            assert_eq!(target, (BackupState::Unscheduled, false, Vec::new()));
         }
     }
 
     #[test]
     fn a_backup_by_labels_leaves_the_state_unknown_unless_another_one_holds_everything() {
-        use crate::backups::CoverageState;
+        use crate::database_standing::BackupState;
         let by_label = serde_json::json!({"labelSelector": {"matchLabels": {"app": "web"}}});
         let some = filtered("Schedule", "some", &by_label);
         let some_done = filtered("Backup", "some-1", &by_label);
@@ -574,17 +576,17 @@ mod tests {
         for target in standing(std::slice::from_ref(&some), &[]) {
             assert_eq!(
                 target,
-                (CoverageState::Unknown, false, vec!["some".to_owned()])
+                (BackupState::Unknown, false, vec!["some".to_owned()])
             );
         }
         for target in standing(&[], std::slice::from_ref(&some_done)) {
             assert_eq!(
                 target,
-                (CoverageState::Unknown, false, vec!["some-1".to_owned()])
+                (BackupState::Unknown, false, vec!["some-1".to_owned()])
             );
         }
         for target in standing(&[some, whole], &[some_done, whole_done]) {
-            assert_eq!(target, (CoverageState::Ok, true, Vec::new()));
+            assert_eq!(target, (BackupState::Ok, true, Vec::new()));
         }
     }
 }

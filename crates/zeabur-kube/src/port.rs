@@ -13,6 +13,7 @@ use std::pin::Pin;
 
 use futures_util::Stream;
 use futures_util::future::BoxFuture;
+use json_patch::PatchOperation;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
@@ -49,14 +50,6 @@ pub type EachObject<'a> = dyn FnMut(&RawValue) -> Result<(), ClusterError> + Sen
 
 /// Lines of a followed log, as they arrive.
 pub type LogLines = Pin<Box<dyn Stream<Item = Result<String, ClusterError>> + Send>>;
-
-/// The states of one object, as [`Cluster::watch_object`] follows it: `None` while it does not
-/// exist.
-///
-/// Edge: the object is of any kind.
-#[expect(clippy::disallowed_types, reason = "the object is of any kind")]
-pub type ObjectStates<'a> =
-    Pin<Box<dyn Stream<Item = Result<Option<DynamicObject>, ClusterError>> + Send + 'a>>;
 
 /// A command run in a container ([`Cluster::exec`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +119,19 @@ pub struct ExecStream {
 impl std::fmt::Debug for ExecStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecStream").finish_non_exhaustive()
+    }
+}
+
+/// The process owns the other end of stdin. Stop writing as soon as it exits.
+pub(crate) async fn write_until_exit<E>(
+    exit: impl Future<Output = ExitStatus>,
+    write: impl Future<Output = Result<(), E>>,
+) -> (ExitStatus, Result<(), E>) {
+    tokio::pin!(exit);
+    tokio::select! {
+        biased;
+        written = write => (exit.await, written),
+        status = &mut exit => (status, Ok(())),
     }
 }
 
@@ -257,7 +263,16 @@ pub trait Cluster: Send + Sync {
         &'a self,
         namespace: &'a str,
         name: &'a str,
-    ) -> Answer<'a, BTreeMap<String, Vec<u8>>>;
+    ) -> Answer<'a, BTreeMap<String, Vec<u8>>> {
+        Box::pin(async move { Ok(self.reveal_versioned_secret(namespace, name).await?.values) })
+    }
+
+    /// The values and version from the same explicit Secret read.
+    fn reveal_versioned_secret<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+    ) -> Answer<'a, RevealedSecret>;
 
     /// The pods of every namespace that are not finished (`status.phase` neither `Succeeded` nor
     /// `Failed`, the selection `kubectl describe node` makes), in pages of 500, stopping after
@@ -333,6 +348,25 @@ pub trait Cluster: Send + Sync {
         namespace: Option<&'a str>,
     ) -> Answer<'a, Option<Vec<ObjectMeta>>>;
 
+    /// Only metadata of objects named `name`, across namespaces when none is given.
+    fn named_metadata<'a>(
+        &'a self,
+        resource: &'a ResourceRef,
+        namespace: Option<&'a str>,
+        name: &'a str,
+    ) -> Answer<'a, Vec<ObjectMeta>> {
+        Box::pin(async move {
+            let items = self
+                .list_metadata(resource, namespace)
+                .await?
+                .ok_or_else(|| ClusterError::Decode("Resource list missing".to_owned()))?;
+            Ok(items
+                .into_iter()
+                .filter(|m| m.name.as_deref() == Some(name))
+                .collect())
+        })
+    }
+
     /// [`Cluster::list_metadata`] for a resource discovery has just named: no discovery check,
     /// and answered from kube-apiserver's watch cache when it can be (possibly slightly behind).
     /// See [`crate::objects`].
@@ -370,6 +404,15 @@ pub trait Cluster: Send + Sync {
         namespace: Option<&'a str>,
     ) -> Answer<'a, RawList>;
 
+    /// As [`Self::list_raw`], with a server-side selector for `key=value`.
+    fn list_raw_labelled<'a>(
+        &'a self,
+        resource: &'a ResourceRef,
+        namespace: Option<&'a str>,
+        key: &'a str,
+        value: &'a str,
+    ) -> Answer<'a, RawList>;
+
     /// Only the metadata of the objects of a built-in kind in `namespace` (every namespace when
     /// `None`) that carry the label `key` with `value`: one list with a label selector, no
     /// discovery check first, and a refusal is an error.
@@ -380,6 +423,9 @@ pub trait Cluster: Send + Sync {
         key: &'a str,
         value: &'a str,
     ) -> Answer<'a, Vec<ObjectMeta>>;
+
+    /// Events in the namespace matching a server-side field selector.
+    fn list_events<'a>(&'a self, namespace: &'a str, fields: &'a str) -> Answer<'a, Vec<Event>>;
 
     /// One object of `resource`; `None` when its API is not installed, a `404` error when the
     /// object does not exist ([`ClusterExt::find_object`] makes that `None` too). A Secret's
@@ -396,21 +442,6 @@ pub trait Cluster: Send + Sync {
         namespace: Option<&'a str>,
         name: &'a str,
     ) -> Answer<'a, Option<DynamicObject>>;
-
-    /// One object of `resource` (`None` while it does not exist): first as it is, then after
-    /// each change, until `timeout` passes. Lists it, then watches from the list's
-    /// `resourceVersion` with bookmarks, and lists again on `410 Gone` [k8s-watch]; the person
-    /// needs `list` and `watch`. The stream ends at the first error. A Secret's values are
-    /// hidden ([`crate::objects`]).
-    ///
-    /// [k8s-watch]: https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes
-    fn watch_object<'a>(
-        &'a self,
-        resource: &'a ResourceRef,
-        namespace: Option<&'a str>,
-        name: &'a str,
-        timeout: std::time::Duration,
-    ) -> ObjectStates<'a>;
 
     // ── Writes ───────────────────────────────────────────────────────────────────────────────
     // Each write is one request as the person; kube-apiserver authorises it with their rights.
@@ -757,6 +788,14 @@ pub struct ClusterWorkload {
     ///
     /// [`toleration_lists`]: zeabur_model::tolerations::toleration_lists
     pub tolerations: Vec<Vec<Toleration>>,
+    /// The `PersistentVolumeClaim`s its pod template names.
+    pub claims: Vec<String>,
+    /// The names of a `StatefulSet`'s claim templates. Each replica has a claim of each.
+    pub claim_templates: Vec<String>,
+    /// The number of a `StatefulSet`'s first replica.
+    pub first_ordinal: u64,
+    /// The replicas it asks for; 0 when its kind has none.
+    pub replicas: u64,
 }
 
 /// The workload a pod runs for.
@@ -773,6 +812,8 @@ pub struct PodWorkload {
 /// The requests and limits of one container, as Kubernetes quantities (`250m`, `512Mi`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContainerResources {
+    /// Empty for pod-level resources.
+    pub name: String,
     /// `resources.requests`.
     pub requests: BTreeMap<String, String>,
     /// `resources.limits`.
@@ -798,6 +839,18 @@ impl<K> Default for Reduced<K> {
             truncated: false,
         }
     }
+}
+
+/// When an event last happened. Events written through the core/v1 API have no `series` or
+/// `eventTime`; their times are in the deprecated fields.
+#[must_use]
+pub fn last_seen(event: &Event) -> Option<k8s_openapi::jiff::Timestamp> {
+    event
+        .series
+        .as_ref()
+        .map(|s| s.last_observed_time.0)
+        .or_else(|| event.deprecated_last_timestamp.as_ref().map(|t| t.0))
+        .or_else(|| event.event_time.as_ref().map(|t| t.0))
 }
 
 /// Events of the whole cluster, as far as they were read.
@@ -873,11 +926,11 @@ pub enum WriteBody {
         /// The object, `apiVersion`, `kind` and `metadata` included.
         object: WireJson,
     },
-    /// An RFC 6902 JSON Patch, an array of operations [rfc6902]; its `test` operations make it
+    /// An RFC 6902 JSON Patch [rfc6902]; its `test` operations make it
     /// all-or-nothing against what was read.
     ///
     /// [rfc6902]: https://www.rfc-editor.org/rfc/rfc6902
-    JsonPatch(WireJson),
+    JsonPatch(Vec<PatchOperation>),
     /// An RFC 7386 JSON Merge Patch [rfc7386]: the fields it names are set, a `null` removes one,
     /// and nothing is tested against what was read.
     ///
@@ -912,7 +965,7 @@ pub enum WriteBody {
     /// `pods/ephemeralcontainers`.
     ///
     /// [k8s-ephemeral]: https://kubernetes.io/docs/concepts/workloads/pods/ephemeral-containers/
-    EphemeralContainers(WireJson),
+    EphemeralContainers(Vec<PatchOperation>),
     /// A deletion, `DELETE` of the object with background propagation and these
     /// [`Preconditions`]; refused (`409 Conflict`) when the object no longer meets them.
     Delete(Preconditions),
@@ -946,7 +999,7 @@ pub struct Preconditions {
 }
 
 /// One write to one object.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WriteRequest {
     /// The object.
     pub target: ObjectTarget,
@@ -956,6 +1009,19 @@ pub struct WriteRequest {
     ///
     /// [k8s-dry-run]: https://kubernetes.io/docs/reference/using-api/api-concepts/#dry-run
     pub dry_run: bool,
+}
+
+impl std::fmt::Debug for WriteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("WriteRequest");
+        out.field("target", &self.target)
+            .field("dry_run", &self.dry_run);
+        if self.target.resource().is_secret() {
+            out.finish_non_exhaustive()
+        } else {
+            out.field("body", &self.body).finish()
+        }
+    }
 }
 
 /// A token kube-apiserver issued ([`Cluster::request_token`]). Shown once; never logged.
@@ -1024,10 +1090,28 @@ pub struct LogOptions {
     pub limit_bytes: Option<i64>,
     /// Only lines newer than this many seconds.
     pub since_seconds: Option<i64>,
+    /// Only lines from this time on, in the node's clock; not with `since_seconds`.
+    pub since_time: Option<k8s_openapi::jiff::Timestamp>,
     /// The previous instance of the container (after a restart).
     pub previous: bool,
     /// Prefix each line with its RFC 3339 timestamp.
     pub timestamps: bool,
+}
+
+/// The result of one explicit read. Never log the values.
+pub struct RevealedSecret {
+    /// The version read with the values.
+    pub resource_version: Option<String>,
+    /// The bytes by key.
+    pub values: BTreeMap<String, Vec<u8>>,
+}
+
+impl std::fmt::Debug for RevealedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealedSecret")
+            .field("resource_version", &self.resource_version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A Secret without its values: what the projection may know about it.

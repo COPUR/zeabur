@@ -1,3 +1,4 @@
+import { forAll } from "@/test/property"
 import { describe, expect, test } from "bun:test"
 
 import type { Listed } from "@/api/file-pages"
@@ -9,9 +10,11 @@ import {
   placed,
   sorted,
   stemOf,
-  toLineFeeds,
-  withLineEndsOf,
+  fromEditor,
+  isDos,
+  toEditor,
 } from "@/components/files/entries"
+import { canDrop } from "@/components/files/use-dropping"
 import { nameOf } from "@/api/paths"
 
 const entry = (path: string, more: Partial<Listed> = {}): Listed => ({
@@ -81,11 +84,41 @@ test("what is inside a chosen folder goes with it", () => {
   expect(goingTo([folder, object], "/tmp", { moving: true })).toEqual([folder, object])
 })
 
-test("an edited file keeps its line ends", () => {
-  const original = "a\r\nb\r\n"
-  const typed = `${toLineFeeds(original)}c\n`
-  expect(withLineEndsOf(original, typed)).toBe("a\r\nb\r\nc\r\n")
-  expect(withLineEndsOf("a\n", "a\nb\n")).toBe("a\nb\n")
+// The files of Vim's Test_fileformats (src/testdir/test_fileformat.vim), read and written with
+// 'fileformats' as "unix,dos". Vim also ends the last line; Zeabur leaves it as it is.
+const unix = "unix\nunix\n"
+const dos = "dos\r\ndos\r\n"
+const mac = "mac\rmac\r"
+test.each([
+  ["unix", unix],
+  ["dos", dos],
+  ["mac", mac],
+  ["no line end", "noeol"],
+  ["unix, dos", unix + dos],
+  ["unix, mac", unix + mac],
+  ["dos, mac", dos + mac],
+  ["mac, no line end", `${mac}noeol`],
+  ["unix, dos, mac", unix + dos + mac],
+])("a file that was not changed is written as it was read: %s", (_, file) => {
+  expect(fromEditor(toEditor(file), isDos(file))).toBe(file)
+})
+
+test("whatever the line ends, a file that was not changed is written as it was read", () => {
+  forAll((random) => {
+    const file = random.list(8, () => random.pick(["a", "", "\n", "\r\n", "\r"])).join("")
+    expect(fromEditor(toEditor(file), isDos(file))).toBe(file)
+  })
+})
+
+test("a new line ends as every other line of the file", () => {
+  expect(toEditor(dos)).toBe("dos\ndos\n")
+  expect(fromEditor(`${toEditor(dos)}new\n`, isDos(dos))).toBe(`${dos}new\r\n`)
+  expect(fromEditor(`${toEditor(unix)}new\n`, isDos(unix))).toBe(`${unix}new\n`)
+})
+
+test("an edit of a file with both line ends changes only what was typed", () => {
+  expect(toEditor(unix + dos)).toBe(unix + dos)
+  expect(fromEditor(`${unix}new\n${dos}`, isDos(unix + dos))).toBe(`${unix}new\n${dos}`)
 })
 
 test("an object and a folder at one path are two rows", () => {
@@ -133,4 +166,15 @@ describe("where things go in a folder", () => {
   test("what is copied in its own folder gets a free name", async () => {
     expect(await going(["a.txt"], "skip", true)).toEqual([["/c/a-2.txt", false]])
   })
+})
+
+test("a move needs a new parent outside every dragged folder", () => {
+  const folder = entry("/app/src", { folder: true })
+  const local = entry("/app/file")
+  const other = entry("/tmp/other")
+  expect(canDrop([folder, local], "/app")).toBe(false)
+  expect(canDrop([folder, other], "/app/src")).toBe(false)
+  expect(canDrop([folder, other], "/app/src/sub")).toBe(false)
+  expect(canDrop([folder, other], "/app/src2")).toBe(true)
+  expect(canDrop([local, other], "/app")).toBe(true)
 })

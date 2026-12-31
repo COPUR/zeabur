@@ -7,7 +7,8 @@
 //! As the person, Zeabur creates a `DownloadRequest` for the backup's contents or its list and
 //! waits until Velero signs a URL for it [velero-download]. That URL expires after ten minutes,
 //! and Velero deletes the request after it expires. Zeabur fetches it from the location's
-//! endpoint, with the location's customer key when it encrypts with one ([`super::object_store`]).
+//! endpoint, with the location's customer key when it encrypts with one ([`super::object_store`]),
+//! and trusts the CA the location names (`caCertRef`) on top of its own.
 //! The contents are Velero's archive of the objects of the backup, as `velero backup download`
 //! saves it; the files of volumes are in the location's Kopia repository, not in it. The list is
 //! what `velero backup describe --details` prints, gzipped JSON [velero-describe].
@@ -22,17 +23,16 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue, header};
 use axum::response::Response;
-use futures_util::StreamExt as _;
 use serde::de::DeserializeOwned;
 use zeabur_core::problem::{Denied, Kind, Problem};
 use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
 use zeabur_kube::{Cluster, ClusterExt as _, ObjectTarget, WriteBody, WriteRequest};
 use zeabur_modules::backups::Outcome;
 use zeabur_modules::velero::cluster::Download;
-use zeabur_modules::velero::crd::{Backup, BackupStorageLocation, DownloadRequest};
+use zeabur_modules::velero::crd::{Backup, BackupStorageLocation};
 use zeabur_modules::velero::{self, cluster as v};
 
-use super::backups::{GROUP, chosen_location, locations, not_installed, typed};
+use super::backups::{GROUP, location_of, locations, not_installed, typed};
 use super::object_store::{authority, customer_key_headers, fetched};
 use crate::error::{ApiError, Problems, get_read, read_problem};
 use crate::extract::Path;
@@ -40,6 +40,11 @@ use crate::handlers::{AppState, Person};
 
 /// How long Velero may take to sign the URL.
 const SIGNING: Duration = Duration::from_secs(30);
+/// The time before the first read of the request; it doubles after each one, up to
+/// [`LONGEST_WAIT`]. A search of deleted projects waits for several requests at once.
+const FIRST_WAIT: Duration = Duration::from_millis(100);
+/// The longest time between two reads of the request.
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
 /// The most bytes read of a backup's list of objects, unpacked.
 const LIST_BYTES: usize = 16 << 20;
 /// The most bytes read of a backup's archive, packed and unpacked.
@@ -65,7 +70,10 @@ fn location_hosts(location: &BackupStorageLocation) -> Vec<String> {
     hosts
 }
 
-/// The URL Velero signs for the `DownloadRequest` `name`, once it has.
+/// The URL Velero signs for the `DownloadRequest` `name`: read by name until it is there, as
+/// `velero backup download` does [velero-poll].
+///
+/// [velero-poll]: https://github.com/vmware-tanzu/velero/blob/v1.17.0/pkg/cmd/util/downloadrequest/downloadrequest.go#L103-L117
 async fn signed_url(
     cluster: &dyn Cluster,
     request: &ObjectTarget,
@@ -73,31 +81,36 @@ async fn signed_url(
     name: &str,
 ) -> Result<String, ApiError> {
     let resource = request.resource();
-    let mut states = cluster
-        .watch_object(&resource, Some(namespace), name, SIGNING)
-        .enumerate();
-    while let Some((i, state)) = states.next().await {
-        // The first state comes from the LIST the watch starts with.
-        let verb = if i == 0 { "list" } else { "watch" };
-        let state = state.map_err(|e| {
-            read_problem(
-                e,
-                &format!("DownloadRequest {name} in {namespace}"),
-                Denied::new(verb, GROUP, "downloadrequests", Some(namespace), None),
-            )
-        })?;
-        // A request whose status does not read fails here, not at the timeout.
-        let signed = state
-            .map(typed::<DownloadRequest>)
-            .transpose()?
-            .and_then(|o| v::download_url(&o));
-        if let Some((url, _)) = signed {
-            return Ok(url);
+    let signed = async {
+        let mut wait = FIRST_WAIT;
+        loop {
+            tokio::time::sleep(wait).await;
+            let found = cluster
+                .get_object(&resource, Some(namespace), name)
+                .await
+                .map_err(|e| {
+                    read_problem(
+                        e,
+                        &format!("DownloadRequest {name} in {namespace}"),
+                        get_read(GROUP, "downloadrequests", Some(namespace), name),
+                    )
+                })?
+                .ok_or_else(not_installed)?;
+            // A request whose status does not read fails here, not at the timeout.
+            if let Some((url, _)) = v::download_url(&typed(found)?) {
+                return Ok(url);
+            }
+            wait = (wait * 2).min(LONGEST_WAIT);
         }
-    }
-    Err(bad_gateway(
-        "Velero did not prepare the download in time; check that its server runs.".to_owned(),
-    ))
+    };
+    tokio::time::timeout(SIGNING, signed)
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(bad_gateway(
+                "Velero did not prepare the download in time; check that its server runs."
+                    .to_owned(),
+            ))
+        })
 }
 
 /// The headers that read objects the location encrypts with a customer key, read as the person;
@@ -112,7 +125,34 @@ async fn customer_key(
     else {
         return Ok(Vec::new());
     };
-    let values = cluster
+    secret_value(cluster, namespace, secret, key)
+        .await
+        .map(|value| customer_key_headers(&value))
+}
+
+/// The PEM CA certificates that Velero trusts for `location`, read as the person; `None` when the
+/// location names none.
+async fn store_ca(
+    cluster: &dyn Cluster,
+    namespace: &str,
+    location: &BackupStorageLocation,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let Some(ca) = &location.spec.object_storage.ca_cert_ref else {
+        return Ok(None);
+    };
+    secret_value(cluster, namespace, &ca.name, &ca.key)
+        .await
+        .map(Some)
+}
+
+/// `key` of the Secret `secret`, read as the person.
+async fn secret_value(
+    cluster: &dyn Cluster,
+    namespace: &str,
+    secret: &str,
+    key: &str,
+) -> Result<Vec<u8>, ApiError> {
+    cluster
         .reveal_secret(namespace, secret)
         .await
         .map_err(|e| {
@@ -121,14 +161,14 @@ async fn customer_key(
                 &format!("Secret {secret} in {namespace}"),
                 get_read("", "secrets", Some(namespace), secret),
             )
-        })?;
-    let value = values.get(key).ok_or_else(|| {
-        ApiError::from(Problem::new(
-            Kind::NotFound,
-            format!("Secret {secret} has no key {key:?}, so the backup cannot be read."),
-        ))
-    })?;
-    Ok(customer_key_headers(value))
+        })?
+        .remove(key)
+        .ok_or_else(|| {
+            ApiError::from(Problem::new(
+                Kind::NotFound,
+                format!("Secret {secret} has no key {key:?}, so the backup cannot be read."),
+            ))
+        })
 }
 
 /// The name of a new `DownloadRequest`: the backup, the second and a random tail, so that two
@@ -149,7 +189,7 @@ fn request_name(
 }
 
 /// `what` of `backup`, fetched as the person: Zeabur creates a `DownloadRequest` in Velero's
-/// namespace and reads the location's customer key. No URL or key leaves this function.
+/// namespace and reads the location's customer key and CA. No URL or key leaves this function.
 pub(crate) async fn fetch(
     state: &AppState,
     cluster: &dyn Cluster,
@@ -185,22 +225,7 @@ pub(crate) async fn fetch(
             format!("Backup {backup} has not finished, so it cannot be read."),
         )));
     }
-    let location = stored
-        .spec
-        .storage_location
-        .as_deref()
-        .and_then(|name| {
-            locations
-                .iter()
-                .find(|l| l.metadata.name.as_deref() == Some(name))
-        })
-        .or_else(|| chosen_location(&locations))
-        .ok_or_else(|| {
-            ApiError::from(Problem::new(
-                Kind::NotFound,
-                format!("The location of backup {backup} could not be read."),
-            ))
-        })?;
+    let location = location_of(&stored, &locations)?;
 
     let name = request_name(backup, &(state.clock)())?;
     let request = v::DOWNLOAD_REQUESTS.resource().target(namespace, &name);
@@ -231,8 +256,11 @@ pub(crate) async fn fetch(
         )));
     }
     let headers = customer_key(cluster, namespace, location).await?;
+    let own_ca = store_ca(cluster, namespace, location)
+        .await?
+        .map(|ca| state.store.trusting(&ca));
     fetched(
-        &state.store,
+        own_ca.as_ref().unwrap_or(&state.store),
         &url,
         headers,
         "The backup location",
@@ -398,6 +426,7 @@ fn objects_of<T: DeserializeOwned>(
     responses((status = 200, description = "Velero's archive of the backup's objects", content_type = "application/gzip"),
               Problems<403>,
               Problems<404>,
+              Problems<409>,
               Problems<422>,
               Problems<503>))]
 pub(crate) async fn download(

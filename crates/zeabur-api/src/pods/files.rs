@@ -5,13 +5,14 @@
 //! reads the request, calls them and writes the response. `via` names Zeabur's debug container
 //! that reads a container without `tar`, `find` or `stat`.
 
+pub mod upload;
+
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::RawQuery;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
-use futures_util::StreamExt as _;
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 use zeabur_core::message::Message;
@@ -32,6 +33,9 @@ use crate::handlers::Person;
 use crate::pods::exec::{not_running, pick_container};
 use crate::projects::writes::terminal::read_pod;
 
+/// How long a request waits for a move or a copy, which goes on after it.
+const ANSWER_TIME: std::time::Duration = std::time::Duration::from_mins(2);
+
 /// The parameters that name a container's files.
 #[expect(
     dead_code,
@@ -48,8 +52,6 @@ pub(crate) struct FileParams {
     path: Option<String>,
     /// Only names that contain this, ignoring case (a listing; a search needs it).
     filter: Option<String>,
-    /// Replace a file of the same name (an upload).
-    replace: Option<bool>,
 }
 
 /// A folder to make.
@@ -91,6 +93,7 @@ struct Query {
     via: Option<String>,
     path: Option<String>,
     filter: Option<String>,
+    size: Option<u64>,
     replace: bool,
 }
 
@@ -104,6 +107,7 @@ impl Query {
                 "via" => parsed.via = value,
                 "path" => parsed.path = value,
                 "filter" => parsed.filter = value,
+                "size" => parsed.size = value.and_then(|v| v.parse().ok()),
                 "replace" => parsed.replace = value.as_deref() == Some("true"),
                 _ => {}
             }
@@ -177,6 +181,15 @@ impl Place {
 
     fn path(&self, path: Option<&str>) -> Result<FilePath, ApiError> {
         self.scope.path(path).map_err(|p| ApiError::from(*p))
+    }
+
+    async fn folder(&mut self, path: Option<&str>) -> Result<FilePath, ApiError> {
+        let folder = self.path(path)?;
+        if self.scope.reachable.is_none() {
+            return Ok(folder);
+        }
+        let [real] = real_places(self, Follow::Read, [&folder]).await?;
+        Ok(real)
     }
 
     fn readable(&self, path: &FilePath, real: &FilePath) -> Result<(), ApiError> {
@@ -280,19 +293,20 @@ fn file_problem(
             "tooLong",
             &[("path", at)],
         ),
+        FileError::Changed => refuse(
+            Kind::Conflict,
+            &format!("{at} changed while it was copied, so it was not moved."),
+            "sourceChanged",
+            &[("path", at)],
+        ),
         FileError::Left { error, at: left } => {
-            let key = if matches!(*error, FileError::TooLong(_)) {
-                "stillWriting"
-            } else {
-                "left"
-            };
             let left: Vec<&str> = left.iter().map(FilePath::as_str).collect();
             let left = left.join(", ");
             let message = error.to_string();
             refuse(
                 Kind::Conflict,
                 &format!("The replacement of {at} did not end ({message}). See what is at {left}."),
-                key,
+                "left",
                 &[("path", at), ("left", &left), ("message", &message)],
             )
         }
@@ -460,8 +474,8 @@ pub(crate) async fn list(
     RawQuery(query): RawQuery,
 ) -> Result<Json<FileList>, ApiError> {
     let query = Query::parse(query.as_deref());
-    let place = Place::find(cluster, &project, &pod, query.container, query.via).await?;
-    let folder = place.path(query.path.as_deref())?;
+    let mut place = Place::find(cluster, &project, &pod, query.container, query.via).await?;
+    let folder = place.folder(query.path.as_deref()).await?;
     let listing = files::list(
         place.target(),
         &folder,
@@ -500,10 +514,10 @@ pub(crate) async fn search(
                 "`filter` must be a part of a name, without `/`.",
             )
         })?;
-    let place = Place::find(cluster, &project, &pod, query.container, query.via).await?;
-    let folder = place.path(query.path.as_deref())?;
+    let mut place = Place::find(cluster, &project, &pod, query.container, query.via).await?;
+    let folder = place.folder(query.path.as_deref()).await?;
     let mounts = &place.scope.mounts;
-    let hidden = |path: &FilePath| is_kubelets(mounts, path);
+    let hidden = |path: &FilePath| !place.scope.reaches(path) || is_kubelets(mounts, path);
     let found = files::search(place.target(), &folder, &text, MAX_MATCHES, hidden)
         .await
         .map_err(|e| place.problem(e, &folder))?;
@@ -540,7 +554,9 @@ async fn real_places<const N: usize>(
             place.scope = scope;
             found
         }
-        Err(FileError::CommandNotFound(_)) if follow == Follow::Write => {
+        Err(FileError::CommandNotFound(_))
+            if follow == Follow::Write && place.scope.reachable.is_none() =>
+        {
             return Ok(paths.map(Clone::clone));
         }
         Err(FileError::CommandNotFound(_)) => [const { None }; N],
@@ -556,9 +572,9 @@ async fn real_places<const N: usize>(
                 .await
                 .map_err(|e| place.problem(e, path))?,
         };
-        if follow != Follow::Read
-            && let Some(name) = path.name()
-        {
+        if follow == Follow::Read {
+            place.path(Some(real.as_str()))?;
+        } else if let Some(name) = path.name() {
             let entry = real.join(name);
             *real = place.path(entry.as_ref().map(FilePath::as_str))?;
         }
@@ -714,88 +730,16 @@ pub(crate) async fn preview(
         .map_err(|e| place.problem(e, &path))
 }
 
-/// Writes the request's body as the file `path`, up to [`MAX_TRANSFER`] bytes.
-///
-/// The body is the file's bytes and `Content-Length` its size. A file of that name is replaced
-/// only with `replace=true`; otherwise it is a `409` (`files.exists`).
-#[utoipa::path(put, path = "/api/v1/projects/{project}/pods/{pod}/files/content", tag = "pods",
-    operation_id = "uploadFile",
-    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), FileParams),
-    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
-    responses((status = 204, description = "Written"),
-              Problems<400>,
-              Problems<403>,
-              Problems<404>,
-              Problems<409>))]
-pub(crate) async fn upload(
-    Person(cluster): Person,
-    Path((project, pod)): Path<(String, String)>,
-    RawQuery(query): RawQuery,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<StatusCode, ApiError> {
-    let query = Query::parse(query.as_deref());
-    let size = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(|| {
-            ApiError::from(Problem::new(
-                Kind::BadRequest,
-                "An upload needs `Content-Length`.",
-            ))
-        })?;
-    if size > MAX_TRANSFER {
-        return Err(refuse(
-            Kind::BadRequest,
-            &format!(
-                "The file is {size} bytes, more than the {MAX_TRANSFER} Zeabur moves at once."
-            ),
-            "tooLarge",
-            &[
-                ("size", &size.to_string()),
-                ("limit", &MAX_TRANSFER.to_string()),
-            ],
-        ));
-    }
-    let mut place = Place::find(cluster, &project, &pod, query.container, query.via).await?;
-    let path = place.path(query.path.as_deref())?;
-    let Some(name) = path.name() else {
-        return Err(Problem::new(Kind::BadRequest, "`path` must name a file.").into());
-    };
-    place.writable(&path)?;
-    place.movable(&path)?;
-    let [real] = real_places(&mut place, Follow::Write, [&path]).await?;
-    place.writable(&real)?;
-    place.movable(&real)?;
-    let replaces = match files::stat(place.target(), &real)
-        .await
-        .map_err(|e| place.problem(e, &path))?
-    {
-        Some(stat) if stat.kind == EntryKind::File && query.replace => true,
-        Some(stat) if stat.kind == EntryKind::File => {
-            return Err(place.problem(
-                FileError::Failed {
-                    failure: Failure::Exists,
-                    message: "File exists".to_owned(),
-                },
-                &path,
-            ));
-        }
-        Some(stat) => return Err(place.problem(FileError::NotAFile(stat.kind), &path)),
-        None => false,
-    };
-    let stream = body
-        .into_data_stream()
-        .map(|chunk| chunk.map(|b| b.to_vec()));
-    if replaces {
-        files::replace(place.target(), &real, size, Box::pin(stream)).await
-    } else {
-        let folder = real.parent().unwrap_or_else(FilePath::root);
-        files::upload(place.target(), &folder, name, size, Box::pin(stream)).await
-    }
-    .map_err(|e| place.problem(e, &path))?;
-    Ok(StatusCode::NO_CONTENT)
+/// Runs `work` as its own task, so it ends and cleans up when its request is gone.
+async fn finish(
+    work: impl Future<Output = Result<(), ApiError>> + Send + 'static,
+) -> Result<(), ApiError> {
+    tokio::spawn(work).await.map_err(|e| {
+        ApiError::from(Problem::new(
+            Kind::Internal,
+            format!("The file operation stopped: {e}"),
+        ))
+    })?
 }
 
 /// Makes a folder.
@@ -881,7 +825,7 @@ async fn transfer(
     let to = place.path(Some(&request.to))?;
     let check = |place: &Place, from: &FilePath, to: &FilePath| -> Result<(), ApiError> {
         match how {
-            Transfer::Move => place.movable(from)?,
+            Transfer::Move | Transfer::Rename => place.movable(from)?,
             Transfer::Copy => {
                 place.scope.whole(from).map_err(|p| ApiError::from(*p))?;
                 place.readable(from, from)?;
@@ -905,9 +849,14 @@ async fn transfer(
     }
     // The kubelet's files are links into a folder of its own, which would not come along.
     let source = match mount_of(&place.scope.mounts, &real_from).map(|m| m.kind) {
-        Some(FileMountKind::ConfigMap) => files::resolve(place.target(), &real_from)
-            .await
-            .map_err(|e| place.problem(e, &from))?,
+        Some(FileMountKind::ConfigMap) => {
+            let resolved = files::resolve(place.target(), &real_from)
+                .await
+                .map_err(|e| place.problem(e, &from))?;
+            place.path(Some(resolved.as_str()))?;
+            place.readable(&real_from, &resolved)?;
+            resolved
+        }
         Some(
             FileMountKind::Claim
             | FileMountKind::Secret
@@ -917,23 +866,32 @@ async fn transfer(
         )
         | None => real_from,
     };
-    if how == Transfer::Copy || !place.scope.same_mount(&source, &real_to) {
+    let how = if how == Transfer::Move && place.scope.same_mount(&source, &real_to) {
+        Transfer::Rename
+    } else {
+        how
+    };
+    if how != Transfer::Rename {
         files::within(place.target(), &source, MAX_COPY)
             .await
             .map_err(|e| place.problem(e, &from))?;
     }
-    // Its own task, so a dropped request cannot stop a replacement halfway.
-    let transfer = tokio::spawn(async move {
-        files::transfer(place.target(), how, &source, &real_to, request.replace)
-            .await
-            .map_err(|e| place.problem(e, &to))
-    });
-    transfer.await.map_err(|e| {
-        ApiError::from(Problem::new(
-            Kind::Internal,
-            format!("The move or copy stopped: {e}"),
-        ))
-    })??;
+    let slow = place.problem(FileError::TooLong(ANSWER_TIME), &to);
+    let transfer = async move {
+        let done = files::transfer(place.target(), how, &source, &real_to, request.replace).await;
+        done.map_err(|error| {
+            tracing::info!(%error, "a move or copy failed");
+            let at = if matches!(error, FileError::Changed) {
+                &from
+            } else {
+                &to
+            };
+            place.problem(error, at)
+        })
+    };
+    tokio::time::timeout(ANSWER_TIME, finish(transfer))
+        .await
+        .unwrap_or(Err(slow))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

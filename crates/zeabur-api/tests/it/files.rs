@@ -9,14 +9,17 @@ mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use futures_util::SinkExt as _;
     use http_body_util::BodyExt as _;
     use serde_json::{Value, json};
+    use tokio_tungstenite::tungstenite::Message;
     use tower::ServiceExt as _;
     use zeabur_kube::NamespaceObjects;
     use zeabur_kube::k8s_openapi::api::core::v1::Pod;
     use zeabur_kube::memory::{MemoryCluster, MemoryFiles, MemoryNode, State};
 
     use crate::common::{app, send};
+    use crate::socket::{Socket, connect, frame};
 
     const BASE: &str = "/api/v1/projects/shop/pods/web-1/files";
 
@@ -118,17 +121,32 @@ mod tests {
         raw(app, request).await
     }
 
+    fn upload_at(path: &str, extra: &str, size: usize) -> String {
+        format!("{BASE}/upload?{}&size={size}{extra}", query(path))
+    }
+
+    /// How an upload ended, as the answers of the other changes say it.
+    async fn ended(socket: &mut Socket) -> (StatusCode, Value) {
+        loop {
+            let mut frame = frame(socket).await;
+            match frame["type"].as_str() {
+                Some("done") => return (StatusCode::NO_CONTENT, Value::Null),
+                Some("error") => {
+                    let problem = frame["problem"].take();
+                    let status = u16::try_from(problem["status"].as_u64().unwrap()).unwrap();
+                    return (StatusCode::from_u16(status).unwrap(), problem);
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn upload(app: &Router, path: &str, extra: &str, body: Vec<u8>) -> (StatusCode, Value) {
-        let request = Request::put(format!("{BASE}/content?{}{extra}", query(path)))
-            .header("content-length", body.len())
-            .header("zeabur-request", "1")
-            .body(Body::from(body))
-            .unwrap();
-        let (status, bytes, _) = raw(app, request).await;
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
+        let mut socket = connect(app.clone(), &upload_at(path, extra, body.len())).await;
+        for chunk in body.chunks(64 * 1024) {
+            socket.send(Message::binary(chunk.to_vec())).await.unwrap();
+        }
+        ended(&mut socket).await
     }
 
     fn names(listing: &Value) -> Vec<&str> {
@@ -330,6 +348,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listings_and_search_omit_sizes_for_links_and_secret_mounts() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            let pod = &mut s.objects.get_mut("shop").unwrap().pods[0];
+            let mounts = pod.spec.as_mut().unwrap().containers[0]
+                .volume_mounts
+                .as_mut()
+                .unwrap();
+            mounts.push(
+                serde_json::from_value(json!({
+                    "name": "db", "mountPath": "/data/password", "subPath": "password"
+                }))
+                .unwrap(),
+            );
+            s.files
+                .get_mut("shop/web-1")
+                .unwrap()
+                .file("/data/password", "secret");
+        });
+        let app = app(&cluster);
+        let (_, listing) = list(&app, "/data").await;
+        for name in ["password", "shortcut"] {
+            let item = listing["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["name"] == name)
+                .unwrap();
+            assert_eq!(item.get("size"), None);
+            let uri = format!("{BASE}/matches?{}&filter={name}", query("/data"));
+            let (_, found) = send(&app, "GET", &uri, None).await;
+            let entry = &found["items"][0]["entry"];
+            assert_eq!(entry["name"], name);
+            assert_eq!(entry.get("size"), None);
+        }
+    }
+
+    #[tokio::test]
     async fn a_large_folder_lists_its_first_thousand_and_counts_the_rest() {
         let cluster = cluster();
         cluster.update(|s| {
@@ -449,6 +505,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_keeps_the_file_when_stat_is_denied() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.stream_error.insert(
+                "shop/web-1 stat -c %f %s %Y %n -- /data/report.csv".to_owned(),
+                b"stat: cannot stat '/data/report.csv': Permission denied".to_vec(),
+            );
+        });
+        let app = app(&cluster);
+        let (status, problem) = upload(&app, "/data/report.csv", "", b"new".to_vec()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(problem["summary"]["key"], "files.permissionDenied");
+        assert_eq!(download(&app, "/data/report.csv").await.1, b"a,b\n1,2\n");
+    }
+
+    #[tokio::test]
     async fn an_upload_writes_the_file_and_replaces_one_only_when_asked() {
         let app = app(&cluster());
         let (status, answer) = upload(&app, "/data/uploads/new file.bin", "", binary()).await;
@@ -468,16 +540,6 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(problem["summary"]["key"], "files.configMapReadOnly");
         assert_eq!(problem["summary"]["params"]["object"], "web-config");
-
-        let request = Request::put(format!("{BASE}/content?{}", query("/data/huge")))
-            .header("content-length", "100000001")
-            .header("zeabur-request", "1")
-            .body(Body::empty())
-            .unwrap();
-        let (status, body, _) = raw(&app, request).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let problem: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(problem["summary"]["key"], "files.tooLarge");
     }
 
     /// A database refuses to read its configuration once another user owns it, so a file that is
@@ -609,26 +671,106 @@ mod tests {
         assert_eq!(download(&app, "/data/app.yaml").await.1, b"port: 80\n");
     }
 
-    /// The container goes on with a copy that Zeabur no longer waits for, so nothing may touch it.
+    fn file_of(cluster: &MemoryCluster, path: &str) -> Option<Vec<u8>> {
+        let mut found = None;
+        cluster.update(|s| {
+            if let Some(MemoryNode::File(data)) = s.files["shop/web-1"].nodes.get(path) {
+                found = Some(data.clone());
+            }
+        });
+        found
+    }
+
+    fn staged(cluster: &MemoryCluster) -> bool {
+        let mut staged = false;
+        cluster.update(|s| {
+            let mut paths = s.files["shop/web-1"].nodes.keys();
+            staged = paths.any(|path| path.contains(".zeabur-"));
+        });
+        staged
+    }
+
+    /// The container goes on with a copy that nobody waits for, and it never writes to the
+    /// destination itself.
     #[tokio::test(start_paused = true)]
-    async fn a_replacement_that_does_not_end_keeps_both_files_and_says_where_the_new_one_is() {
-        for (uri, program) in [("copies", "cp"), ("moves", "mv")] {
+    async fn a_copy_that_does_not_end_leaves_both_files_as_they_were() {
+        for (uri, replace) in [("copies", true), ("copies", false), ("moves", true)] {
             let cluster = cluster();
             cluster.update(|s| {
                 let files = s.files.get_mut("shop/web-1").unwrap();
-                files.stalled.push(program.to_owned());
+                files.stalled.push("cp".to_owned());
             });
             let app = app(&cluster);
-            let body = json!({"path": "/data/image.bin", "to": "/data/report.csv",
-                              "replace": true});
+            let to = if replace {
+                "/data/report.csv"
+            } else {
+                "/data/new.log"
+            };
+            let before = file_of(&cluster, to);
+            let body = json!({"path": "/tmp/big.log", "to": to, "replace": replace});
             let (status, problem) = send(&app, "POST", &format!("{BASE}/{uri}"), Some(&body)).await;
             assert_eq!(status, StatusCode::CONFLICT, "{uri}: {problem}");
-            assert_eq!(download(&app, "/data/report.csv").await.1, b"a,b\n1,2\n");
-            assert_eq!(download(&app, "/data/image.bin").await.1, binary());
-            assert_eq!(problem["summary"]["key"], "files.stillWriting", "{uri}");
-            let new = problem["summary"]["params"]["left"].as_str().unwrap();
-            assert_eq!(download(&app, new).await.1, binary()[..35_000], "{uri}");
+            assert_eq!(problem["summary"]["key"], "files.tooLong", "{uri}");
+            assert_eq!(file_of(&cluster, to), before, "{uri}");
+            assert!(file_of(&cluster, "/tmp/big.log").is_some(), "{uri}");
         }
+    }
+
+    /// A name that somebody takes during a copy or an upload stays theirs.
+    #[tokio::test]
+    async fn a_name_taken_in_the_meantime_is_kept() {
+        for uri in ["copies", "moves"] {
+            let cluster = cluster();
+            let to = "/data/new.log";
+            cluster.update(|s| {
+                let files = s.files.get_mut("shop/web-1").unwrap();
+                files.made_during_copy = Some((to.to_owned(), b"later".to_vec()));
+            });
+            let app = app(&cluster);
+            let body = json!({"path": "/tmp/big.log", "to": to});
+            let (status, problem) = send(&app, "POST", &format!("{BASE}/{uri}"), Some(&body)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}: {problem}");
+            assert_eq!(problem["summary"]["key"], "files.exists", "{uri}");
+            assert_eq!(file_of(&cluster, to).unwrap(), b"later", "{uri}");
+            assert!(file_of(&cluster, "/tmp/big.log").is_some(), "{uri}");
+            assert!(!staged(&cluster), "{uri}");
+        }
+
+        let cluster = cluster();
+        let app = app(&cluster);
+        let path = "/data/new";
+        let mut socket = connect(app, &upload_at(path, "", 8)).await;
+        assert_eq!(frame(&mut socket).await["bytes"], 0);
+        cluster.update(|s| {
+            s.files.get_mut("shop/web-1").unwrap().file(path, "later");
+        });
+        socket
+            .send(Message::binary(b"incoming".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(ended(&mut socket).await.0, StatusCode::CONFLICT);
+        assert_eq!(file_of(&cluster, path).unwrap(), b"later");
+        assert!(!staged(&cluster));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changes_while_it_is_moved_stays() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            let files = s.files.get_mut("shop/web-1").unwrap();
+            files.busy.push("/tmp/big.log".to_owned());
+        });
+        let app = app(&cluster);
+        let body = json!({"path": "/tmp/big.log", "to": "/data/new.log"});
+        let (status, problem) = send(&app, "POST", &format!("{BASE}/moves"), Some(&body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["summary"]["key"], "files.sourceChanged");
+        assert_eq!(problem["summary"]["params"]["path"], "/tmp/big.log");
+        assert!(file_of(&cluster, "/tmp/big.log").is_some());
+        assert!(file_of(&cluster, "/data/new.log").is_none());
+        assert!(!staged(&cluster));
+        let (status, _) = send(&app, "POST", &format!("{BASE}/copies"), Some(&body)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     /// A person who leaves the page during a long copy finds the new file in its place.
@@ -645,7 +787,7 @@ mod tests {
         {
             let uri = format!("{BASE}/moves");
             let mut request = std::pin::pin!(send(&app, "POST", &uri, Some(&body)));
-            while !reads(&|s| s.streams.iter().any(|(_, command)| command[0] == "mv")) {
+            while !reads(&|s| s.streams.iter().any(|(_, command)| command[0] == "cp")) {
                 assert!(futures_util::poll!(request.as_mut()).is_pending());
                 tokio::task::yield_now().await;
             }
@@ -1102,6 +1244,53 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_debug_container_checks_the_deepest_mount_even_through_links() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            let pod = &mut s.objects.get_mut("shop").unwrap().pods[0];
+            let mounts = pod.spec.as_mut().unwrap().containers[0]
+                .volume_mounts
+                .as_mut()
+                .unwrap();
+            mounts.push(
+                serde_json::from_value(json!({
+                    "name": "scratch", "mountPath": "/data/uploads", "subPath": "incoming"
+                }))
+                .unwrap(),
+            );
+            s.files
+                .get_mut("shop/web-1")
+                .unwrap()
+                .file("/data/uploads/photo", "original")
+                .link("/data/link", "/data/uploads");
+        });
+        with_debug_container(&cluster, &json!([{"name":"data", "mountPath":"/data"}]));
+        let app = app(&cluster);
+        for folder in ["/data/uploads", "/data/link"] {
+            let photo = format!("{folder}/photo");
+            for (method, route, path) in [
+                ("GET", "entries", folder),
+                ("GET", "matches", folder),
+                ("GET", "content", photo.as_str()),
+                ("DELETE", "entries", photo.as_str()),
+            ] {
+                let uri = format!(
+                    "{BASE}/{route}?{}&via=zeabur-debug-abcdef&filter=photo",
+                    query(path)
+                );
+                let (status, problem) = send(&app, method, &uri, None).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{uri}");
+                assert_eq!(problem["summary"]["key"], "files.imageUnreachable");
+            }
+        }
+        let uri = format!("{BASE}/matches?path=/data&via=zeabur-debug-abcdef&filter=photo");
+        let (status, found) = send(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(found["items"], json!([]));
+        assert_eq!(download(&app, "/data/uploads/photo").await.1, b"original");
     }
 
     /// A debug container does not have the volumes mounted with `subPath`, so they do not count as

@@ -3,13 +3,12 @@
 //!
 //! - **Deploying** sets one container's `image`, which replaces the workload's pods like any
 //!   template change.
-//! - **Building again** sets the `Build`'s `builder.zeabur.com/rebuild` annotation to the time of
-//!   the plan; the controller builds the ref's current commit when the value is new.
-//! - **Uploading a folder** to a `Build` with an `archive` source takes two plans. Asking for an
-//!   upload token sets the `builder.zeabur.com/upload-token-request` annotation to a value the
-//!   client chooses; the controller answers in `status.uploadToken` and writes the token to a
-//!   Secret. After the client has pushed the folder, naming its digest sets
-//!   `spec.source.archive.digest`, which builds it.
+//! - **Building again** creates a `BuildRun`. For a Git source it names no commit: the controller
+//!   builds the newest one of the ref. For an uploaded folder it names the digest of the last
+//!   upload.
+//! - **Uploading a folder** to a `Build` with an `archive` source creates a `BuildRun` without a
+//!   revision. The controller says in its `status.upload` where the folder goes and which Secret
+//!   has the token, and builds once the registry has the folder.
 //! - **Updating automatically** writes Keel's annotations on the workload's own metadata. For new
 //!   builds, `keel.sh/policy: force`, so Keel moves it to whatever tag it is told of, and a `keel`
 //!   target in the `Build`'s `spec.notify`, so the controller tells Keel of each image it pushes.
@@ -18,34 +17,34 @@
 //!   `keel.sh/pollSchedule`, hourly or once a day or week. Turning it off removes the annotations
 //!   and leaves the target: Keel ignores images no workload opts in for, and another service may
 //!   still use it.
-//! - **Build options** set the `Build`'s directory and Dockerfile, and edit `spec.env`. Zeabur
-//!   Builder passes each variable to the build as a `BuildKit` secret, never as a build argument,
-//!   so a value does not stay in the image. A value from a Secret names the Secret and the key. For
-//!   the `agent` builder, `builder.zeabur.com/plan: fresh` has every run ask the model for a new
-//!   Dockerfile; without it a run builds the one an earlier run saved.
+//! - **Build options** set the `Build`'s builder, directory and Dockerfile, and edit `spec.env`.
+//!   Zeabur Builder passes each variable to the build as a `BuildKit` secret, never as a build
+//!   argument, so a value does not stay in the image. A value from a Secret names the Secret and
+//!   the key.
 //!
 //! [builder]: https://github.com/zeabur-oss/builder
 //! [keel]: https://keel.sh/docs/#policies
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zeabur_builder_api::annotations::{PLAN, PLAN_FRESH, REBUILD, UPLOAD_TOKEN_REQUEST};
 use zeabur_builder_api::build::{
-    ArchiveSource, Build, EnvVar, EnvVarSource, MAX_ENV, MAX_PATH, MAX_UPLOAD_REQUEST,
-    NotifyTarget, NotifyType, SourceKind,
+    Build, EnvVar, EnvVarSource, MAX_ENV, MAX_PATH, NotifyTarget, NotifyType, SourceKind,
 };
+use zeabur_builder_api::build_run::{self, BuildRun, BuildRunSpec, Trigger};
 use zeabur_builder_api::common::SecretKeyRef;
+use zeabur_builder_api::labels;
+use zeabur_model::image::Reference;
 use zeabur_model::{
     ImagePolicy, KEEL_ANNOTATIONS, KEEL_POLL, UpdateWindow, WorkloadKind, WorkloadRef,
 };
 pub use zeabur_model::{KEEL_FORCE, KEEL_POLICY};
 
-use crate::change::{BuildOptionsChange, Target, Update};
+use crate::change::{BuildMethod, BuildOptionsChange, CachePolicy, Target, Update};
 use crate::checks::ResourceRef;
 use crate::json::{add, pointer, remove, replace, test};
 use crate::plan::{ErrorKind, PlanError, Planner, error, to_json, workload_json, workload_target};
 use crate::project::set_key;
-use crate::rules::{EnvEdit, validate_env};
+use crate::rules::{EnvEdit, EnvSet, EnvSource, SecretValueFrom, validate_env};
 
 /// The API group of Zeabur Builder's resources.
 pub const BUILDER_GROUP: &str = zeabur_builder_api::GROUP;
@@ -53,7 +52,8 @@ pub const BUILDER_GROUP: &str = zeabur_builder_api::GROUP;
 pub const BUILDER_VERSION: &str = "v1alpha1";
 
 /// Whether `digest` is a SHA-256 digest in the form the `Build` takes.
-fn archive_digest_valid(digest: &str) -> bool {
+#[must_use]
+pub fn archive_digest_valid(digest: &str) -> bool {
     digest.strip_prefix("sha256:").is_some_and(|hex| {
         hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     })
@@ -78,7 +78,7 @@ fn keel_annotations(update: &Update) -> [Option<String>; 4] {
 
 fn unchanged_update(reference: &WorkloadRef) -> PlanError {
     error(
-        ErrorKind::BadRequest,
+        ErrorKind::Unchanged,
         "unchanged",
         format!(
             "{} {} is already updated this way.",
@@ -109,23 +109,6 @@ pub(crate) fn build_path(path: &str) -> bool {
         })
 }
 
-/// Refuses an upload token request that the `Build` does not take.
-pub(crate) fn check_upload_request(request: &str) -> Result<(), PlanError> {
-    if request.is_empty()
-        || request.len() > MAX_UPLOAD_REQUEST
-        || !request
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(error(
-            ErrorKind::BadRequest,
-            "invalid_request",
-            "The upload request must be 1 to 63 letters, digits, dots, dashes or underscores.",
-        ));
-    }
-    Ok(())
-}
-
 const fn path_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'@' | b'+' | b'-')
 }
@@ -138,6 +121,16 @@ pub fn builds() -> ResourceRef {
         version: BUILDER_VERSION.to_owned(),
         resource: "builds".to_owned(),
     }
+}
+
+/// `object` as Zeabur Builder's `Build`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan reads each object as the cluster has it"
+)]
+fn typed(object: &Value) -> Result<Build, PlanError> {
+    Build::deserialize(object)
+        .map_err(|e| error(ErrorKind::Invalid, "unreadable_build", e.to_string()))
 }
 
 #[expect(
@@ -157,7 +150,7 @@ impl Planner<'_> {
         image: &str,
     ) -> Result<(), PlanError> {
         let image = image.trim();
-        if image.is_empty() || image.chars().any(char::is_whitespace) {
+        if Reference::parse(image).is_none() {
             return Err(error(
                 ErrorKind::BadRequest,
                 "invalid_image",
@@ -165,13 +158,13 @@ impl Planner<'_> {
             ));
         }
         let found = self.editable_workload(reference)?;
-        let target = Self::container(found, reference, container)?;
+        let target = self.container(found, reference, container)?;
         let (index, container_pointer) = self.container_slot(found, &target)?;
         let path = format!("{container_pointer}/image");
         let before = self.current(index).pointer(&path).cloned();
         if before.as_ref().and_then(Value::as_str) == Some(image) {
             return Err(error(
-                ErrorKind::BadRequest,
+                ErrorKind::Unchanged,
                 "unchanged",
                 format!("Container {} already runs {image}.", target.name),
             ));
@@ -183,23 +176,32 @@ impl Planner<'_> {
         self.patch(index, operations)
     }
 
-    /// The working copy of `Build` `name`, read for the plan.
-    pub(crate) fn build(&mut self, name: &str) -> Result<usize, PlanError> {
+    /// The `Build` `name` as the cluster has it.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan reads each object as the cluster has it"
+    )]
+    fn served_build(&self, name: &str) -> Result<&Value, PlanError> {
         let resource = builds();
-        let Some(object) = self
-            .input
+        self.input
             .reads
             .objects
             .iter()
             .find(|f| f.resource == resource && f.name == name)
-            .map(|f| f.object.clone())
-        else {
-            return Err(error(
-                ErrorKind::NotFound,
-                "unknown_build",
-                format!("There is no Build named {name}."),
-            ));
-        };
+            .map(|f| &f.object)
+            .ok_or_else(|| {
+                error(
+                    ErrorKind::NotFound,
+                    "unknown_build",
+                    format!("There is no Build named {name}."),
+                )
+            })
+    }
+
+    /// The working copy of `Build` `name`, read for the plan.
+    pub(crate) fn build(&mut self, name: &str) -> Result<usize, PlanError> {
+        let resource = builds();
+        let object = self.served_build(name)?.clone();
         Ok(self.working(
             Target {
                 api_version: resource.api_version(),
@@ -211,84 +213,70 @@ impl Planner<'_> {
         ))
     }
 
-    pub(crate) fn rebuild(&mut self, name: &str) -> Result<(), PlanError> {
-        let index = self.build(name)?;
-        let build = self.typed_build(index)?;
-        let current = self.current(index);
-        let path = pointer(&["metadata", "annotations", REBUILD]);
-        let now = self.input.now;
-        let operations = annotation(&build, REBUILD).map_or_else(
-            || set_key(current, "annotations", REBUILD, now),
-            |before| vec![test(&path, json!(before)), replace(&path, json!(now))],
-        );
-        self.patch(index, operations)
+    pub(crate) fn rebuild(&mut self, name: &str, cache: CachePolicy) -> Result<(), PlanError> {
+        let build = typed(self.served_build(name)?)?;
+        let revision = match &build.spec.source.kind {
+            SourceKind::Git { .. } => None,
+            SourceKind::Archive => Some(uploaded(&build).ok_or_else(|| {
+                error(
+                    ErrorKind::BadRequest,
+                    "upload_required",
+                    format!("Upload a folder to {name} before building again."),
+                )
+            })?),
+        };
+        self.start_run(name, revision.map(str::to_owned), cache)
     }
 
-    /// The working copy of the `Build` at `index`, as Zeabur Builder's type.
-    fn typed_build(&self, index: usize) -> Result<Build, PlanError> {
-        Build::deserialize(self.current(index))
-            .map_err(|e| error(ErrorKind::Invalid, "unreadable_build", e.to_string()))
-    }
-
-    /// The `Build` named `name` and its archive; it must take its source from an uploaded
-    /// archive.
-    fn archive_build(&mut self, name: &str) -> Result<(usize, Build, ArchiveSource), PlanError> {
-        let index = self.build(name)?;
-        let build = self.typed_build(index)?;
-        let SourceKind::Archive { archive } = build.spec.source.kind.clone() else {
+    pub(crate) fn upload(&mut self, name: &str) -> Result<(), PlanError> {
+        if !matches!(
+            typed(self.served_build(name)?)?.spec.source.kind,
+            SourceKind::Archive
+        ) {
             return Err(error(
                 ErrorKind::BadRequest,
                 "not_an_upload",
                 format!("Build {name} does not build an uploaded folder."),
             ));
-        };
-        Ok((index, build, archive))
+        }
+        self.start_run(name, None, CachePolicy::Use)
     }
 
-    pub(crate) fn upload_token(&mut self, name: &str, request: &str) -> Result<(), PlanError> {
-        check_upload_request(request)?;
-        let (index, build, _) = self.archive_build(name)?;
-        let path = pointer(&["metadata", "annotations", UPLOAD_TOKEN_REQUEST]);
-        let current = self.current(index);
-        let before = annotation(&build, UPLOAD_TOKEN_REQUEST);
-        if before == Some(request) {
-            return Err(error(
-                ErrorKind::BadRequest,
-                "unchanged",
-                format!("Build {name} was already asked for this upload."),
-            ));
-        }
-        let operations = before.map_or_else(
-            || set_key(current, "annotations", UPLOAD_TOKEN_REQUEST, request),
-            |before| vec![test(&path, json!(before)), replace(&path, json!(request))],
+    /// Creates a `BuildRun` of the `Build` `name`.
+    pub(crate) fn start_run(
+        &mut self,
+        name: &str,
+        revision: Option<String>,
+        cache: CachePolicy,
+    ) -> Result<(), PlanError> {
+        let run = self.run_name("BuildRun", name);
+        let mut body = BuildRun::new(
+            &run,
+            BuildRunSpec {
+                build_ref: name.to_owned(),
+                revision,
+                git_ref: None,
+                trigger: Some(Trigger::Manual),
+                cache_policy: match cache {
+                    CachePolicy::Use => build_run::CachePolicy::Use,
+                    CachePolicy::Ignore => build_run::CachePolicy::Ignore,
+                },
+            },
         );
-        self.patch(index, operations)
+        body.metadata.namespace = Some(self.input.snapshot.namespace.clone());
+        body.metadata.labels = Some([(labels::BUILD.to_owned(), name.to_owned())].into());
+        let target = Target {
+            api_version: builds().api_version(),
+            kind: "BuildRun".to_owned(),
+            plural: "buildruns".to_owned(),
+            name: run,
+        };
+        self.created(target, &body)
     }
 
-    pub(crate) fn archive_digest(&mut self, name: &str, digest: &str) -> Result<(), PlanError> {
-        if !archive_digest_valid(digest) {
-            return Err(error(
-                ErrorKind::BadRequest,
-                "invalid_digest",
-                "The digest must be sha256: and 64 lower-case hexadecimal digits.",
-            ));
-        }
-        let (index, _, archive) = self.archive_build(name)?;
-        let path = pointer(&["spec", "source", "archive", "digest"]);
-        // `archive` is optional in the CRD: `{type: archive}` alone waits for an upload. It holds
-        // only `digest`, so an `add` of the whole of it sets the digest whether it is there or not.
-        let operations = match archive.digest {
-            Some(before) if before == digest => {
-                return Err(error(
-                    ErrorKind::BadRequest,
-                    "unchanged",
-                    format!("Build {name} already builds this upload."),
-                ));
-            }
-            Some(before) => vec![test(&path, json!(before)), replace(&path, json!(digest))],
-            None => vec![add("/spec/source/archive", json!({ "digest": digest }))],
-        };
-        self.patch(index, operations)
+    /// The working copy of the `Build` at `index`, as Zeabur Builder's type.
+    fn typed_build(&self, index: usize) -> Result<Build, PlanError> {
+        typed(self.current(index))
     }
 
     pub(crate) fn auto_update(
@@ -296,12 +284,45 @@ impl Planner<'_> {
         reference: &WorkloadRef,
         update: &Update,
     ) -> Result<(), PlanError> {
-        let changed = self.write_keel(reference, update)?;
+        let mut changed = self.write_keel(reference, update)?;
         if let Update::NewBuilds { build, webhook } = update {
-            return self.notify_keel(build, webhook, changed, reference);
+            changed |= self.notify_keel(build, webhook)?;
         }
         if !changed {
             return Err(unchanged_update(reference));
+        }
+        Ok(())
+    }
+
+    /// Check the images after all changes to the workload.
+    pub(crate) fn check_image_policy(
+        &self,
+        reference: &WorkloadRef,
+        policy: ImagePolicy,
+    ) -> Result<(), PlanError> {
+        let target = workload_target(self.workload(reference)?);
+        let Some(working) = self
+            .objects
+            .iter()
+            .find(|o| o.target == target && !o.deleted)
+        else {
+            return Ok(());
+        };
+        let containers = crate::json::list_at::<k8s_openapi::api::core::v1::Container>(
+            &working.current,
+            "/spec/template/spec/containers",
+        )?;
+        let images = containers.iter().filter_map(|c| c.image.as_deref());
+        if !ImagePolicy::allowed(images).contains(&policy) {
+            return Err(error(
+                ErrorKind::BadRequest,
+                "policy_not_allowed",
+                format!(
+                    "The image tags of {} {} do not allow this update policy.",
+                    reference.kind.as_str(),
+                    reference.name
+                ),
+            ));
         }
         Ok(())
     }
@@ -330,30 +351,16 @@ impl Planner<'_> {
             ));
         }
         Self::refuse_managed(found.meta(), reference.kind.as_str(), &reference.name)?;
-        if let Update::Image { policy, window } = update {
-            if window.is_some_and(|w| w.hour > 23) {
-                return Err(error(
-                    ErrorKind::BadRequest,
-                    "invalid_window",
-                    "The hour of the update window must be 0 to 23.",
-                ));
-            }
-            let images = found
-                .pod_spec()
-                .into_iter()
-                .flat_map(|spec| &spec.containers)
-                .filter_map(|c| c.image.as_deref());
-            if !ImagePolicy::allowed(images).contains(policy) {
-                return Err(error(
-                    ErrorKind::BadRequest,
-                    "policy_not_allowed",
-                    format!(
-                        "The image tags of {} {} do not allow this update policy.",
-                        reference.kind.as_str(),
-                        reference.name
-                    ),
-                ));
-            }
+        if let Update::Image {
+            window: Some(w), ..
+        } = update
+            && w.hour > 23
+        {
+            return Err(error(
+                ErrorKind::BadRequest,
+                "invalid_window",
+                "The hour of the update window must be 0 to 23.",
+            ));
         }
         let index = self.working(workload_target(found), workload_json(found)?);
         let wanted = keel_annotations(update);
@@ -378,13 +385,7 @@ impl Planner<'_> {
     }
 
     /// Adds a `keel` target for `webhook` to the `Build`'s `spec.notify`, unless one is there.
-    fn notify_keel(
-        &mut self,
-        name: &str,
-        webhook: &str,
-        changed: bool,
-        reference: &WorkloadRef,
-    ) -> Result<(), PlanError> {
+    pub(crate) fn notify_keel(&mut self, name: &str, webhook: &str) -> Result<bool, PlanError> {
         let url = webhook.trim();
         if url.is_empty() {
             return Err(error(
@@ -406,11 +407,7 @@ impl Planner<'_> {
             .iter()
             .any(|t| t.kind == NotifyType::Keel && t.url == url)
         {
-            return if changed {
-                Ok(())
-            } else {
-                Err(unchanged_update(reference))
-            };
+            return Ok(false);
         }
         let entry = to_json(&NotifyTarget {
             kind: NotifyType::Keel,
@@ -422,14 +419,15 @@ impl Planner<'_> {
         } else {
             add("/spec/notify/-", entry)
         };
-        self.patch(index, vec![operation])
+        self.patch(index, vec![operation])?;
+        Ok(true)
     }
 
     pub(crate) fn build_options(&mut self, change: &BuildOptionsChange) -> Result<(), PlanError> {
         if change.context_dir.is_none()
             && change.dockerfile.is_none()
             && change.env.is_empty()
-            && change.fresh_plan.is_none()
+            && change.method.is_none()
         {
             return Err(error(
                 ErrorKind::BadRequest,
@@ -454,19 +452,6 @@ impl Planner<'_> {
             validate_env(&change.env)
                 .map_err(|r| error(ErrorKind::BadRequest, &r.0, "The variables are not valid."))?;
         }
-        if change.env.iter().any(|e| {
-            e.value_from.as_ref().is_some_and(|from| {
-                from.secret_name.is_none()
-                    || from.config_map_name.is_some()
-                    || from.field_path.is_some()
-            })
-        }) {
-            return Err(error(
-                ErrorKind::BadRequest,
-                "unsupported_env_source",
-                "A build variable reads its value only from a Secret key.",
-            ));
-        }
         let index = self.build(&change.build)?;
         let before = self.current(index).clone();
         for (field, value) in [
@@ -480,8 +465,8 @@ impl Planner<'_> {
         for edit in &change.env {
             self.build_env(index, &change.build, edit)?;
         }
-        if let Some(fresh) = change.fresh_plan {
-            self.fresh_plan(index, fresh)?;
+        if let Some(method) = change.method {
+            self.build_method(index, method)?;
         }
         if self.typed_build(index)?.spec.env.len() > MAX_ENV {
             return Err(error(
@@ -492,7 +477,7 @@ impl Planner<'_> {
         }
         if *self.current(index) == before {
             return Err(error(
-                ErrorKind::BadRequest,
+                ErrorKind::Unchanged,
                 "unchanged",
                 format!("Build {} already builds this way.", change.build),
             ));
@@ -500,22 +485,19 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Sets [`PLAN`] to [`PLAN_FRESH`], which has every run of an `agent` `Build` ask the model
-    /// for a new Dockerfile, or removes it.
-    fn fresh_plan(&mut self, index: usize, fresh: bool) -> Result<(), PlanError> {
-        let path = pointer(&["metadata", "annotations", PLAN]);
-        let build = self.typed_build(index)?;
-        let current = self.current(index);
-        let operations = match (annotation(&build, PLAN), fresh) {
-            (Some(PLAN_FRESH), true) | (None, false) => return Ok(()),
-            (Some(before), true) => vec![
-                test(&path, json!(before)),
-                replace(&path, json!(PLAN_FRESH)),
+    fn build_method(&mut self, index: usize, method: BuildMethod) -> Result<(), PlanError> {
+        let before = self.typed_build(index)?.spec.builder_ref;
+        if before == method.builder_ref() {
+            return Ok(());
+        }
+        let path = "/spec/builderRef";
+        self.patch(
+            index,
+            vec![
+                test(path, json!(before)),
+                replace(path, json!(method.builder_ref())),
             ],
-            (None, true) => set_key(current, "annotations", PLAN, PLAN_FRESH),
-            (Some(before), false) => vec![test(&path, json!(before)), remove(&path)],
-        };
-        self.patch(index, operations)
+        )
     }
 
     /// Sets `spec.source.<field>` to `value`, or removes it when `value` is empty.
@@ -545,33 +527,36 @@ impl Planner<'_> {
         &mut self,
         index: usize,
         build: &str,
-        edit: &EnvEdit,
+        edit: &EnvEdit<SecretValueFrom>,
     ) -> Result<(), PlanError> {
         let env = self.typed_build(index)?.spec.env;
-        let existing = env.iter().position(|e| e.name == edit.name);
-        let entry = to_json(&build_variable(edit))?;
-        let operations = match (edit.op.as_str(), existing) {
-            ("set", Some(at)) => {
-                let at = format!("/spec/env/{at}");
-                vec![
-                    test(&format!("{at}/name"), json!(edit.name)),
-                    replace(&at, entry),
-                ]
-            }
-            ("set", None) if !env.is_empty() => vec![add("/spec/env/-", entry)],
-            ("set", None) => vec![add("/spec/env", Value::Array(vec![entry]))],
-            (_, Some(at)) => {
+        let existing = env.iter().position(|e| e.name == *edit.name());
+        let named = |entry: &str| test(&format!("{entry}/name"), json!(edit.name()));
+        let operations = match (edit, existing) {
+            (EnvEdit::Set(set), Some(at)) => {
                 let entry = format!("/spec/env/{at}");
                 vec![
-                    test(&format!("{entry}/name"), json!(edit.name)),
-                    remove(&entry),
+                    named(&entry),
+                    replace(&entry, to_json(&build_variable(set))?),
                 ]
             }
-            (_, None) => {
+            (EnvEdit::Set(set), None) => {
+                let entry = to_json(&build_variable(set))?;
+                vec![if env.is_empty() {
+                    add("/spec/env", Value::Array(vec![entry]))
+                } else {
+                    add("/spec/env/-", entry)
+                }]
+            }
+            (EnvEdit::Remove { .. }, Some(at)) => {
+                let entry = format!("/spec/env/{at}");
+                vec![named(&entry), remove(&entry)]
+            }
+            (EnvEdit::Remove { name }, None) => {
                 return Err(error(
                     ErrorKind::NotFound,
                     "unknown_env_var",
-                    format!("Build {build} has no variable {}.", edit.name),
+                    format!("Build {build} has no variable {name}."),
                 ));
             }
         };
@@ -579,20 +564,24 @@ impl Planner<'_> {
     }
 }
 
-/// A build variable as `edit` sets it: a literal value, or a key of a Secret.
-fn build_variable(edit: &EnvEdit) -> EnvVar {
-    let from = edit.value_from.as_ref().map(|from| EnvVarSource {
-        secret_key_ref: SecretKeyRef {
-            name: from.secret_name.clone().unwrap_or_default(),
-            key: from.key.clone().unwrap_or_default(),
-        },
-    });
+/// A build variable as `set` gives it.
+fn build_variable(set: &EnvSet<SecretValueFrom>) -> EnvVar {
+    let (value, value_from) = match &set.source {
+        EnvSource::Value(value) => (Some(value.clone()), None),
+        EnvSource::ValueFrom(SecretValueFrom { secret_key_ref }) => (
+            None,
+            Some(EnvVarSource {
+                secret_key_ref: SecretKeyRef {
+                    name: secret_key_ref.name.clone(),
+                    key: secret_key_ref.key.clone(),
+                },
+            }),
+        ),
+    };
     EnvVar {
-        name: edit.name.clone(),
-        value: from
-            .is_none()
-            .then(|| edit.value.clone().unwrap_or_default()),
-        value_from: from,
+        name: set.name.clone(),
+        value,
+        value_from,
     }
 }
 
@@ -603,14 +592,11 @@ enum SourcePath {
     Dockerfile,
 }
 
-/// The annotation `key` of `build`.
-fn annotation<'a>(build: &'a Build, key: &str) -> Option<&'a str> {
-    build
-        .metadata
-        .annotations
-        .as_ref()?
-        .get(key)
-        .map(String::as_str)
+/// The digest of the folder uploaded last to `build`.
+fn uploaded(build: &Build) -> Option<&str> {
+    let revision = build.status.as_ref()?.source.revision.as_deref()?;
+    // The status can still name a commit of the Git source the Build had before.
+    archive_digest_valid(revision).then_some(revision)
 }
 
 #[cfg(test)]

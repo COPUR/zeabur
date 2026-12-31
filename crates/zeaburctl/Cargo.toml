@@ -30,15 +30,19 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+form_urlencoded.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 http.workspace = true
 kube.workspace = true
 regex.workspace = true
+sha2.workspace = true
 tar.workspace = true
 tokio.workspace = true
 tower.workspace = true
 
 [dev-dependencies]
+zeabur-builder-api.workspace = true
 # Zeabur Catalog's API as files, for the tests.
 zeabur-api = { workspace = true, features = ["fixture"] }
 zeabur-catalog = { workspace = true, features = ["fixture"] }

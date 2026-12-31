@@ -8,7 +8,7 @@
     )
 )]
 
-pub mod reference;
+pub mod push;
 mod transport;
 
 use std::collections::BTreeSet;
@@ -22,11 +22,10 @@ use http::Uri;
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha384, Sha512};
 use zeabur_core::secret;
-use zeabur_http::named;
-
-use crate::reference::Reference;
+use zeabur_http::{Failed, named};
+use zeabur_model::image::Reference;
 
 const INDEX_TYPES: [&str; 2] = [
     "application/vnd.oci.image.index.v1+json",
@@ -86,7 +85,7 @@ pub trait Transport: Send + Sync {
     fn get<'a>(
         &'a self,
         get: Get,
-    ) -> Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Answer, Failed>> + Send + 'a>>;
 }
 
 /// A username and password for one registry.
@@ -140,6 +139,10 @@ pub struct Inspected {
     pub exposed_ports: Vec<(u16, String)>,
     /// `config.User`, empty when the image sets none.
     pub user: String,
+    /// `config.Entrypoint`, empty when the image sets none.
+    pub entrypoint: Vec<String>,
+    /// `config.Cmd`, empty when the image sets none.
+    pub cmd: Vec<String>,
 }
 
 /// Why nothing was read.
@@ -153,8 +156,19 @@ pub enum Unreadable {
     NoPlatform(String),
     /// No answer, or none in time.
     Unreachable(String),
+    /// The registry, or a host it sends to, has a private address that no administrator allows.
+    Private(String),
     /// An answer Zeabur cannot read.
     Unexpected(String),
+}
+
+impl From<Failed> for Unreadable {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::Private(_) => Self::Private(failed.to_string()),
+            Failed::Other(why) => Self::Unreachable(why),
+        }
+    }
 }
 
 struct Session<'a> {
@@ -186,22 +200,20 @@ pub async fn inspect(
         authorization: None,
     };
     let accept = [INDEX_TYPES, MANIFEST_TYPES].concat().join(", ");
-    let pinned = reference.tag.starts_with("sha256:");
     let answer = session
         .fetch(
-            &manifest_path(reference, &reference.tag),
+            &manifest_path(reference, reference.manifest()),
             &accept,
             MANIFEST_LIMIT,
         )
         .await?;
-    if pinned {
-        verify(&answer.body, &reference.tag)?;
+    if let Some(pinned) = &reference.digest {
+        verify(&answer.body, pinned)?;
     }
-    let mut digest = if pinned {
-        reference.tag.clone()
-    } else {
-        digest_of(&answer.body)
-    };
+    let mut digest = reference
+        .digest
+        .clone()
+        .unwrap_or_else(|| digest_of(&answer.body));
     let mut manifest: Manifest = parse(&answer.body)?;
     let mut platform = None;
     if is_index(answer.content_type.as_deref(), &manifest) {
@@ -242,6 +254,8 @@ pub async fn inspect(
         digest,
         exposed_ports: ports(inner.exposed_ports.unwrap_or_default().keys()),
         user: inner.user.unwrap_or_default(),
+        entrypoint: inner.entrypoint.unwrap_or_default(),
+        cmd: inner.cmd.unwrap_or_default(),
     })
 }
 
@@ -263,11 +277,7 @@ impl Session<'_> {
                 authorization: authorization.clone(),
                 limit,
             };
-            let answer = self
-                .transport
-                .get(get)
-                .await
-                .map_err(Unreadable::Unreachable)?;
+            let answer = self.transport.get(get).await?;
             match answer.status {
                 200 => return Ok(answer),
                 401 if !challenged && redirects == 0 => {
@@ -333,11 +343,7 @@ impl Session<'_> {
             authorization: self.credential.map(Credential::basic),
             limit: TOKEN_LIMIT,
         };
-        let answer = self
-            .transport
-            .get(get)
-            .await
-            .map_err(Unreadable::Unreachable)?;
+        let answer = self.transport.get(get).await?;
         match answer.status {
             200 => {}
             401 | 403 => return Err(Unreadable::Unauthorized),
@@ -407,12 +413,10 @@ fn internal(host: &str) -> bool {
     if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
-    let ip = match host.parse::<IpAddr>() {
-        Ok(IpAddr::V6(v6)) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        Ok(ip) => ip,
-        Err(_) => return false,
+    let Ok(ip) = host.parse::<IpAddr>() else {
+        return false;
     };
-    match ip {
+    match zeabur_http::counted(ip) {
         IpAddr::V4(v4) => {
             v4.is_loopback() || v4.is_link_local() || v4.is_private() || v4.is_unspecified()
         }
@@ -490,7 +494,12 @@ fn digest_of(body: &[u8]) -> String {
 }
 
 fn verify(body: &[u8], digest: &str) -> Result<(), Unreadable> {
-    if digest_of(body) == digest {
+    let computed = match digest.split_once(':') {
+        Some(("sha384", _)) => format!("sha384:{}", hex(&Sha384::digest(body))),
+        Some(("sha512", _)) => format!("sha512:{}", hex(&Sha512::digest(body))),
+        _ => digest_of(body),
+    };
+    if computed == digest {
         Ok(())
     } else {
         Err(Unreadable::Unexpected(format!(
@@ -626,6 +635,10 @@ struct RuntimeConfig {
     exposed_ports: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
     #[serde(rename = "User")]
     user: Option<String>,
+    #[serde(rename = "Entrypoint")]
+    entrypoint: Option<Vec<String>>,
+    #[serde(rename = "Cmd")]
+    cmd: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -800,9 +813,9 @@ pub mod fake {
         fn get<'a>(
             &'a self,
             get: Get,
-        ) -> Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Answer, Failed>> + Send + 'a>> {
             let answer = if self.unreachable {
-                Err("connection refused".to_owned())
+                Err("connection refused".to_owned().into())
             } else {
                 Ok(self.answer(&get))
             };
@@ -944,7 +957,7 @@ mod tests {
         fn get<'a>(
             &'a self,
             get: Get,
-        ) -> Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Answer, Failed>> + Send + 'a>> {
             let answer = (self.answers)(&get);
             if let Ok(mut sent) = self.sent.lock() {
                 sent.push(get);
@@ -1003,6 +1016,7 @@ mod tests {
             "https://[fe80::1]/token",
             "https://[fd00::1]/token",
             "https://[::ffff:127.0.0.1]/token",
+            "https://[64:ff9b::a9fe:a9fe]/token",
         ];
         for realm in realms {
             let header = format!("Bearer realm=\"{realm}\",service=\"registry.test\"");

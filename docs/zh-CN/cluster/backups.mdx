@@ -3,7 +3,7 @@ title: 备份集群并从备份还原
 description: 配置 Velero 的 S3 存放位置与定时，确认备份结果，并从备份还原项目。
 ---
 
-打开**集群** → **备份**。第一行写着备份是否在运行，以及下一步要做什么。**项目**表列出每个项目最新可以还原到什么时候、哪些数据没有备份，以及**还原**。已删除但还有备份的项目也在表里。
+打开**集群** → **备份**。第一行写着备份是否在运行，以及下一步要做什么。**项目**表列出每个项目最新可以还原到什么时候、哪些数据没有备份，以及**还原**。已删除的项目只要还在最近 10 份可还原的备份里，也会列在表里。更早的备份请到**记录**，打开那份备份的菜单，选择**从这份备份还原**。
 
 集群备份由 Velero 执行，把选定 Namespace 的 Kubernetes 对象存到 S3 兼容存储。从 Zeabur Catalog 安装的 Velero 不会复制卷里的文件。PostgreSQL、MongoDB 这类数据库有自己的备份，在各数据库的**备份**标签页配置，见[部署数据库](../deploy/databases.mdx)。只想备份单个服务的卷，可以用 [K8up 卷备份](../configure/volumes.mdx)。
 
@@ -15,13 +15,13 @@ description: 配置 Velero 的 S3 存放位置与定时，确认备份结果，�
 | 卷 | K8up | 服务的**设置** → **备份** |
 | 整个项目 | Velero | **集群** → **备份** |
 
-要看某个项目可以恢复到什么时候，打开项目，选**数据** → **备份**。页面列出每个数据库和磁盘，每一行可以点**恢复**或**开始备份**。
+要看某个项目可以还原到什么时候，打开项目，选**数据** → **备份**。页面会列出数据库和磁盘，并根据状态显示可用的操作，例如**还原**、**开始备份**或**立即备份**。
 
 ## 开始之前
 
 - 集群没安装 Velero 时，页面显示**开启备份**。填好备份要放在哪里，点击**开启备份**，Zeabur 开源版会安装 Velero、设置存放位置和每天的计划，每一步应用前都先列出变更。也可以[把 Velero 作为组件安装](./components.mdx)。
-- 准备 S3 兼容的存储桶、端点和密钥，或先在同一页的**设置**里添加，见 [S3 目的地](./s3-destinations.mdx)。
-- 你能在 Velero 的 Namespace 读取和创建备份位置、定时、备份、还原和 Secret。Zeabur 开源版 Chart 的成员角色没有 Velero 的权限，通常要用管理员账号操作。
+- 准备 S3 兼容的存储桶和密钥，不是 AWS S3 的话还要有端点。要保存这些信息供其他备份使用，可以在同一页点击**添加存放位置**，见[存放位置](./s3-destinations.mdx)。
+- 你能在 Velero 的 Namespace 读取和创建备份位置、定时、备份、还原和 Secret。还原已删除的项目，或还原成新项目时，还要能创建 Namespace。Zeabur 开源版 Chart 的成员角色没有 Velero 的权限，通常要用管理员账号操作。
 
 <Callout type="warn">
 备份要存放在集群以外的存储，例如 Cloudflare R2、Backblaze B2 或 AWS S3。如果存放在同一个集群里，集群丢失时备份也会一起消失。端点看起来在集群里时，表单会提醒。
@@ -34,13 +34,15 @@ description: 配置 Velero 的 S3 存放位置与定时，确认备份结果，�
 
 ### 选择存储桶
 
-在**设置**点击**设置存放位置**，或在存放位置那一行点击**编辑**。已添加 S3 目的地时，**S3 目的地**菜单默认选中第一个，表单会填入这个目的地的位置和密钥。要自己填写，改选**手动输入**。
+在**设置**点击**设置存放位置**，或在存放位置那一行点击**编辑**。已添加存放位置时，**存放位置**菜单默认选中第一个，表单会填入这个存放位置的设置和密钥。要自己填写，改选**手动输入**。
+
+存放位置在这里设置，不要设在 Velero 组件的设置中。组件已经设置过时，Zeabur 开源版不会覆盖它。可以直接到组件中修改；要改为在这里管理，就在组件中将 `configuration.backupStorageLocation` 设为 `[]`，等 Helm 完成后再回来设置。
 
 手动输入时填写**存储桶**、**访问密钥 ID** 和**私密访问密钥**。使用 AWS S3 时**端点**留空，R2、B2 或 MinIO 填写各自的 S3 地址。**高级**里的**区域**留空时是 `us-east-1`，**文件夹**可以让这些备份和其他文件分开，端点的证书由私有 CA 签发时在 **CA 证书**中粘贴 CA 证书。
 
-Velero 通过 Velero Namespace 中的 Secret `zeabur-backup-ca` 信任所选目的地或你填写的 CA。之后修改了目的地的 CA，需要编辑存放位置并再次应用，Velero 才会获得新的 CA。
+Velero 通过 Velero Namespace 中的 Secret `zeabur-backup-ca` 信任所选存放位置或你填写的 CA。之后修改了存放位置的 CA，需要在**备份存放位置**那一行点击**编辑**，再从**存放位置**菜单中重新选择一次，或粘贴新的 **CA 证书**，再检查并应用，Velero 才会获得新的 CA。
 
-![备份存放位置的表单，选了 S3 目的地 r2-backups 并填入端点和存储桶](../images/shots/backup-location-form.avif)
+![备份存放位置的表单，选了存放位置 r2-backups 并填入端点和存储桶](../images/shots/backup-location-form.avif)
 
 编辑已有配置时，两个密钥都留空就沿用当前密钥。要换就两个一起填。
 
@@ -51,7 +53,7 @@ Velero 通过 Velero Namespace 中的 Secret `zeabur-backup-ca` 信任所选目�
 
 点击**检查变更**，确认存储桶、端点，以及要新增或修改的备份位置和存储密钥，再应用。
 
-再点击一次存放位置的**编辑**，等**状态**从**尚未检查**变成**可访问**。显示**无法访问**时，先核对存储桶、端点和密钥，再设置计划。
+再点击一次存放位置的**编辑**，等**状态**显示**可访问，但还没有备份**或**可访问**。显示**无法访问**时，先核对存储桶、端点和密钥，再设置计划。
 
 ![备份存放位置显示存储桶、端点和可访问状态](../images/shots/backup-location.avif)
 
@@ -60,18 +62,20 @@ Velero 通过 Velero Namespace 中的 Secret `zeabur-backup-ca` 信任所选目�
 
 ## 配置定时并运行一次备份
 
-1. 在**设置**点击**设置计划**，或在**定时**那一行点击**编辑**。选择**每天**或**每周**、每周备份的**星期**、**时间**和**保留天数**。星期和时间按浏览器的时区选择，下方会写出换算后的 UTC 时间。Zeabur 开源版保存的是 UTC 时间，不会随夏令时调整。新定时默认每天凌晨 2 点（你的时区）、保留 7 天。保留天数可填 1 到 365。
+1. 在**设置**点击**设置定时**，或在**定时**那一行点击**编辑**。选择**每天**或**每周**、每周备份的**星期**、**时间**和**保留天数**。星期和时间按浏览器的时区选择，下方会写出换算后的 UTC 时间。Zeabur 开源版保存的是 UTC 时间，不会随夏令时调整。新定时默认每天凌晨 2 点（你的时区）、保留 7 天。保留天数可填 1 到 365。
 2. 在**范围**选择**整个集群**，或选择**选定的项目**并至少勾选一个项目。**整个集群**也包括之后新增的项目和 Namespace。
 
    ![定时表单，每天 03:00（UTC）、保留 7 天、范围是整个集群](../images/shots/backup-schedule-form.avif)
 
 3. 点击**检查变更**，确认执行时间和范围后应用。Zeabur 开源版会创建或修改名为 `zeabur` 的 Velero Schedule。集群里有 Velero 的 node agent 时，才会一并开启卷文件备份。
-4. 点击**定时**那一行的**立即备份**，检查后应用。这次备份按刚配置的范围和保留天数执行，不用等定时。
-5. 在**记录**找到这条，等它从备份中变成已备份。菜单里的**查看详情**列出条目数和保留到哪一天。
+4. 在页面最上方或**定时**那一行点击**立即备份**，检查后应用。这次备份按刚配置的范围和保留天数执行，不用等定时。
+5. 在**记录**找到这条，等它从备份中变成已备份。菜单里的**详细信息**列出条目数和保留到哪一天。
 
    ![备份记录列出每次备份的状态、条目数和保留期限](../images/shots/backup-list.avif)
 
 在 Zeabur 开源版以外创建的定时会标为在别处设置，要回到原来创建的地方修改。
+
+即使选择了整个集群，备份也会跳过排除列表里的项目。在**记录**里打开这次备份的**详细信息**，可以看到定时设置、范围和存储位置。文件复制失败时，Velero 会把这次备份标为部分失败。查看失败原因，或改用完整的备份。
 
 ## 从备份还原
 
@@ -104,7 +108,7 @@ Velero 通过 Velero Namespace 中的 Secret `zeabur-backup-ca` 信任所选目�
 
    确认后再点击**开始还原**。
 
-4. 应用后 Velero 马上开始。如果已删除的项目在检查后又被重新创建，Velero 会保留里面已有的内容，只还原缺少的部分。这次还原会列在页面上方的**还原**，以及**记录**里。
+4. 应用成功后，Velero 就会开始还原。这次还原会列在页面上方的**还原**和**记录**里。如果有人在你检查后重新创建了已删除的项目，这次还原就会被拒绝。这时还原表单里就选不到这个项目的旧备份了。请按照下方的 kubectl 步骤，用其他名称还原。
 
 </Step>
 <Step>
@@ -185,7 +189,7 @@ spec:
 
 用原名称还原时，去掉 `namespaceMapping` 和 `resourceModifier`，也不用创建 ConfigMap。Zeabur 开源版创建的 ConfigMap 会把 Restore 设为所有者，删除 Restore 时一起删除；自己创建的要在还原完成后用 `kubectl -n velero delete configmap blog-restored` 删掉。
 
-原项目已经删除时，路由也可以还原。先用 `kubectl get ingress -A` 确认没有其他项目在用同一个域名，再创建只还原路由的 Restore：
+原项目已经删除时，路由也可以还原。先用 `kubectl get ingress -A`（集群使用 Gateway API 时，再加上 `kubectl get httproute -A`）确认没有其他项目在用同一个域名，再创建只还原路由的 Restore：
 
 ```yaml
 apiVersion: velero.io/v1
@@ -212,7 +216,7 @@ kubectl -n blog-restored patch cronjob <名称> -p '{"spec":{"suspend":false}}'
 
 Velero 把 Kubernetes 对象原样放进备份，Secret 也在里面，值只是任何人都能解码的 base64。从 Zeabur Catalog 安装 Velero 时，会在 `velero` Namespace 生成一把 32 个字符的随机密钥，放在 Secret `velero-backup-key` 的 `key`。存放位置配置 `customerKeyEncryptionSecret: velero-backup-key/key`，存储服务用这把密钥加密每个对象，包括对象清单和 Secret（SSE-C）。
 
-在**集群** → **备份**新增存放位置时，Zeabur 开源版也会配置 `customerKeyEncryptionSecret`。`velero-backup-key` 不存在就创建一把，已经有的不会更换。已有的存放位置保持原样，之前没有用密钥的备份仍然读得到。
+在**集群** → **备份**新增存放位置时，Zeabur 开源版也会配置 `customerKeyEncryptionSecret`。`velero-backup-key` 不存在就创建一把，已经有的不会更换。已有的存放位置保持原样。如果自己给它加上密钥，之前没用密钥的备份可能要[多做一步](#还原没用密钥的备份)才能还原。
 
 SSE-C 每次请求都把密钥交给存储服务，由存储服务加密后再保存，所以端点要用 HTTPS。SeaweedFS、AWS S3、Cloudflare R2 和 Backblaze B2 支持 SSE-C，MinIO 只在 HTTPS 下接受。不支持的存储服务会拒绝上传，备份就会失败。
 
@@ -223,10 +227,40 @@ SSE-C 每次请求都把密钥交给存储服务，由存储服务加密后再�
 </Callout>
 
 ```sh
-kubectl -n velero get secret velero-backup-key -o yaml > velero-keys.yaml
+kubectl -n velero get secret velero-backup-key -o jsonpath='{.data.key}' | base64 -d
 ```
 
-还原到新集群时，先创建这个 Secret，再安装 Velero，指向同一个存储桶。
+输出的 32 个字符就是密钥。之前把整个 Secret 存成 YAML 的话，`data.key` 就是同一把密钥的 base64。
+
+### 还原到新集群
+
+1. 在**集群** → **组件**打开 **Velero**，把之前保存的密钥粘贴到**更多设置**里的**备份加密密钥**，再点**安装**。
+2. 在**集群** → **备份**点**设置存放位置**，填写和原来相同的存储桶和文件夹。几分钟内就会列出存储桶里的备份。
+3. [还原项目](#从备份还原)。
+
+### 更换密钥
+
+在**集群** → **组件**打开 **Velero**，把新的密钥粘贴到**更多设置**里的**备份加密密钥**。密钥必须正好 32 个英文字母、数字或符号，不能有空格。之后的备份马上改用新密钥。
+
+旧的备份只能用当时的密钥读取，所以旧密钥要留到这些备份过期。要还原旧的备份，先把旧密钥换回来，还原后再换成新的。
+
+还没换回来就还原旧的备份，检查时会说明这份备份用的是另一把密钥，不会开始还原。存储桶里如果有当前密钥读不了、列不出来的备份，**记录**会写明有几份，以及最新的是哪一份。
+
+### 还原没用密钥的备份
+
+给存放位置加上密钥后，SeaweedFS 仍然能读取之前没用密钥的备份。MinIO 会拒绝，还原失败并出现 `The encryption parameters are not applicable to this object`。先把密钥从存放位置去掉：
+
+```sh
+kubectl -n velero patch backupstoragelocation default --type merge \
+  -p '{"spec":{"config":{"customerKeyEncryptionSecret":null}}}'
+```
+
+还原后再把密钥加回来。这段时间的备份不会加密。
+
+```sh
+kubectl -n velero patch backupstoragelocation default --type merge \
+  -p '{"spec":{"config":{"customerKeyEncryptionSecret":"velero-backup-key/key"}}}'
+```
 
 ### 用 Velero 复制卷里的文件
 
@@ -246,17 +280,19 @@ Kopia 存储库会一直沿用创建时的密码。如果当时用的是 `static
 
 ## 常见失败
 
-- **无法访问**：核对存储桶、端点、区域和密钥，并查看存放位置表单里 Velero 的消息。
+- **无法访问**：核对存储桶、端点、区域和密钥，并查看存放位置表单里的说明。Velero 自己的消息在它的日志里。
 - 连接成功但备份失败，存储服务拒绝上传：确认存储服务支持 SSE-C，端点也用 HTTPS，见[备份的加密](#备份的加密)。
+- **部分备份要用当时的密钥才能还原**：按[更换密钥](#更换密钥)的步骤把当时的密钥换回 Velero。如果没换过密钥，确认存储桶的访问密钥能读取对象，因为这两种情况存储服务的响应一样。
+- **Velero 无法读取存储桶里的部分备份**：查看**记录**里 Velero 的消息。Velero 每分钟会再试一次。
 - 没有**立即备份**：要先有 Zeabur 开源版创建的定时，而定时要先有存放位置。
 - **还原**无法使用：你不能在 Velero 的 Namespace 创建 Restore。还原时 Velero 用自己的权限写入对象，所以只有管理员能还原，见[权限](../reference/permissions.mdx)。请管理员用管理员账号还原。
 - **有些项目没有备份**：其余的已经保存。用 `velero backup describe <backup> --details` 查看失败的条目，处理后再备份一次。
-- 备份失败：在**记录**那一行点击**查看详情**，看 Velero 写的原因。如果是备份途中 Velero 重启，下一次会按定时执行，也可以点击**立即备份**补一次。
-- **卷**显示**只备份对象，不复制卷里的文件**：集群里没有 Velero 的 node agent，或者定时在 Zeabur 开源版以外创建，没有开启 `defaultVolumesToFsBackup`。要保留文件，请用数据库自己的备份或 [K8up 卷备份](../configure/volumes.mdx)。
+- 备份失败：在**记录**那一行点击**详细信息**，看 Velero 写的原因。如果是备份途中 Velero 重启，下一次会按定时执行，也可以点击**立即备份**补一次。
+- **磁盘**显示**只备份对象，不复制磁盘里的文件**：集群里没有 Velero 的 node agent，或者定时在 Zeabur 开源版以外创建，没有开启 `defaultVolumesToFsBackup`。要保留文件，请用数据库自己的备份或 [K8up 卷备份](../configure/volumes.mdx)。
 - 变更已过期：重新**检查变更**。
 
 ## 暂停与清除
 
 在**设置**的**定时**那一行点击**暂停**，检查后应用，之后就不会再备份。点击**恢复**恢复。已有的备份和存放位置都会保留，备份到各自的保留期限时到期。
 
-Zeabur 开源版没有删除备份或定时的操作。要马上删掉，用 `velero backup delete` 或 `velero schedule delete`。移除 [S3 目的地](./s3-destinations.mdx)只会删掉目的地本身，已经复制到 Velero 的密钥、定时和 S3 里的备份都会留下。
+Zeabur 开源版没有删除备份或定时的操作。要马上删掉，用 `velero backup delete` 或 `velero schedule delete`。移除[存放位置](./s3-destinations.mdx)只会删掉存放位置本身，已经复制到 Velero 的密钥、定时和 S3 里的备份都会留下。

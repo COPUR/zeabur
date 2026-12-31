@@ -38,6 +38,9 @@ import { asRegarding } from "@/model/service"
 import { joinWords } from "@/lib/shell-words"
 import { unreadAsWhole } from "@/lib/status"
 
+/** A database as the project's document has it. */
+export type DatabaseSummary = Omit<Schemas.DatabaseSummary, "readers">
+/** A database with its backups, its restore and its settings. */
 export type Database = Schemas.Database
 export type Engine = Schemas.DatabaseEngine
 type Change = Schemas.Change
@@ -60,6 +63,12 @@ const MCK = "mongodb-kubernetes"
 /** The operator's name where the engine's alone would be ambiguous. */
 export const operatorName = (operator: Pick<Schemas.DatabaseOperator, "module" | "engine">) =>
   operator.module === MCK ? "MongoDB Controllers for Kubernetes" : engineName(operator.engine)
+
+/** The operators that gave no answer, so their databases may be missing. A refusal is an answer. */
+export const unanswered = (
+  read: Pick<Schemas.DatabaseList, "operators"> | undefined,
+): Schemas.DatabaseOperator[] =>
+  read?.operators.filter(({ error }) => error && error.code >= 500) ?? []
 
 /** The server's licence, when it is not an open-source one. */
 export const engineLicence: Partial<Record<Engine, string>> = {
@@ -378,8 +387,13 @@ const storeName = (database: Database) => {
 /** The database's backups are the ones Zeabur set up, so its form can change them. */
 export function ownBackups(database: Database) {
   const store = database.backups.store
+  if (!store || store.secretName !== backupNames(database.name).secret) return false
+  const name = storeName(database)
   return (
-    store?.name === storeName(database) && store.secretName === backupNames(database.name).secret
+    store.name === name ||
+    (database.engine === "mariadb" &&
+      store.name.startsWith(database.name + "-") &&
+      /^[0-9a-f]{8}$/.test(store.name.slice(database.name.length + 1)))
   )
 }
 
@@ -508,10 +522,12 @@ export function backupsSummary(
 export function backupsNotes(t: Translate, database: Database, target: BackupTarget) {
   const current = ownBackups(database) ? currentTarget(database) : undefined
   if (!current || !moves(database, target, current)) return []
-  return [
-    t("db.backup.moved", where(database, current)),
-    ...(database.engine === "postgresql" ? [t("db.backup.movedPitr")] : []),
-  ]
+  const moved = t("db.backup.moved", where(database, current))
+  if (database.engine === "postgresql")
+    return [moved, t("db.backup.movedList"), t("db.backup.movedPitr")]
+  const notes = [moved, t("db.backup.movedKeys")]
+  if (database.engine === "mariadb") notes.push(t("db.backup.movedCleanup"))
+  return notes
 }
 
 /** What turning backups off does, in the form's words. */
@@ -559,7 +575,7 @@ export const dbWord = (status: Schemas.ServiceStatus) => {
     case "paused":
       return `db.state.${status.word}` as const
     case "rollingOut":
-      return "db.state.progressing" as const
+      return "status.rollingOut" as const
     default:
       return "db.state.unknown" as const
   }
@@ -680,7 +696,7 @@ export function databaseAddress(database: Database): ObjectAddress {
   }
 }
 
-export const databaseRef = ({ apiGroup, kind, name }: Database): Ref => ({
+export const databaseRef = ({ apiGroup, kind, name }: DatabaseSummary): Ref => ({
   group: apiGroup,
   kind,
   name,
@@ -785,7 +801,13 @@ export const shapeForm = (shape: DatabaseShape): Schemas.DatabaseShapeForm => ({
 export function deleteDatabase(database: Database): Change[] {
   const { group, version, resource } = databaseAddress(database)
   return [
-    { op: "delete", resource: { group, version, resource }, name: database.name, owned: true },
+    {
+      op: "delete",
+      resource: { group, version, resource },
+      name: database.name,
+      uid: database.origin.uid,
+      owned: true,
+    },
   ]
 }
 

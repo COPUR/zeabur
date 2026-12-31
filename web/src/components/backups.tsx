@@ -9,20 +9,10 @@ import { StatusPill } from "@/components/status"
 import { useT } from "@/i18n"
 import { objectPlace } from "@/lib/objects"
 import { cn } from "@/lib/utils"
-import { finishedOf, stateBadge } from "@/model/backup-state"
-import type { Health } from "@/model/service"
+import { finishedOf, outcomeHealth, stateBadge } from "@/model/backup-state"
 import { subjectOf } from "@/lib/status"
 
-type Outcome = Schemas.BackupOutcome
 export type Coverage = Schemas.BackupCoverage
-
-const outcomeHealth: Record<Outcome, Health> = {
-  succeeded: "ok",
-  partiallyFailed: "warn",
-  failed: "fail",
-  running: "progress",
-  unknown: "idle",
-}
 
 const row = "flex items-center gap-2.5 border-t border-rule py-2.5"
 
@@ -61,28 +51,21 @@ const toolsOf = (coverage: Coverage) => [
 /** A target's newest backup that reads. */
 export const lastOf = (coverage: Coverage) => coverage.points.find((r) => !r.error)
 
-/** The targets whose newest finished backup failed, for Needs attention. */
-export const failingCoverage = (coverage: Coverage[]) =>
-  coverage.filter((c) => c.state === "failing")
-
-/** A target's state as the server worked it out, with when its last finished backup ended. */
+/** A target's state as the server worked it out, with since when it fails, else when its last
+ * finished backup ended. */
 export function CoverageState({ coverage }: { coverage: Coverage }) {
   const t = useT()
   const badge = stateBadge(t, coverage)
   if (!badge.pill)
     return <span className="shrink-0 type-meta text-muted-foreground">{badge.label}</span>
   const finished = finishedOf(coverage)
+  const at = coverage.standing?.failingSince ?? finished?.finishedAt ?? finished?.startedAt
   return (
     <span className="flex shrink-0 items-center gap-2">
       <StatusPill health={badge.health} size="sm" dot={badge.dot}>
         {badge.label}
       </StatusPill>
-      {finished ? (
-        <Ago
-          iso={finished.finishedAt ?? finished.startedAt}
-          className="type-meta text-muted-foreground"
-        />
-      ) : null}
+      {at ? <Ago iso={at} className="type-meta text-muted-foreground" /> : null}
     </span>
   )
 }

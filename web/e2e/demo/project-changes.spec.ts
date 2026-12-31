@@ -9,10 +9,12 @@ test("a project's changes say what, who and when, and one service can be picked"
   const main = page.getByRole("main")
   const today = main.getByRole("region", { name: "Today" }).getByRole("listitem")
   await expect(today).toContainText(/api.*Settings changed.*Zeabur/)
+  await expect(today.locator("time")).toHaveText(/^\d\d:\d\d$/)
   const image = main.getByRole("listitem").filter({ hasText: "Image updated" })
   await expect(image).toContainText(/web.*Zeabur.*1\.4\.1 → 1\.4\.2/)
 
   await main.getByRole("combobox", { name: "Service" }).click()
+  await expect(page.getByRole("option", { name: /^restore-/ })).toHaveCount(0)
   await page.getByRole("option", { name: "redis" }).click()
   await expect(page).toHaveURL(/service=StatefulSet/)
   await expect(main.getByRole("listitem")).toHaveCount(1)

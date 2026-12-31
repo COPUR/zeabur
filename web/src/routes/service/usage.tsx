@@ -16,6 +16,7 @@ import {
   VolumeUseMissing,
 } from "@/components/volume-use"
 import { useT } from "@/i18n"
+import { HistoryOff } from "@/components/history-off"
 import { serviceLink } from "@/lib/place"
 import { useQuantityFormat as useFormat } from "@/lib/quantity"
 import { resourceOf, unreadError, type ProviderState } from "@/lib/status"
@@ -45,10 +46,11 @@ import {
   storeName,
 } from "@/model/usage"
 import { claimMounts } from "@/model/volume-use"
-import { ComponentAction } from "@/routes/service/component-action"
+import { useMetricFormat } from "@/components/numbers/amounts"
+import { ComponentAction } from "@/components/component-action"
 import { RangeEnds, Requests, useRequests } from "@/routes/service/requests"
-import { Trend, TrendCard } from "@/routes/service/trend"
-import type { TrendGuide } from "@/routes/service/trend-mark"
+import { Trend, TrendCard } from "@/components/numbers/trend"
+import type { TrendGuide } from "@/components/numbers/trend-mark"
 import { UsageBar } from "@/routes/service/usage-bar"
 import { ReplicaTable } from "@/routes/service/usage-replicas"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
@@ -65,7 +67,7 @@ import { Skeleton } from "@zeabur-oss/design-system/components/skeleton"
 const route = getRouteApi("/projects/$project/services/$kind/$name")
 
 const VIA_HINTS = {
-  "zeabur-proxy": { refused: "usage.memberHint", tenancy: "usage.memberTenancyHint" },
+  "project-member": { refused: "usage.memberHint", tenancy: "usage.memberTenancyHint" },
   "service-proxy": { refused: "usage.proxyHint", tenancy: "usage.tenancyHint" },
 } as const
 
@@ -110,7 +112,8 @@ export function ServiceUsage({ project, service }: { project: string; service: S
     range,
     split,
   }
-  const shown = past.state !== "not-installed" && past.state !== "refused"
+  const shown =
+    past.state !== "disabled" && past.state !== "not-installed" && past.state !== "refused"
   // Traefik sends requests to Kubernetes Services, so a worker without one gets none.
   const traffic = shown && service.endpointNames.length > 0
   const requests = useRequests(project, service, range, traffic)
@@ -238,13 +241,6 @@ function SplitControl({ service, past }: { service: Service; past: Past }) {
       ]}
     />
   )
-}
-
-const useMetricFormat = (metric: Metric) => {
-  const f = useFormat()
-  return metric === "cpu"
-    ? { value: f.cpu, tick: f.coresExact, unit: 1 }
-    : { value: f.memory, tick: f.memory, unit: 2 ** 20 }
 }
 
 function MetricCard({
@@ -557,6 +553,7 @@ function LiveMissing({ state }: { state: Unmeasured }) {
 /** Why the cards have no chart. */
 function HistoryMissing({ service, past }: { service: Service; past: Past }) {
   const t = useT()
+  if (past.state === "disabled") return <HistoryOff />
   if (past.state === "loading" || past.state === "installed") return null
   return (
     <Container title={t("usage.history")} aria-label={t("usage.history")}>
@@ -570,7 +567,7 @@ function HistoryReason({
   service,
   past,
 }: {
-  state: Exclude<HistoryState, "loading" | "installed">
+  state: Exclude<HistoryState, "loading" | "installed" | "disabled">
   service: Service
   past: Past
 }) {

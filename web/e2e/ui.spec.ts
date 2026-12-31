@@ -1,7 +1,8 @@
 import type { Page } from "@playwright/test"
 
-import type { ObjectList, PlanResponse, ProjectDocument } from "../src/api/zeabur.ts"
-import { comeBack, expect, openReplicas, openTerminalFromLogs, test } from "./fixtures.ts"
+import type { PlanResponse } from "../src/api/zeabur.ts"
+import { claims, gate, hold, projectDocument } from "./api.ts"
+import { comeBack, expect, openReplicas, openTerminalFromLogs, pageBar, test } from "./fixtures.ts"
 import { present } from "./present.ts"
 
 // Runs on a real cluster (scripts/e2e-ui.sh) or the demo server. ZEABUR_E2E_URL: see
@@ -138,7 +139,7 @@ test("the cluster page shows the cluster itself, and its components on their own
   const servers = page.getByRole("region", { name: "Servers" })
   const server = servers.getByRole("list", { name: "Servers" }).getByRole("listitem").first()
   await expect(server).toContainText(
-    /Running|Not ready|Cordoned|Out of|nearly full|Little room|No network|Unknown|maintenance|Moving/,
+    /Running|Not ready|Cordoned|Out of|nearly full|reserved|No network|Unknown|maintenance|Moving/,
   )
   await expect(server.getByRole("term").filter({ hasText: "CPU" })).toBeVisible()
   // What is set once is in Settings.
@@ -274,6 +275,8 @@ test("the service page has its tabs and an actions menu, and Logs follows a pod"
   // The menu holds actions and the YAML; the views are in their tabs.
   await expect(page.getByRole("menuitem")).toHaveText([
     /^Refresh/,
+    "Update image",
+    "Rename",
     "Copy diagnosis",
     "Copy name for kubectl",
     "YAML",
@@ -282,7 +285,7 @@ test("the service page has its tabs and an actions menu, and Logs follows a pod"
   await page.keyboard.press("Escape")
   await expect(tabs.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true")
   const overview = page.getByRole("tabpanel", { name: "Overview" })
-  await expect(overview.getByRole("term").filter({ hasText: "Last deployment" })).toBeVisible()
+  await expect(overview.getByRole("region", { name: "Service details" })).toBeVisible()
   // A tab is never a header button too.
   await expect(header.getByRole("link", { name: "Logs", exact: true })).toHaveCount(0)
   await expect(header.getByRole("button", { name: "Restart" })).toBeEnabled()
@@ -401,7 +404,7 @@ test("the services search box follows the URL on Back and Forward", async ({ pag
   test.skip(!crowded, "ZEABUR_E2E_CROWDED is not set")
   const list = `/projects/${encodeURIComponent(crowded)}?view=list`
   await page.goto(list)
-  const box = page.getByRole("searchbox", { name: "Search by name, image or domain" })
+  const box = page.getByRole("searchbox", { name: "Search by name, image, or domain" })
   const table = page.getByRole("table", { name: "Services" })
   const rows = table.getByRole("row")
   await box.fill("no-such-service")
@@ -445,10 +448,13 @@ test("Refresh next to the update time asks the cluster again, also after a faile
 
   await page.unroute(document)
   const refresh = header.getByRole("button", { name: "Refresh" })
+  const { until, release } = gate()
+  await hold(page, "getProject", [namespace], until)
   const asked = page.waitForResponse(document)
   await refresh.click()
   await expect(refresh).toBeDisabled()
-  await asked
+  release()
+  expect((await asked).ok()).toBe(true)
   await expect(header).toContainText("Updated just now")
   await expect(failed).toHaveCount(0)
   await expect(refresh).toBeEnabled()
@@ -468,17 +474,14 @@ test("a service with no traffic check reads Running in the list and on its page"
   await expect(row.first()).not.toContainText("traffic check")
 
   await page.goto(`${project}/services/${unchecked}`)
-  const status = page.getByRole("region", { name: "Status" })
-  await expect(status.getByRole("heading", { name: "Running" })).toBeVisible()
+  await expect(pageBar(page).getByRole("status")).toHaveText("Running")
 })
 
 // The writes touch only `editor` and its ConfigMap, so the tests above see the same project.
 // They expect a fresh namespace: scripts/e2e-ui.sh recreates it before a run.
 const editor = "editor"
 
-test("a service's objects are drawn with what connects them, and open as YAML", async ({
-  page,
-}) => {
+test("a service opens its YAML beside its other objects", async ({ page }) => {
   await page.goto(`${project}/objects`)
   const heading = page.getByRole("heading", { level: 1, name: "Kubernetes objects" })
   await expect(heading).toBeVisible()
@@ -487,16 +490,13 @@ test("a service's objects are drawn with what connects them, and open as YAML", 
     .getByRole("link", { name: new RegExp(`^${editor}\\b`) })
     .click()
   await expect(page).toHaveURL((url) => url.searchParams.get("of") === `apps/Deployment/${editor}`)
-  await page
-    .getByRole("link", { name: /ConfigMap/ })
-    .first()
-    .click()
+  await page.getByRole("link", { name: /editor-config/ }).click()
   await expect(
     page.getByRole("textbox", { name: "YAML of ConfigMap/editor-config" }),
   ).toContainText(/mode: (blue|green)/)
-  await expect(page.locator("main")).toContainText(`of Deployment/${editor}`)
-  await page.getByRole("link", { name: "Kubernetes objects" }).last().click()
-  await expect(heading).toBeVisible()
+  await expect(page.locator("main")).toContainText(`Run settings ${editor}, linked through its`)
+  await page.goBack()
+  await expect(page.getByRole("textbox", { name: `YAML of Deployment/${editor}` })).toBeVisible()
 })
 
 test("every object of the project is listed by kind", async ({ page }) => {
@@ -555,30 +555,31 @@ async function confirmPlan(
   if (expectText) await expect(dialog).toContainText(expectText)
   await dialog.getByRole("button", { name: action, exact: typeof action === "string" }).click()
   await expect(dialog).toHaveCount(0)
-  const applied = toast(page, "Applied")
+  const applied =
+    typeof title === "string" && title.startsWith("Save changes to ")
+      ? page.locator("[data-slot=draft-bar]").filter({ hasText: "Applied" })
+      : toast(page, "Applied")
   await expect(applied).toBeVisible({ timeout: 15_000 })
   return applied
 }
 
 /** Sends the service page's pending changes to review. */
 const review = (page: Page) =>
-  page.getByRole("button", { name: "Review changes", exact: true }).click()
+  page
+    .locator("[data-slot=draft-bar]")
+    .getByRole("button", { name: "Details", exact: true })
+    .click()
 
-/** The names of the project's PersistentVolumeClaims. */
-async function claims(page: Page): Promise<string[]> {
-  const answer = await page.request.get(
-    `/api/v1/projects/${namespace}/objects?kinds=core/persistentvolumeclaims`,
+async function editorDeployment(page: Page) {
+  const body = await projectDocument(page, namespace)
+  return present(
+    body.services.find((s) => s.kind === "Deployment" && s.name === editor),
+    editor,
   )
-  const { items } = (await answer.json()) as ObjectList
-  return items
-    .filter((kind) => kind.resource === "persistentvolumeclaims")
-    .flatMap((kind) => kind.items.map((claim) => claim.name))
 }
 
 async function editorReplicas(page: Page): Promise<number | undefined> {
-  const answer = await page.request.get(`/api/v1/projects/${namespace}`)
-  const body = (await answer.json()) as ProjectDocument
-  return body.services.find((s) => s.kind === "Deployment" && s.name === editor)?.replicas?.desired
+  return (await editorDeployment(page)).replicas?.desired
 }
 
 async function applyNow(page: Page, change: Record<string, unknown>) {
@@ -636,7 +637,12 @@ test("variables are edited, added by pasting lines, and saved as one plan", asyn
     "two words",
   )
   await expect(panel).toContainText("Use letters, digits")
-  await expect(page.getByRole("button", { name: "Review changes", exact: true })).toBeDisabled()
+  await expect(
+    page.locator("[data-slot=draft-bar]").getByRole("button", { name: "Details", exact: true }),
+  ).toBeDisabled()
+  await expect(
+    page.locator("[data-slot=draft-bar]").getByRole("button", { name: "Apply", exact: true }),
+  ).toBeDisabled()
   await panel.getByRole("button", { name: "Edit bad name" }).click()
   await name.fill("E2E_FIXED")
   await expect(page.getByText("4 changes pending")).toBeVisible()
@@ -768,7 +774,7 @@ test("a restart is confirmed in full, then reported in a toast", async ({ page }
   await page.goto(`${project}/services/Deployment/${editor}`)
   await page.locator("main header").first().getByRole("button", { name: "Restart" }).click()
   const dialog = page.getByRole("dialog", { name: `Restart ${editor}` })
-  await expect(dialog).toContainText(`The replicas of ${editor} are replaced one at a time.`)
+  await expect(dialog).toContainText(`${editor} will restart without a readiness check.`)
   await expect(dialog).not.toContainText("restartedAt")
   await dialog.getByRole("button", { name: "YAML", exact: true }).click()
   await expect(dialog).toContainText("restartedAt")
@@ -804,9 +810,7 @@ test("a change made meanwhile is planned again in the review, and saved from the
   await expect(panel).toContainText("E2E_REVIEWED", { timeout: 15_000 })
 })
 
-test("scaling goes through a plan from Settings, and is undone from its toast", async ({
-  page,
-}) => {
+test("scaling goes through a plan from Settings, and is undone from the bar", async ({ page }) => {
   await page.goto(`${project}/services/Deployment/${editor}?tab=settings#compute`)
   const panel = page.getByRole("region", { name: "Replicas and resources" })
   const replicas = panel.getByRole("textbox", { name: "Replicas" })
@@ -848,7 +852,11 @@ test("a readiness probe is set through a plan", async ({ page }) => {
 test("disks are added, changed and unmounted from their rows in Settings", async ({ page }) => {
   await page.goto(`${project}/services/Deployment/${editor}?tab=settings#storage`)
   const part = page.locator("#storage")
-  await expect(part).toContainText("No disk")
+  await expect(part).toContainText("This service has no disk")
+  const before = await claims(page, namespace)
+  const disks = async () =>
+    (await editorDeployment(page)).containers[0].mounts.filter((m) => m.claimName)
+  expect(await disks()).toEqual([])
   for (const path of ["/e2e-data", "/e2e-cache"]) {
     await part.getByRole("button", { name: "Add disk" }).click()
     const drawer = page.getByRole("dialog", { name: "Add disk" })
@@ -864,8 +872,11 @@ test("disks are added, changed and unmounted from their rows in Settings", async
   await data.getByRole("button", { name: "Advanced" }).click()
   await data.getByRole("switch", { name: "Read-only" }).click()
   await data.getByRole("button", { name: "Add to changes" }).click()
-  const added = await claims(page)
-  expect(added).toHaveLength(2)
+  const added = await claims(page, namespace)
+  const mounts = await disks()
+  const dataClaim = present(mounts.find((m) => m.mountPath === "/e2e-data")?.claimName)
+  const cacheClaim = present(mounts.find((m) => m.mountPath === "/e2e-cache")?.claimName)
+  expect(added).toEqual([...before, dataClaim, cacheClaim].sort())
   await part.getByRole("button", { name: "Edit /e2e-cache" }).click()
   const cache = page.getByRole("dialog")
   await cache.getByRole("button", { name: "Unmount disk" }).click()
@@ -876,28 +887,32 @@ test("disks are added, changed and unmounted from their rows in Settings", async
   await expect(part.getByText("/e2e-data")).toBeVisible()
   await expect(part).toContainText("Read-only")
   // The disk that is no longer mounted stays, with its data.
-  expect(await claims(page)).toEqual(added)
+  expect(await disks()).toMatchObject([
+    { mountPath: "/e2e-data", claimName: dataClaim, readOnly: true },
+  ])
+  expect(await claims(page, namespace)).toEqual(added)
 })
 
 test("Deployments lists the releases and rolls back to one through a plan", async ({ page }) => {
+  const variables = async () =>
+    (await editorDeployment(page)).containers[0].env.map(({ name, value }) => ({ name, value }))
+  const before = await variables()
+  expect(before.map((v) => v.name)).not.toContain("E2E_ROLLBACK")
+  await setVariables(page, { E2E_ROLLBACK: "rollback-marker" })
+  expect(await variables()).toContainEqual({ name: "E2E_ROLLBACK", value: "rollback-marker" })
   await page.goto(`${project}/services/Deployment/${editor}?tab=deployments`)
-  // Guarantees a second template to roll back to.
-  await applyNow(page, {
-    op: "restart",
-    workload: { kind: "Deployment", name: editor },
-  })
   const panel = page.getByRole("tabpanel", { name: "Deployments" })
   const rows = panel.getByRole("region", { name: "Deployments" }).getByRole("listitem")
   const earlier = rows.nth(1)
-  // The Deployment controller writes the new ReplicaSet a moment after the apply. Other tests left
-  // releases here, so only the restart at the top shows that it is there.
+  // Wait for the controller to record this change, even if older revisions already exist.
   await expect(async () => {
     await page.reload()
-    await expect(rows.first()).toContainText("Restarted")
+    await expect(rows.first()).toContainText("in use")
+    await earlier.getByRole("button", { name: "Compare" }).click()
+    await expect(earlier.getByRole("row", { name: /^Variable E2E_ROLLBACK/ })).toContainText(
+      "rollback-marker",
+    )
   }).toPass({ timeout: 30_000 })
-  await expect(rows.first()).toContainText("in use")
-  await earlier.getByRole("button", { name: "Compare" }).click()
-  await expect(earlier).toContainText("The settings are the same as in the version in use.")
   await earlier.getByRole("button", { name: "Roll back to this version" }).click()
   await confirmPlan(
     page,
@@ -905,6 +920,7 @@ test("Deployments lists the releases and rolls back to one through a plan", asyn
     /^Roll back to revision \d+$/,
     "A rollback leaves config file and secret contents as they are.",
   )
+  expect(await variables()).toEqual(before)
 })
 
 // CodeMirror and Sonner insert <style> elements at run time, which the CSP must allow; the
@@ -920,7 +936,7 @@ test("an object's YAML is edited and planned", async ({ page }) => {
     page,
     "Edit ConfigMap/editor-config",
     "Save YAML",
-    "Zeabur writes the YAML as it is",
+    "The YAML is saved as written",
   )
   await expect(page.locator("[data-sonner-toaster]")).toHaveCSS("position", "fixed")
   await expect(page.getByRole("button", { name: "Review changes" })).toHaveCount(0)
@@ -945,20 +961,21 @@ test("a crash-looping service says why, with its fix and evidence", async ({ pag
   const status = page
     .getByRole("tabpanel", { name: "Overview" })
     .getByRole("region", { name: "Status" })
-  await expect(status).toContainText("No cause found yet.", {
+  await expect(status.getByRole("button", { name: "See the diagnosis" })).toBeVisible({
     timeout: 60_000,
   })
   await status.getByRole("button", { name: "See the diagnosis" }).click()
   const diagnosis = page.getByRole("dialog", { name: "Diagnosis" })
-  await expect(diagnosis).toContainText(/It has restarted \d+ times/)
+  await expect(diagnosis).toContainText(/The container has restarted \d+ times/)
   await expect(diagnosis).toContainText("The error is in the logs of the run before the restart.")
+  // The lower one first: Evidence moves it while it opens.
+  await diagnosis.getByRole("button", { name: "Raw error" }).first().click()
+  await expect(diagnosis).toContainText("Exit code")
   await diagnosis
     .getByRole("button", { name: /Evidence/ })
     .first()
     .click()
   await expect(diagnosis).toContainText(/Pod\//)
-  await diagnosis.getByRole("button", { name: "Raw error" }).first().click()
-  await expect(diagnosis).toContainText("Exit code")
   await expect(diagnosis).toContainText("What to do")
   await diagnosis.getByRole("link", { name: "View logs" }).first().click()
   await expect(page).toHaveURL(tabUrl("logs"))
@@ -1041,7 +1058,7 @@ test("a domain waiting in the draft shows in the list, in the review, and goes w
   const domains = page
     .getByRole("tabpanel", { name: "Networking" })
     .getByRole("region", { name: "Domains" })
-  await expect(domains).toContainText("No domain.")
+  await expect(domains).toContainText("No public domains yet")
   await domains.getByRole("button", { name: "Add domain" }).click()
   const adding = page.getByRole("dialog", { name: "Add domain" })
   await adding.getByRole("textbox", { name: "Domain" }).fill(host)
@@ -1049,14 +1066,14 @@ test("a domain waiting in the draft shows in the list, in the review, and goes w
   await expect(page.getByText("1 change pending")).toBeVisible()
   const added = domains.getByRole("listitem").filter({ hasText: host })
   await expect(added).toContainText("New")
-  await expect(domains).not.toContainText("No domain.")
+  await expect(domains).not.toContainText("No public domains yet")
   await review(page)
   const dialog = page.getByRole("dialog", { name: `Save changes to ${healthy}` })
   await expect(dialog).toContainText(host, { timeout: 15_000 })
   await dialog.getByRole("button", { name: "Cancel" }).click()
   await expect(dialog).toHaveCount(0)
   await added.getByRole("button", { name: "Undo" }).click()
-  await expect(domains).toContainText("No domain.")
+  await expect(domains).toContainText("No public domains yet")
   await expect(page.getByText("1 change pending")).toHaveCount(0)
 })
 
@@ -1076,9 +1093,9 @@ test("a port opened on another external port lists its Service with the load bal
   await expect(card).toContainText("Load balancer", { timeout: 15_000 })
   await expect(card).toContainText(/Opens \S+ to the internet/)
   // Without a load balancer controller, the port waits for an address.
-  await expect(card).toContainText(/:18045|Port 18045 waits/)
+  await expect(card).toContainText(/:18045|Port 18045 is waiting/)
   // The cluster gives the Service a node port, open on every node.
-  await expect(card).toContainText("On the nodes")
+  await expect(card).toContainText("On the servers")
   await card.getByRole("button", { name: "Close port 18045" }).click()
   await confirmPlan(page, /^Close port \d+ of /, "Close port")
   await expect(card).toHaveCount(0, { timeout: 15_000 })
@@ -1109,6 +1126,9 @@ test("a ready-made policy is undone from its toast, and deleted from Objects onc
   page,
 }) => {
   const policy = `zeabur-allow-ingress-${editor}`
+  const address = `networking.k8s.io/v1/networkpolicies/${policy}`
+  const status = async () =>
+    (await page.request.get(`/api/v1/projects/${namespace}/objects/${address}`)).status()
   const allowIngress = async () => {
     await page.goto(`${project}/services/Deployment/${editor}?tab=networking`)
     const panel = page.getByRole("tabpanel", { name: "Networking" })
@@ -1116,6 +1136,7 @@ test("a ready-made policy is undone from its toast, and deleted from Objects onc
     await page.getByRole("menuitem", { name: "Allow traffic from public domains" }).click()
     const applied = await confirmPlan(page, `Let public domains reach ${editor}`, "Allow")
     await expect(panel).toContainText(policy, { timeout: 15_000 })
+    expect(await status()).toBe(200)
     return { panel, applied }
   }
 
@@ -1124,8 +1145,8 @@ test("a ready-made policy is undone from its toast, and deleted from Objects onc
   await expect(toast(page, "Undone")).toBeVisible({ timeout: 15_000 })
   await expect(panel).not.toContainText(policy, { timeout: 15_000 })
 
+  expect(await status()).toBe(404)
   await allowIngress()
-  const address = `networking.k8s.io/v1/networkpolicies/${policy}`
   await page.goto(`${project}/objects?object=${encodeURIComponent(address)}`)
   await page.locator("main").getByRole("button", { name: "More", exact: true }).click()
   await page.getByRole("menuitem", { name: "Delete" }).click()
@@ -1138,10 +1159,7 @@ test("a ready-made policy is undone from its toast, and deleted from Objects onc
   await dialog.getByRole("textbox", { name: `Type ${policy} to confirm` }).fill(policy)
   await confirm.click()
   await expect(toast(page, "Applied")).toBeVisible({ timeout: 15_000 })
-  const gone = await page.request.get(
-    `/api/v1/projects/${namespace}/objects/networking.k8s.io/v1/networkpolicies/${policy}`,
-  )
-  expect(gone.status()).toBe(404)
+  expect(await status()).toBe(404)
 })
 
 test("a namespace is adopted, named, and let go, through plans", async ({ page }) => {
@@ -1153,8 +1171,13 @@ test("a namespace is adopted, named, and let go, through plans", async ({ page }
   await others.getByRole("link", { name: other }).click()
   const sections = page.getByRole("navigation", { name: "Project sections" })
   await expect(sections).toContainText("Not added")
-  await page.getByRole("button", { name: "Add to Zeabur" }).click()
-  await confirmPlan(page, `Add ${other} to Zeabur`, "Add to Zeabur", "Nothing in it changes.")
+  await page.getByRole("button", { name: "Add to Zeabur OSS" }).click()
+  await confirmPlan(
+    page,
+    `Add ${other} to Zeabur OSS`,
+    "Add to Zeabur OSS",
+    "Nothing in it changes.",
+  )
   await expect(sections).not.toContainText("Not added", { timeout: 15_000 })
 
   await page.goto(`/projects/${other}/settings`)
@@ -1172,7 +1195,7 @@ test("a namespace is adopted, named, and let go, through plans", async ({ page }
 
   await page.goto(`/projects/${other}/settings`)
   await page.getByRole("button", { name: "Remove", exact: true }).click()
-  await confirmPlan(page, `Remove ${other} from Zeabur`, "Remove", "Services keep running")
+  await confirmPlan(page, `Remove ${other} from Zeabur OSS`, "Remove", "Services keep running")
   await page.goto("/projects")
   await expect(others.getByRole("link", { name: other })).toBeVisible({ timeout: 15_000 })
 })

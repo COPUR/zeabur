@@ -26,8 +26,8 @@
 //! (`restoreMethod.folder.claimName`). The snapshot's path is trimmed, so the files land at the
 //! claim's root. restic keeps files the snapshot does not have unless the `Restore` sets
 //! `delete: true`, which passes `--delete` [restic-restore]. K8up 2.16 does not check restic's exit
-//! status here, so a restore that failed can still report `Completed` [k8up-folder-restore]; the
-//! files must be checked.
+//! status here, so a restore that failed can still report `Completed` [k8up-folder-restore]; read
+//! restic's summary and errors from the Job's log.
 //!
 //! # Stored backups
 //!
@@ -60,13 +60,10 @@ use k8s_openapi::jiff::Timestamp;
     reason = "a module reads any kind through the generic list path"
 )]
 use serde_json::Value;
-#[expect(
-    clippy::disallowed_types,
-    reason = "a module reads any kind through the generic list path"
-)]
-use zeabur_kube::DynamicObject;
+use zeabur_kube::{DynamicObject, Listed};
 use zeabur_model::Status;
 use zeabur_model::adapters::selector::matches;
+use zeabur_model::kernel::names::REPLICAS;
 
 use self::crd::{
     Backend, Backup, BackupSpec, Condition, ConditionStatus, ConditionType, FolderRestore, Reason,
@@ -128,6 +125,10 @@ pub const RESTORES: Read = Read {
 /// of the claim's backups.
 pub const VOLUME_LABEL: &str = "zeabur.com/backup-volume";
 
+/// The annotation that names, on a claim, the repository that its backups were last set up to go
+/// to, as restic names it. Its keys are still there when the `Schedule` is not.
+pub const REPOSITORY_ANNOTATION: &str = "zeabur.com/backup-repository";
+
 /// The annotation that selects a claim (`"true"`).
 pub const BACKUP_ANNOTATION: &str = "k8up.io/backup";
 
@@ -140,12 +141,28 @@ pub struct Volume {
     pub labels: BTreeMap<String, String>,
     /// Its annotations.
     pub annotations: BTreeMap<String, String>,
+    /// When it was made. What K8up took before is of an earlier claim with its name: restic finds
+    /// a claim's files by the path `/data/<claim>`.
+    pub created_at: Option<Timestamp>,
 }
 
-/// The claims a backup with `selectors` covers.
-fn covered(selectors: &[LabelSelector], volumes: &[Volume]) -> Vec<Target> {
+impl Volume {
+    /// Whether the claim was there at `time`; one whose times are not known counts as there.
+    fn was_there(&self, time: Option<Timestamp>) -> bool {
+        existed(self.created_at, time)
+    }
+}
+
+/// Whether a claim made at `created_at` was there at `time`, when both are known.
+fn existed(created_at: Option<Timestamp>, time: Option<Timestamp>) -> bool {
+    created_at.zip(time).is_none_or(|(made, time)| made <= time)
+}
+
+/// The claims a backup with `selectors` covers, of those that were there `at` its start.
+fn covered(selectors: &[LabelSelector], volumes: &[Volume], at: Option<Timestamp>) -> Vec<Target> {
     volumes
         .iter()
+        .filter(|v| v.was_there(at))
         .filter(|v| v.annotations.get(BACKUP_ANNOTATION).map(String::as_str) == Some("true"))
         .filter(|v| selectors.is_empty() || selectors.iter().any(|s| matches(s, &v.labels)))
         .map(|v| Target {
@@ -205,7 +222,24 @@ fn destination(schedule: &K8upSchedule) -> Option<String> {
 /// The S3 repository of `backend`, as restic names it.
 fn repository(backend: &Backend) -> Option<String> {
     let (endpoint, bucket) = s3(backend)?;
-    Some(format!("s3:{}/{bucket}", endpoint.trim_end_matches('/')))
+    Some(s3_repository(endpoint, bucket))
+}
+
+/// The repository in `bucket`, a bucket and folder, of `endpoint`, as restic names it.
+#[must_use]
+pub fn s3_repository(endpoint: &str, bucket: &str) -> String {
+    format!("s3:{}/{bucket}", endpoint.trim_end_matches('/'))
+}
+
+/// The endpoint and the bucket with its folder of `repository`, when it is S3: `repository()` the
+/// other way round.
+#[must_use]
+pub fn s3_location(repository: &str) -> Option<(&str, &str)> {
+    let url = repository.strip_prefix("s3:")?;
+    let host = url.find("://").map_or(0, |at| at + "://".len());
+    let end = host + url.get(host..)?.find('/')?;
+    let (endpoint, bucket) = (url.get(..end)?, url.get(end + 1..)?);
+    (end > host && !bucket.is_empty()).then_some((endpoint, bucket))
 }
 
 /// The endpoint and bucket of `backend`, when it is S3.
@@ -237,16 +271,21 @@ fn retention(schedule: &K8upSchedule) -> BTreeMap<String, i64> {
     .collect()
 }
 
-/// What a `Backup` or a `Restore` of a `Schedule` takes from it: the backend, Pod security context
-/// and Pod config of the schedule's backups, else the schedule's own.
-struct Inherited {
-    backend: Option<Backend>,
-    pod_security_context: Option<PodSecurityContext>,
-    pod_config_ref: Option<LocalObjectReference>,
+/// Where a `Backup` or a `Restore` finds the repository, and what its pods run as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobSettings {
+    /// The repository and its keys.
+    pub backend: Option<Backend>,
+    /// The pods' security context.
+    pub pod_security_context: Option<PodSecurityContext>,
+    /// The `PodConfig` of the pods.
+    pub pod_config_ref: Option<LocalObjectReference>,
 }
 
-impl Inherited {
-    fn of(schedule: &K8upSchedule) -> Self {
+impl JobSettings {
+    /// Those of `schedule`'s backups, else the schedule's own.
+    #[must_use]
+    pub fn of(schedule: &K8upSchedule) -> Self {
         let spec = &schedule.spec;
         let own = spec.backup.as_ref().map(|b| &b.run);
         Self {
@@ -268,11 +307,11 @@ impl Inherited {
 /// none.
 #[must_use]
 pub fn backup(schedule: &K8upSchedule, name: &str) -> Backup {
-    let inherited = Inherited::of(schedule);
+    let settings = JobSettings::of(schedule);
     let spec = BackupSpec {
-        backend: inherited.backend,
-        pod_security_context: inherited.pod_security_context,
-        pod_config_ref: inherited.pod_config_ref,
+        backend: settings.backend,
+        pod_security_context: settings.pod_security_context,
+        pod_config_ref: settings.pod_config_ref,
         ..schedule
             .spec
             .backup
@@ -289,79 +328,44 @@ pub fn backup(schedule: &K8upSchedule, name: &str) -> Backup {
     }
 }
 
-/// What stopping the backups of one claim deletes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stop {
-    /// The `Schedule` that backs the claim up alone.
-    pub schedule: String,
-    /// The `PodConfig` its backups use, when every other schedule reads and none names it.
-    pub pod_config: Option<String>,
-}
-
-/// What stopping the backups of `claim` deletes. `None` when no schedule backs it up alone.
+/// The name of the `Schedule` that stopping the backups of `claim` deletes. `None` when every
+/// schedule reads and none backs it up alone.
 ///
 /// The selector decides, not the name. A schedule that does not read is the claim's when it has
 /// [`VOLUME_LABEL`] with the claim's name. Of several, it is the one that the page shows: the first
 /// by name with a backup time.
 ///
 /// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone.
-#[must_use]
+///
+/// # Errors
+///
+/// When it finds none, a schedule that does not read: it may be the claim's.
 #[expect(
     clippy::disallowed_types,
     reason = "takes the generic list (`crate::Reading::Objects`)"
 )]
-pub fn stop(schedules: &[DynamicObject], claim: &str) -> Option<Stop> {
-    let read: Vec<(&DynamicObject, Option<K8upSchedule>)> = schedules
+pub fn stop(schedules: &[DynamicObject], claim: &str) -> Result<Option<String>, NotReadable> {
+    let read: Vec<(&DynamicObject, Result<K8upSchedule, NotReadable>)> = schedules
         .iter()
-        .map(|object| (object, try_parsed(object).ok()))
+        .map(|object| (object, try_parsed(object)))
         .collect();
-    let (at, (object, own)) = read
+    let Some((object, _)) = read
         .iter()
-        .enumerate()
-        .filter(|(_, (object, schedule))| {
+        .filter(|(object, schedule)| {
             schedule.as_ref().map_or_else(
-                || labelled_volume(object.metadata.labels.as_ref()),
+                |_| labelled_volume(object.metadata.labels.as_ref()),
                 only_volume,
             ) == Some(claim)
         })
-        .min_by_key(|(_, (object, schedule))| {
-            let runs = schedule.as_ref().is_some_and(has_time);
+        .min_by_key(|(object, schedule)| {
+            let runs = schedule.as_ref().is_ok_and(has_time);
             (!runs, object.metadata.name.as_ref())
-        })?;
-    let pod_config = own
-        .as_ref()
-        .and_then(|s| Inherited::of(s).pod_config_ref)
-        .map(|r| r.name)
-        .filter(|name| {
-            read.iter()
-                .enumerate()
-                .filter(|(i, _)| *i != at)
-                .all(|(_, (other, schedule))| {
-                    schedule.is_some() && !uses_pod_config(&other.data, name)
-                })
-        });
-    Some(Stop {
-        schedule: object.metadata.name.clone()?,
-        pod_config,
-    })
-}
-
-/// Whether a `podConfigRef` anywhere in `value` names `name`: each job of a `Schedule` can have one
-/// of its own.
-#[expect(
-    clippy::disallowed_types,
-    clippy::disallowed_methods,
-    reason = "a job Zeabur does not read can name the `PodConfig` too"
-)]
-fn uses_pod_config(value: &Value, name: &str) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(|v| uses_pod_config(v, name)),
-        Value::Object(fields) => fields.iter().any(|(key, v)| {
-            (key == "podConfigRef" && v.get("name").and_then(Value::as_str) == Some(name))
-                || uses_pod_config(v, name)
-        }),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
-    }
+        })
+    else {
+        let unread = read.into_iter().find_map(|(_, schedule)| schedule.err());
+        return unread.map_or(Ok(None), Err);
+    };
+    Ok(object.metadata.name.clone())
 }
 
 /// The condition of `kind` in `status` that is true.
@@ -370,6 +374,41 @@ fn holds(status: Option<&RunStatus>, kind: ConditionType) -> Option<&Condition> 
         .conditions
         .iter()
         .find(|c| c.kind == kind && c.status == ConditionStatus::True)
+}
+
+fn run_result(status: Option<&RunStatus>) -> (Outcome, Option<Timestamp>, Option<String>) {
+    let completed = holds(status, ConditionType::Completed);
+    let progress = status.and_then(|s| {
+        s.conditions
+            .iter()
+            .find(|c| c.kind == ConditionType::Progressing)
+    });
+    let outcome = match completed.map(|c| c.reason) {
+        Some(Reason::Succeeded) => Outcome::Succeeded,
+        Some(Reason::Failed) => Outcome::Failed,
+        Some(Reason::Unknown) => Outcome::Unknown,
+        None => match progress.map(|c| c.status) {
+            Some(ConditionStatus::True) => Outcome::Running,
+            None if holds(status, ConditionType::Ready).is_some()
+                || status.is_none_or(|s| s.conditions.is_empty()) =>
+            {
+                Outcome::Running
+            }
+            _ => Outcome::Unknown,
+        },
+    };
+    let message = completed
+        .or(progress)
+        .filter(|c| {
+            c.reason != Reason::Succeeded && matches!(outcome, Outcome::Failed | Outcome::Unknown)
+        })
+        .map(|c| c.message.clone())
+        .filter(|m| !m.is_empty());
+    (
+        outcome,
+        completed.map(|c| c.last_transition_time.0),
+        message,
+    )
 }
 
 /// The rows of a `Schedule` that does not read: it may cover any annotated claim.
@@ -390,7 +429,7 @@ fn unreadable_schedule(
         object: Some(SCHEDULES.object(namespace, name)),
         name: format!("{namespace}/{name}"),
         provider: MODULE.id.to_owned(),
-        targets: covered(&[], volumes),
+        targets: covered(&[], volumes, None),
         only_volume: labelled_volume(object.metadata.labels.as_ref()).map(str::to_owned),
         error: Some(error),
         ..Schedule::default()
@@ -443,7 +482,7 @@ pub fn findings(
             provider: MODULE.id.to_owned(),
             cron,
             paused: false,
-            targets: covered(schedule_selectors(&schedule), volumes),
+            targets: covered(schedule_selectors(&schedule), volumes, None),
             only_volume: only_volume(&schedule).map(str::to_owned),
             note: None,
             destination: destination(&schedule),
@@ -451,6 +490,7 @@ pub fn findings(
                 .and_then(s3)
                 .map(|(endpoint, _)| endpoint.to_owned()),
             retention: retention(&schedule),
+            ..Schedule::default()
         });
     }
     out.schedules.sort_by(|a, b| a.name.cmp(&b.name));
@@ -476,9 +516,8 @@ pub fn restorable(
     volumes: &[Volume],
 ) -> Findings {
     // `findings` names a schedule that does not read.
-    let schedules: Vec<K8upSchedule> = each(schedules, &mut Vec::new());
-    let mut unread = Vec::new();
-    let read: Vec<Snapshot> = each(snapshots.unwrap_or_default(), &mut unread);
+    let (schedules, _) = self::schedules(schedules).partial();
+    let (read, unread) = each::<Snapshot>(snapshots.unwrap_or_default()).partial();
     let mut out = Findings::default();
     let mut without = Vec::new();
     for volume in volumes {
@@ -493,7 +532,8 @@ pub fn restorable(
             name: volume.name.clone(),
             engine: None,
         };
-        match taken_of(&read, &from, &volume.name)
+        match taken_of(&read, &volume.name)
+            .filter(|s| s.spec.repository == from && volume.was_there(Some(s.spec.date.0)))
             .map(|s| s.spec.date.0)
             .max()
         {
@@ -517,16 +557,11 @@ pub fn restorable(
     out
 }
 
-/// The snapshots of `claim` in `repository`.
-fn taken_of<'a>(
-    snapshots: &'a [Snapshot],
-    repository: &str,
-    claim: &str,
-) -> impl Iterator<Item = &'a Snapshot> {
+/// The snapshots of `claim`.
+fn taken_of<'a>(snapshots: &'a [Snapshot], claim: &str) -> impl Iterator<Item = &'a Snapshot> {
     let path = format!("/data/{claim}");
     snapshots
         .iter()
-        .filter(move |o| o.spec.repository == repository)
         .filter(move |o| o.spec.paths.contains(&path))
         .filter(|o| !o.spec.id.is_empty())
 }
@@ -541,18 +576,20 @@ fn taken_of<'a>(
 )]
 fn run(namespace: &str, object: &DynamicObject, volumes: &[Volume]) -> Run {
     let name = object.metadata.name.clone().unwrap_or_default();
+    let started_at = object.metadata.creation_timestamp.as_ref().map(|t| t.0);
     let mut row = Run {
         object: Some(BACKUPS.object(namespace, &name)),
         name,
         provider: MODULE.id.to_owned(),
-        targets: covered(&[], volumes),
+        targets: covered(&[], volumes, started_at),
         outcome: Outcome::Unknown,
-        started_at: object.metadata.creation_timestamp.as_ref().map(|t| t.0),
+        started_at,
         finished_at: None,
         message: None,
         restore_from: None,
         location: None,
         location_unknown: false,
+        recorded: None,
         error: None,
     };
     let backup = match try_parsed::<Backup>(object) {
@@ -562,37 +599,30 @@ fn run(namespace: &str, object: &DynamicObject, volumes: &[Volume]) -> Run {
             return row;
         }
     };
-    let status = backup.status.as_ref();
-    let completed = holds(status, ConditionType::Completed);
-    row.outcome = match completed.map(|c| c.reason) {
-        Some(Reason::Succeeded) => Outcome::Succeeded,
-        Some(Reason::Failed) => Outcome::Failed,
-        None if holds(status, ConditionType::Progressing).is_some()
-            || holds(status, ConditionType::Ready).is_some()
-            || status.is_none_or(|s| s.conditions.is_empty()) =>
-        {
-            Outcome::Running
-        }
-        Some(Reason::Unknown) | None => Outcome::Unknown,
-    };
-    row.targets = covered(&backup.spec.label_selectors, volumes);
-    row.finished_at = completed.map(|c| c.last_transition_time.0);
-    row.message = completed
-        .filter(|_| row.outcome == Outcome::Failed)
-        .map(|c| c.message.clone())
-        .filter(|m| !m.is_empty());
+    (row.outcome, row.finished_at, row.message) = run_result(backup.status.as_ref());
+    row.targets = covered(&backup.spec.label_selectors, volumes, started_at);
     row
 }
 
-/// A snapshot of a claim that can be restored.
+/// A snapshot of a claim.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = VolumeSnapshot)]
 pub struct SnapshotView {
+    /// `repository` is not where the claim's backups go now or, without a schedule, where they
+    /// were last set up to go. It cannot be restored yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
+    /// It was taken before the claim was made, so its files are those of an earlier claim with
+    /// the same name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub before_claim: bool,
     /// restic's ID.
     pub id: String,
     /// When it was taken.
     pub taken_at: Timestamp,
+    /// The restic repository it is in, such as `s3:https://s3.example.com/backups`.
+    pub repository: String,
 }
 
 /// A `Restore` of a claim's backups.
@@ -609,15 +639,21 @@ pub struct RestoreView {
     pub into: Option<String>,
     /// It deletes what the snapshot does not have.
     pub delete: bool,
-    /// How it went, as K8up reports it.
+    /// The UID of a completed folder restore whose Job log we need.
+    #[serde(skip)]
+    pub log_uid: Option<String>,
+    /// Why the Job log could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_error: Option<Status>,
+    /// A folder restore succeeds only with a restic summary and no fatal error.
     pub outcome: Outcome,
     /// When it was created.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
-    /// When it finished.
+    /// When the Job ended. This does not confirm that the files were copied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
-    /// Why it failed.
+    /// Why the run failed or stopped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// The replicas to start the workload again with, which Zeabur notes on a restore into the
@@ -626,10 +662,7 @@ pub struct RestoreView {
     pub replicas: Option<i32>,
 }
 
-/// The annotation Zeabur puts on a restore into the claim itself: the replicas the workload had.
-pub const REPLICAS: &str = "zeabur.com/replicas";
-
-/// Each of `objects` that reads as `K`; the others go to `unread`.
+/// Each of `objects` as a `K`.
 ///
 /// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
 /// does not read is named.
@@ -637,18 +670,23 @@ pub const REPLICAS: &str = "zeabur.com/replicas";
     clippy::disallowed_types,
     reason = "takes the generic list (`crate::Reading::Objects`)"
 )]
-fn each<K>(objects: &[DynamicObject], unread: &mut Vec<NotReadable>) -> Vec<K>
+fn each<'a, K>(objects: impl IntoIterator<Item = &'a DynamicObject>) -> Listed<K, NotReadable>
 where
     K: kube::Resource + serde::de::DeserializeOwned,
 {
-    let mut out = Vec::new();
-    for object in objects {
-        match try_parsed(object) {
-            Ok(parsed) => out.push(parsed),
-            Err(error) => unread.push(error),
-        }
-    }
-    out
+    objects.into_iter().map(try_parsed).collect()
+}
+
+/// The `Schedule`s among `objects`.
+///
+/// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
+/// does not read is named.
+#[expect(
+    clippy::disallowed_types,
+    reason = "takes the generic list (`crate::Reading::Objects`)"
+)]
+pub fn schedules(objects: &[DynamicObject]) -> Listed<K8upSchedule, NotReadable> {
+    each(objects)
 }
 
 /// The name of the `Schedule`, Secret and `PodConfig` that Zeabur makes to back `claim` up alone.
@@ -658,20 +696,14 @@ pub fn schedule_name(claim: &str) -> String {
 }
 
 /// The `Schedule` whose backups cover `volume`, as the backups of a project show them: the one
-/// made for it alone, else the first by name. A schedule that does not read or has no backup time
-/// is not one.
-///
-/// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone.
+/// made for it alone, else the first by name. A schedule that has no backup time is not one.
 #[must_use]
-#[expect(
-    clippy::disallowed_types,
-    reason = "takes the generic list (`crate::Reading::Objects`)"
-)]
-pub fn covering_schedule(schedules: &[DynamicObject], volume: &Volume) -> Option<K8upSchedule> {
-    let mut covering: Vec<K8upSchedule> = each::<K8upSchedule>(schedules, &mut Vec::new())
+pub fn covering_schedule(schedules: Vec<K8upSchedule>, volume: &Volume) -> Option<K8upSchedule> {
+    let mut covering: Vec<K8upSchedule> = schedules
         .into_iter()
         .filter(|s| {
-            has_time(s) && !covered(schedule_selectors(s), std::slice::from_ref(volume)).is_empty()
+            let volume = std::slice::from_ref(volume);
+            has_time(s) && !covered(schedule_selectors(s), volume, None).is_empty()
         })
         .collect();
     covering.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
@@ -681,22 +713,9 @@ pub fn covering_schedule(schedules: &[DynamicObject], volume: &Volume) -> Option
     covering.into_iter().nth(at.unwrap_or(0))
 }
 
-/// The `Schedule` made for `claim` alone, else one whose backups select the claim's label. A
-/// schedule that does not read goes to `unread`: it may be the claim's.
-///
-/// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
-/// does not read is named.
+/// The `Schedule` made for `claim` alone, else one whose backups select the claim's label.
 #[must_use]
-#[expect(
-    clippy::disallowed_types,
-    reason = "takes the generic list (`crate::Reading::Objects`)"
-)]
-pub fn schedule_of(
-    schedules: &[DynamicObject],
-    claim: &str,
-    unread: &mut Vec<NotReadable>,
-) -> Option<K8upSchedule> {
-    let schedules: Vec<K8upSchedule> = each(schedules, unread);
+pub fn schedule_of(schedules: Vec<K8upSchedule>, claim: &str) -> Option<K8upSchedule> {
     let at = position_of(&schedules, claim)?;
     schedules.into_iter().nth(at)
 }
@@ -722,34 +741,47 @@ fn position_of(schedules: &[K8upSchedule], claim: &str) -> Option<usize> {
     by_name.or_else(by_label)
 }
 
-/// The snapshots of `claim` in the repository of `schedule`, newest first. A snapshot that does
-/// not read goes to `unread`.
+/// The snapshots of `claim` in every repository, newest first, each with whether it is in the one
+/// of `schedule`.
+///
+/// Without a schedule it is the one `noted` on the claim ([`REPOSITORY_ANNOTATION`]), or the newest
+/// snapshot's. The newest one is not there when the backups moved and stopped before the first one
+/// in the new repository.
 ///
 /// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
 /// does not read is named.
-#[must_use]
 #[expect(
     clippy::disallowed_types,
     reason = "takes the generic list (`crate::Reading::Objects`)"
 )]
 pub fn snapshots(
     objects: &[DynamicObject],
-    schedule: &K8upSchedule,
+    schedule: Option<&K8upSchedule>,
+    noted: Option<&str>,
     claim: &str,
-    unread: &mut Vec<NotReadable>,
-) -> Vec<SnapshotView> {
-    let Some(repository) = destination(schedule) else {
-        return Vec::new();
-    };
-    let read: Vec<Snapshot> = each(objects, unread);
-    let mut out: Vec<SnapshotView> = taken_of(&read, &repository, claim)
+    created_at: Option<Timestamp>,
+) -> Listed<SnapshotView, NotReadable> {
+    let (read, unread) = each::<Snapshot>(objects).partial();
+    let kept_at = schedule.map_or_else(
+        || {
+            noted.map(str::to_owned).or_else(|| {
+                let newest = taken_of(&read, claim).max_by_key(|o| o.spec.date.0);
+                newest.map(|o| o.spec.repository.clone())
+            })
+        },
+        destination,
+    );
+    let mut out: Vec<SnapshotView> = taken_of(&read, claim)
         .map(|o| SnapshotView {
+            elsewhere: kept_at.as_ref() != Some(&o.spec.repository),
+            before_claim: !existed(created_at, Some(o.spec.date.0)),
             id: o.spec.id.clone(),
             taken_at: o.spec.date.0,
+            repository: o.spec.repository.clone(),
         })
         .collect();
     out.sort_by_key(|s| std::cmp::Reverse(s.taken_at));
-    out
+    Listed::new(out, unread)
 }
 
 /// A claim's backups in one repository, from its `Snapshot`s (see "Stored backups").
@@ -761,19 +793,19 @@ pub struct StoredBackup {
     pub endpoint: Option<String>,
 }
 
-/// The claims' backups that `Snapshot` objects list, once per claim and repository. A snapshot
-/// that does not read goes to `unread`: what it holds is not known.
+/// The claims' backups that `Snapshot` objects list, once per claim and repository. What a snapshot
+/// that does not read holds is not known.
 ///
 /// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
 /// does not read is named.
-#[must_use]
 #[expect(
     clippy::disallowed_types,
     reason = "takes the generic list (`crate::Reading::Objects`)"
 )]
-pub fn stored(snapshots: &[DynamicObject], unread: &mut Vec<NotReadable>) -> Vec<StoredBackup> {
+pub fn stored(snapshots: &[DynamicObject]) -> Listed<StoredBackup, NotReadable> {
     let mut out: Vec<StoredBackup> = Vec::new();
-    for snapshot in each::<Snapshot>(snapshots, unread) {
+    let (snapshots, unread) = each::<Snapshot>(snapshots).partial();
+    for snapshot in snapshots {
         let endpoint = snapshot
             .spec
             .repository
@@ -798,63 +830,50 @@ pub fn stored(snapshots: &[DynamicObject], unread: &mut Vec<NotReadable>) -> Vec
             }
         }
     }
-    out
+    Listed::new(out, unread)
 }
 
-/// The `Restore`s of `claim`'s backups, by [`VOLUME_LABEL`], newest first. One of them that does
-/// not read goes to `unread`.
+/// The `Restore`s of `claim`'s backups, by [`VOLUME_LABEL`], newest first.
 ///
 /// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
 /// does not read is named.
-#[must_use]
 #[expect(
     clippy::disallowed_types,
     reason = "takes the generic list (`crate::Reading::Objects`)"
 )]
-pub fn restores(
-    objects: &[DynamicObject],
-    claim: &str,
-    unread: &mut Vec<NotReadable>,
-) -> Vec<RestoreView> {
-    let labelled: Vec<DynamicObject> = objects
+pub fn restores(objects: &[DynamicObject], claim: &str) -> Listed<RestoreView, NotReadable> {
+    let labelled = objects
         .iter()
-        .filter(|o| {
-            o.metadata
-                .labels
-                .as_ref()
-                .and_then(|l| l.get(VOLUME_LABEL))
-                .map(String::as_str)
-                == Some(claim)
-        })
-        .cloned()
-        .collect();
-    let mut out: Vec<RestoreView> = each::<Restore>(&labelled, unread)
+        .filter(|o| labelled_volume(o.metadata.labels.as_ref()) == Some(claim));
+    let (read, unread) = each::<Restore>(labelled).partial();
+    let mut out: Vec<RestoreView> = read
         .into_iter()
         .map(|o| {
-            let completed = holds(o.status.as_ref(), ConditionType::Completed);
-            let outcome = match completed.map(|c| c.reason) {
-                Some(Reason::Succeeded) => Outcome::Succeeded,
-                Some(Reason::Failed) => Outcome::Failed,
-                Some(Reason::Unknown) => Outcome::Unknown,
-                None => Outcome::Running,
-            };
+            let (mut outcome, finished_at, message) = run_result(o.status.as_ref());
+            let into = o
+                .spec
+                .restore_method
+                .as_ref()
+                .and_then(|m| m.folder.as_ref())
+                .and_then(|f| filled(Some(&f.claim_name)));
+            let mut log_uid = None;
+            if outcome == Outcome::Succeeded {
+                outcome = Outcome::Unknown;
+                if into.is_some() {
+                    log_uid = o.metadata.uid;
+                }
+            }
             RestoreView {
                 name: o.metadata.name.clone().unwrap_or_default(),
                 snapshot: filled(o.spec.snapshot.as_ref()).unwrap_or_default(),
-                into: o
-                    .spec
-                    .restore_method
-                    .as_ref()
-                    .and_then(|m| m.folder.as_ref())
-                    .and_then(|f| filled(Some(&f.claim_name))),
+                into,
                 delete: o.spec.delete == Some(true),
+                log_uid,
+                log_error: None,
                 outcome,
                 started_at: o.metadata.creation_timestamp.as_ref().map(|t| t.0),
-                finished_at: completed.map(|c| c.last_transition_time.0),
-                message: completed
-                    .filter(|_| outcome == Outcome::Failed)
-                    .map(|c| c.message.clone())
-                    .filter(|m| !m.is_empty()),
+                finished_at,
+                message,
                 replicas: o
                     .metadata
                     .annotations
@@ -865,25 +884,117 @@ pub fn restores(
         })
         .collect();
     out.sort_by_key(|r| std::cmp::Reverse(r.started_at));
-    out
+    Listed::new(out, unread)
+}
+
+/// A line of a K8up log: its message, and whether restic wrote it to stderr.
+struct LogLine<'a> {
+    stderr: bool,
+    message: std::borrow::Cow<'a, str>,
+}
+
+fn log_line(line: &str) -> LogLine<'_> {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        logger: String,
+        msg: String,
+    }
+    if line.starts_with('{')
+        && let Ok(entry) = serde_json::from_str::<Entry>(line)
+    {
+        return LogLine {
+            stderr: entry.logger.ends_with(".restic.stderr"),
+            message: entry.msg.into(),
+        };
+    }
+    let mut fields = line.split('\t');
+    if let (Some(time), Some("INFO" | "ERROR" | "WARN"), Some(logger), Some(message)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+        && time.parse::<Timestamp>().is_ok()
+        && logger.starts_with("k8up")
+    {
+        return LogLine {
+            stderr: logger.ends_with(".restic.stderr"),
+            message: message.into(),
+        };
+    }
+    LogLine {
+        stderr: false,
+        message: line.into(),
+    }
+}
+
+fn summary(line: &str) -> bool {
+    let Some((count, rest)) = line
+        .strip_prefix("Summary: Restored ")
+        .and_then(|s| s.split_once(" files/dirs ("))
+    else {
+        return false;
+    };
+    let Some((size, elapsed)) = rest.split_once(") in ") else {
+        return false;
+    };
+    count.parse::<u64>().is_ok()
+        && !size.is_empty()
+        && elapsed.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// What the log of a finished folder restore says.
+///
+/// K8up through 2.16.1 ignores restic's exit code. restic can print the summary before a fatal
+/// error, and it does not mark each error as fatal: a restore that started and has no summary
+/// failed.
+#[must_use]
+pub fn restore_result(log: &str) -> (Outcome, Option<String>) {
+    let mut started = false;
+    let mut restored = false;
+    let mut files: Vec<String> = Vec::new();
+    let mut last_error = None;
+    for line in log.lines().map(log_line) {
+        let message = line.message;
+        if let Some(reason) = message.strip_prefix("Fatal:") {
+            let reason = reason.trim().to_owned();
+            let message = if files.is_empty() {
+                reason
+            } else {
+                format!("{reason}: {}", files.join("; "))
+            };
+            return (Outcome::Failed, Some(message));
+        }
+        if let Some(error) = message.strip_prefix("ignoring error for ") {
+            if files.len() < 2 {
+                files.push(error.to_owned());
+            }
+        } else if started && line.stderr && last_error.is_none() {
+            last_error = Some(message.to_string());
+        }
+        started |= message == "folder restore";
+        restored |= summary(&message);
+    }
+    match (restored, started) {
+        (true, _) if files.is_empty() => (Outcome::Succeeded, None),
+        (false, true) => (Outcome::Failed, last_error),
+        _ => (Outcome::Unknown, None),
+    }
 }
 
 /// Where a `Restore` writes a snapshot of a claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreInto<'a> {
     /// A new claim of this name. The files of the claim itself stay.
     NewClaim(&'a str),
-    /// The claim itself: restic deletes the files the snapshot does not have. The workload had
-    /// `replicas`, which the `Restore` notes ([`REPLICAS`]) to start it again with.
+    /// The claim itself: restic deletes the files the snapshot does not have.
     Claim {
-        /// The replicas of the workload before the restore.
-        replicas: i32,
+        /// What the `Restore` notes: the versions reviewed before replacing the files, and the
+        /// replicas to start the workload again with ([`REPLICAS`]).
+        annotations: BTreeMap<String, String>,
     },
 }
 
-/// A `Restore` named `name` of `snapshot` of `claim`, with `schedule`'s backend and Pod security,
-/// labelled for `claim` and owned by it, so that it goes with the claim in the project and is
-/// deleted with it.
+/// A `Restore` named `name` of `snapshot` of `claim`, with the backend and Pod security of
+/// `settings`, labelled for `claim` and owned by it, so that it goes with the claim in the project
+/// and is deleted with it.
 ///
 /// Edge: the `Restore` as JSON, the object of a `create` change.
 ///
@@ -895,13 +1006,12 @@ pub enum RestoreInto<'a> {
     reason = "the `Restore` as JSON, the object of a create change"
 )]
 pub fn restore(
-    schedule: &K8upSchedule,
+    settings: JobSettings,
     claim: &PersistentVolumeClaim,
     name: &str,
     snapshot: &str,
     into: RestoreInto<'_>,
 ) -> Result<Value, serde_json::Error> {
-    let inherited = Inherited::of(schedule);
     let owner = OwnerReference {
         api_version: PersistentVolumeClaim::API_VERSION.to_owned(),
         kind: PersistentVolumeClaim::KIND.to_owned(),
@@ -913,14 +1023,7 @@ pub fn restore(
     let claim = owner.name.as_str();
     let (target, delete, annotations) = match into {
         RestoreInto::NewClaim(target) => (target, None, None),
-        RestoreInto::Claim { replicas } => (
-            claim,
-            Some(true),
-            Some(BTreeMap::from([(
-                REPLICAS.to_owned(),
-                replicas.to_string(),
-            )])),
-        ),
+        RestoreInto::Claim { annotations } => (claim, Some(true), Some(annotations)),
     };
     serde_json::to_value(Restore {
         metadata: ObjectMeta {
@@ -941,9 +1044,9 @@ pub fn restore(
                 }),
             }),
             delete,
-            backend: inherited.backend,
-            pod_security_context: inherited.pod_security_context,
-            pod_config_ref: inherited.pod_config_ref,
+            backend: settings.backend,
+            pod_security_context: settings.pod_security_context,
+            pod_config_ref: settings.pod_config_ref,
         },
         status: None,
     })
@@ -965,6 +1068,7 @@ mod tests {
             name: name.to_owned(),
             labels: BTreeMap::from([(VOLUME_LABEL.to_owned(), name.to_owned())]),
             annotations: BTreeMap::from([(BACKUP_ANNOTATION.to_owned(), "true".to_owned())]),
+            created_at: None,
         }
     }
 
@@ -1048,7 +1152,7 @@ mod tests {
                 }
             })
         );
-        assert_eq!(Inherited::of(&parsed).pod_config_ref, None);
+        assert_eq!(JobSettings::of(&parsed).pod_config_ref, None);
     }
 
     #[test]
@@ -1076,7 +1180,7 @@ mod tests {
             })
         );
         assert_eq!(
-            Inherited::of(&parsed)
+            JobSettings::of(&parsed)
                 .pod_config_ref
                 .map(|r| r.name)
                 .as_deref(),
@@ -1088,7 +1192,14 @@ mod tests {
         let owned = json!([{"apiVersion": "v1", "kind": "PersistentVolumeClaim",
                             "name": "uploads", "uid": "uid-uploads", "controller": true}]);
         assert_eq!(
-            restore(&parsed, &uploads, "r", "abc", RestoreInto::NewClaim("copy")).unwrap(),
+            restore(
+                JobSettings::of(&parsed),
+                &uploads,
+                "r",
+                "abc",
+                RestoreInto::NewClaim("copy")
+            )
+            .unwrap(),
             json!({
                 "apiVersion": "k8up.io/v1", "kind": "Restore",
                 "metadata": {"name": "r", "labels": {VOLUME_LABEL: "uploads"},
@@ -1099,11 +1210,13 @@ mod tests {
         );
         assert_eq!(
             restore(
-                &parsed,
+                JobSettings::of(&parsed),
                 &uploads,
                 "r",
                 "abc",
-                RestoreInto::Claim { replicas: 2 }
+                RestoreInto::Claim {
+                    annotations: BTreeMap::from([(REPLICAS.to_owned(), "2".to_owned())])
+                }
             )
             .unwrap(),
             json!({
@@ -1179,7 +1292,10 @@ mod tests {
             engine: None,
         };
         let covered = crate::backups::coverage(&[cache], &[found]);
-        assert_eq!(covered[0].state, crate::backups::CoverageState::Failing);
+        assert_eq!(
+            covered[0].state,
+            crate::database_standing::BackupState::Failing
+        );
     }
 
     #[test]
@@ -1350,46 +1466,42 @@ mod tests {
 
     #[test]
     fn snapshots_list_the_stored_backups_of_each_claim_without_a_schedule() {
-        let mut unread = Vec::new();
-        let stored = stored(
-            &[
-                snapshot(
-                    "aaaaaaaa",
-                    "s3:http://files-s3.shop.svc:9000/backups",
-                    json!(["/data/uploads"]),
-                ),
-                snapshot(
-                    "bbbbbbbb",
-                    "s3:http://files-s3.shop.svc:9000/backups",
-                    json!(["/data/uploads"]),
-                ),
-                snapshot(
-                    "cccccccc",
-                    "s3:https://s3.example.com/shop",
-                    json!(["/data/uploads"]),
-                ),
-                snapshot("dddddddd", "b2:shop:/", json!(["/data/cache"])),
-                snapshot(
-                    "eeeeeeee",
-                    "s3:http://files-s3:9000/backups",
-                    json!(["/shop-db-0-mysql"]),
-                ),
-            ],
-            &mut unread,
-        );
+        let stored = stored(&[
+            snapshot(
+                "aaaaaaaa",
+                "s3:http://files-s3.shop.svc:9000/backups",
+                json!(["/data/uploads"]),
+            ),
+            snapshot(
+                "bbbbbbbb",
+                "s3:http://files-s3.shop.svc:9000/backups",
+                json!(["/data/uploads"]),
+            ),
+            snapshot(
+                "cccccccc",
+                "s3:https://s3.example.com/shop",
+                json!(["/data/uploads"]),
+            ),
+            snapshot("dddddddd", "b2:shop:/", json!(["/data/cache"])),
+            snapshot(
+                "eeeeeeee",
+                "s3:http://files-s3:9000/backups",
+                json!(["/shop-db-0-mysql"]),
+            ),
+        ])
+        .complete();
         let backup = |claim: &str, endpoint: Option<&str>| StoredBackup {
             claim: claim.to_owned(),
             endpoint: endpoint.map(str::to_owned),
         };
         assert_eq!(
             stored,
-            [
+            Ok(vec![
                 backup("uploads", Some("http://files-s3.shop.svc:9000")),
                 backup("uploads", Some("https://s3.example.com")),
                 backup("cache", None),
-            ]
+            ])
         );
-        assert_eq!(unread, Vec::new());
     }
 
     #[test]
@@ -1398,19 +1510,68 @@ mod tests {
             "apiVersion": "k8up.io/v1", "kind": "Snapshot",
             "metadata": {"name": "ffffffff", "namespace": "shop"}
         }));
-        let mut unread = Vec::new();
-        let found = stored(
-            &[
-                bare,
-                snapshot("aaaaaaaa", "s3:https://s3.test/b", json!("/data/uploads")),
-                snapshot("bbbbbbbb", "s3:https://s3.test/b", json!(["/data/cache"])),
-            ],
-            &mut unread,
-        );
+        let (found, unread) = stored(&[
+            bare,
+            snapshot("aaaaaaaa", "s3:https://s3.test/b", json!("/data/uploads")),
+            snapshot("bbbbbbbb", "s3:https://s3.test/b", json!(["/data/cache"])),
+        ])
+        .partial();
         assert_eq!(found.len(), 1);
         let names: Vec<&str> = unread.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, ["ffffffff", "aaaaaaaa"]);
         assert!(unread.iter().all(|u| u.kind == "Snapshot"));
+    }
+
+    #[test]
+    fn restic_reports_the_copy_even_when_k8up_keeps_logging() {
+        let summary = "2026-10-25T04:00:01Z\tINFO\tk8up.restic\tSummary: Restored 2 files/dirs (3.100 KiB) in 0:01";
+        let json = json!({"level":"info","msg":"Summary: Restored 2 files/dirs (3.100 KiB) in 0:01","path":"Fatal: x"});
+        assert_eq!(
+            restore_result(&json.to_string()),
+            (Outcome::Succeeded, None)
+        );
+        let log = format!("restoring /data/Fatal: x\n{summary}\nfinished restore");
+        assert_eq!(restore_result(&log), (Outcome::Succeeded, None));
+        let errors = format!(
+            "ignoring error for /a: permission denied\nignoring error for /b: read only\n{summary}\nFatal: There were 2 errors\nfinished restore"
+        );
+        assert_eq!(
+            restore_result(&errors),
+            (
+                Outcome::Failed,
+                Some("There were 2 errors: /a: permission denied; /b: read only".into())
+            )
+        );
+        for reason in [
+            "wrong password or no key found",
+            "write /data/x: no space left on device",
+        ] {
+            assert_eq!(
+                restore_result(&format!("Fatal: {reason}\n")),
+                (Outcome::Failed, Some(reason.into()))
+            );
+        }
+        let started = "2026-10-25T04:00:00Z\tINFO\tk8up.restic.restic.restore\tfolder restore\t{\"restoreDir\": \"/restore\"}";
+        let locked = format!(
+            "{started}\n2026-10-25T04:00:01Z\tINFO\tk8up.restic.restic.restore.restic.stderr\trepository is already locked\nfinished restore"
+        );
+        assert_eq!(
+            restore_result(&locked),
+            (Outcome::Failed, Some("repository is already locked".into()))
+        );
+        assert_eq!(restore_result(started), (Outcome::Failed, None));
+        assert_eq!(
+            restore_result(&format!("{started}\n{summary}")),
+            (Outcome::Succeeded, None)
+        );
+        for line in [
+            "",
+            "Summary: Restored 2 files/dirs (3.100 KiB) in ",
+            "restoring /Summary: Restored 1 files/dirs (2 B) in 0:00",
+            "restoring /data/Fatal: x",
+        ] {
+            assert_eq!(restore_result(line), (Outcome::Unknown, None));
+        }
     }
 
     #[test]
@@ -1437,8 +1598,7 @@ mod tests {
             "metadata": {"name": "elsewhere", "namespace": "shop",
                          "labels": {VOLUME_LABEL: "cache"}}
         }));
-        let mut unread = Vec::new();
-        let listed = restores(
+        let (listed, unread) = restores(
             &[
                 restore("good", completed("Succeeded")),
                 restore("odd", json!({"Completed": true})),
@@ -1447,15 +1607,31 @@ mod tests {
                 elsewhere,
             ],
             "uploads",
-            &mut unread,
-        );
+        )
+        .partial();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "good");
-        assert_eq!(listed[0].outcome, Outcome::Succeeded);
+        assert_eq!(listed[0].outcome, Outcome::Unknown);
+        assert!(listed[0].finished_at.is_some());
         assert!(listed[0].delete);
         assert_eq!(listed[0].into.as_deref(), Some("uploads"));
         let names: Vec<&str> = unread.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, ["odd", "no-reason", "no-spec"]);
+    }
+
+    #[test]
+    fn a_restore_that_stops_progressing_has_no_confirmed_result() {
+        let stopped = object(json!({
+            "apiVersion":"k8up.io/v1","kind":"Restore",
+            "metadata":{"name":"copy","labels":{VOLUME_LABEL:"uploads"}},
+            "spec":{"snapshot":"aaaaaaaa","restoreMethod":{"folder":{"claimName":"copy"}}},
+            "status":{"conditions":[{"type":"Progressing","status":"False","reason":"Stopped",
+                "message":"Waiting for the disk","lastTransitionTime":"2026-10-14T02:01:00Z"}]}
+        }));
+        let listed = restores(&[stopped], "uploads").complete().unwrap();
+        assert_eq!(listed[0].outcome, Outcome::Unknown);
+        assert_eq!(listed[0].message.as_deref(), Some("Waiting for the disk"));
+        assert_eq!(listed[0].finished_at, None);
     }
 
     #[test]
@@ -1466,9 +1642,7 @@ mod tests {
                          "labels": {VOLUME_LABEL: "uploads"}},
             "spec": {"snapshot": "aaaaaaaa"}
         }));
-        let mut unread = Vec::new();
-        let listed = restores(&[fresh], "uploads", &mut unread);
-        assert_eq!(unread, Vec::new());
+        let listed = restores(&[fresh], "uploads").complete().unwrap();
         assert_eq!(listed[0].outcome, Outcome::Running);
     }
 
@@ -1486,15 +1660,15 @@ mod tests {
             "spec": {"backup": {"labelSelectors": 3}}
         }));
         let all = [broken, by_selector, schedule(json!({}))];
-        let mut unread = Vec::new();
-        let found = schedule_of(&all, "cache", &mut unread);
+        let (read, unread) = schedules(&all).partial();
+        let found = schedule_of(read.clone(), "cache");
         assert_eq!(
             found.and_then(|s| s.metadata.name).as_deref(),
             Some("shared")
         );
         assert_eq!(unread.len(), 1);
         assert_eq!(unread[0].name, "broken");
-        let own = schedule_of(&all, "uploads", &mut Vec::new());
+        let own = schedule_of(read, "uploads");
         assert_eq!(
             own.and_then(|s| s.metadata.name).as_deref(),
             Some("uploads-backup")
@@ -1554,7 +1728,7 @@ mod tests {
             let found = findings("shop", &schedules, &[], &[claim("uploads")]);
             assert_eq!(found.schedules[0].only_volume.as_deref(), only, "{case}");
             assert_eq!(
-                stop(&schedules, "uploads").is_some(),
+                stop(&schedules, "uploads").unwrap().is_some(),
                 only.is_some(),
                 "{case}"
             );
@@ -1570,12 +1744,9 @@ mod tests {
             made
         };
         let all = [of("archived", None), of("nightly", Some("0 3 * * *"))];
+        assert_eq!(stop(&all, "uploads").unwrap().as_deref(), Some("nightly"));
         assert_eq!(
-            stop(&all, "uploads").map(|s| s.schedule).as_deref(),
-            Some("nightly")
-        );
-        assert_eq!(
-            stop(&all[..1], "uploads").map(|s| s.schedule).as_deref(),
+            stop(&all[..1], "uploads").unwrap().as_deref(),
             Some("archived")
         );
     }
@@ -1583,18 +1754,36 @@ mod tests {
     #[test]
     fn a_schedule_that_does_not_read_is_for_the_volume_its_label_names() {
         let mut broken = schedule(json!({"backup": {"labelSelectors": 3}}));
-        assert_eq!(stop(std::slice::from_ref(&broken), "uploads"), None);
+        let unread = stop(std::slice::from_ref(&broken), "uploads").unwrap_err();
+        assert_eq!(unread.name, "uploads-backup");
         broken.metadata.labels = Some(BTreeMap::from([(
             VOLUME_LABEL.to_owned(),
             "uploads".to_owned(),
         )]));
         assert_eq!(
             stop(&[broken], "uploads"),
-            Some(Stop {
-                schedule: "uploads-backup".to_owned(),
-                pod_config: None,
-            })
+            Ok(Some("uploads-backup".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_repository_splits_into_what_a_backend_names_it_with() {
+        for (repository, expected) in [
+            (
+                "s3:https://s3.test/backups/shop/data",
+                Some(("https://s3.test", "backups/shop/data")),
+            ),
+            (
+                "s3:http://seaweedfs:8333/backups",
+                Some(("http://seaweedfs:8333", "backups")),
+            ),
+            ("s3:s3.test/backups", Some(("s3.test", "backups"))),
+            ("s3:https://s3.test", None),
+            ("s3:https://s3.test/", None),
+            ("rest:https://backups.test/shop", None),
+        ] {
+            assert_eq!(s3_location(repository), expected, "{repository}");
+        }
     }
 
     #[test]
@@ -1616,7 +1805,9 @@ mod tests {
         let broken = named("a-broken", json!({"backup": {"labelSelectors": 3}}));
         let own = schedule(json!({"backup": {"schedule": "0 3 * * *",
             "labelSelectors": [{"matchLabels": {VOLUME_LABEL: "uploads"}}]}}));
-        let name = |found: Option<K8upSchedule>| found.and_then(|s| s.metadata.name);
+        let covering = |all: &[DynamicObject], volume: &Volume| {
+            covering_schedule(schedules(all).partial().0, volume).and_then(|s| s.metadata.name)
+        };
         let uploads = claim("uploads");
         let all = [
             every.clone(),
@@ -1625,24 +1816,18 @@ mod tests {
             broken.clone(),
             own,
         ];
-        assert_eq!(
-            name(covering_schedule(&all, &uploads)).as_deref(),
-            Some("uploads-backup")
-        );
+        assert_eq!(covering(&all, &uploads).as_deref(), Some("uploads-backup"));
         let without_own = [every, other, no_time, broken];
-        assert_eq!(
-            name(covering_schedule(&without_own, &uploads)).as_deref(),
-            Some("every")
-        );
+        assert_eq!(covering(&without_own, &uploads).as_deref(), Some("every"));
         let unannotated = Volume {
             annotations: BTreeMap::new(),
             ..uploads
         };
-        assert_eq!(name(covering_schedule(&without_own, &unannotated)), None);
+        assert_eq!(covering(&without_own, &unannotated), None);
     }
 
     #[test]
-    fn the_snapshots_of_a_claim_are_those_of_the_schedules_repository_newest_first() {
+    fn the_snapshots_of_a_claim_say_where_they_are_newest_first() {
         let schedule: K8upSchedule = try_parsed(&schedule(json!({
             "backend": {"s3": {"endpoint": "https://s3.test/", "bucket": "b"}},
             "backup": {"schedule": "0 3 * * *"}
@@ -1656,21 +1841,30 @@ mod tests {
                          "paths": ["/data/uploads"]}
             }))
         };
-        let mut unread = Vec::new();
-        let listed = snapshots(
+        let (listed, unread) = snapshots(
             &[
                 at("old", "2026-10-01T03:00:00Z"),
                 at("new", "2026-10-02T03:00:00Z"),
                 at("bad", "yesterday"),
-                snapshot("elsewhere", "s3:https://other/b", json!(["/data/uploads"])),
+                snapshot("earlier", "s3:https://other/b", json!(["/data/uploads"])),
             ],
-            &schedule,
+            Some(&schedule),
+            None,
             "uploads",
-            &mut unread,
-        );
+            None,
+        )
+        .partial();
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|s| (s.id.as_str(), s.repository.as_str(), s.elsewhere))
+            .collect();
         assert_eq!(
-            listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            ["new", "old"]
+            listed,
+            [
+                ("new", "s3:https://s3.test/b", false),
+                ("old", "s3:https://s3.test/b", false),
+                ("earlier", "s3:https://other/b", true),
+            ]
         );
         assert_eq!(unread.len(), 1);
         assert_eq!(unread[0].name, "bad");

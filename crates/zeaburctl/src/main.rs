@@ -10,6 +10,7 @@
     )
 )]
 
+mod ai_builder;
 mod answer;
 mod catalog;
 mod components;
@@ -53,6 +54,8 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// View, set or remove the AI builder.
+    AiBuilder(ai_builder::AiBuilderArgs),
     /// Open the web interface on this machine, with your current kubeconfig context.
     Ui(ui::UiArgs),
     /// Check the cluster version, the Zeabur Identity setup and the components Zeabur Catalog
@@ -80,8 +83,7 @@ enum Command {
     /// services`, `list endpointslices` and `get` and `create` on `pods/portforward` in the
     /// registry's namespace.
     Up(up::UpArgs),
-    /// Print Zeabur Catalog components' manifests or Helm commands, to install them on a
-    /// cluster.
+    /// Inspect a component or print its installation instructions.
     ///
     /// To change the values of a component Zeabur installed, set them under Values in its
     /// Manage dialog, or in `spec.values` of the `HelmChartConfig` with the chart's name in
@@ -125,11 +127,12 @@ async fn main() -> ExitCode {
 
 async fn run(command: Command, format: Format) -> Result<ExitCode, Failure> {
     let done = match command {
+        Command::AiBuilder(args) => return ai_builder::run(args, format).await,
         Command::Ui(ui_args) => ui::run(&ui_args).await,
         Command::Doctor(doctor_args) => return doctor::run(&doctor_args, format).await,
         Command::Lint(lint_args) => return lint::run(&lint_args, format).await,
         Command::Up(up_args) => up::run(&up_args, format).await,
-        Command::Components(components_args) => components::run(&components_args).await,
+        Command::Components(components_args) => components::run(&components_args, format).await,
         Command::Templates(templates_args) => templates::run(&templates_args).await,
         Command::Telemetry(telemetry_args) => telemetry::run(&telemetry_args),
     };
@@ -143,7 +146,7 @@ const fn page_of(command: &Command) -> Option<&'static str> {
         Command::Up(_) => Some(page::UPLOAD),
         Command::Components(_) => Some(page::COMPONENTS),
         Command::Templates(_) => Some(page::TEMPLATES),
-        Command::Ui(_) | Command::Telemetry(_) => None,
+        Command::Ui(_) | Command::Telemetry(_) | Command::AiBuilder(_) => None,
     }
 }
 
@@ -208,6 +211,11 @@ mod tests {
 
     #[test]
     fn output_is_one_flag_for_every_command() {
+        let parsed = Args::try_parse_from(args(
+            "zeaburctl components status cert-manager --action remove --output json",
+        ))
+        .unwrap();
+        assert_eq!(parsed.output, Format::Json);
         let parsed = Args::try_parse_from(args("zeaburctl doctor --output json")).unwrap();
         assert_eq!(parsed.output, Format::Json);
         let parsed = Args::try_parse_from(args("zeaburctl --output json up")).unwrap();

@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
 
+import { translator } from "@/i18n"
+import { en } from "@/i18n/en"
 import type { Schemas } from "@/api/client"
 import {
+  deleteHint,
   diskOf,
   onlyServer,
   placeOf,
@@ -140,9 +143,21 @@ describe("the disk behind a mount", () => {
     expect(diskOf(undefined, web, mount("web-data")).unlimited).toBe(false)
   })
 
+  test("growing a StatefulSet's plain claim leaves a similarly named disk alone", () => {
+    const db = service({ kind: "StatefulSet", name: "db" })
+    const read = storage([longhorn], [claim("shared"), claim("shared-db-0")])
+    const plain = mount("shared", { object: { kind: "PersistentVolumeClaim", name: "shared" } })
+    expect(smallerClaims(read, diskOf(read, db, plain).claims, "20Gi")).toEqual(["shared"])
+    const template = mount("shared", { name: "shared" })
+    expect(smallerClaims(read, diskOf(read, db, template).claims, "20Gi")).toEqual(["shared-db-0"])
+    expect(diskOf(storage([longhorn], [claim("shared")]), db, template).claims).toEqual([])
+  })
+
   test("is one for each replica of a StatefulSet, and no other service's", () => {
     const db = service({ kind: "StatefulSet", name: "db" })
-    const claims = ["data-db-0", "data-db-1", "data-db-extra-0"].map((name) => claim(name))
+    const claims = ["data", "data-db-0", "data-db-1", "data-db-01", "data-db-extra-0"].map((name) =>
+      claim(name),
+    )
     const data = mount("data", { object: { kind: "PersistentVolumeClaim", name: "data-db-0" } })
     expect(diskOf(storage([localPath], claims), db, data).claims).toEqual([
       "data-db-0",
@@ -181,4 +196,11 @@ test("a larger size goes to every replica's disk that is still smaller", () => {
   const half = storage([longhorn], [claim("data-db-0", { capacity: "10Gi" }), growing])
   expect(smallerClaims(half, ["data-db-0", "data-db-1"], "20Gi")).toEqual(["data-db-0"])
   expect(smallerClaims(undefined, ["data-db-0"], "20Gi")).toEqual(["data-db-0"])
+})
+
+test("a storage class gives a default, not a promise about the bound volume", () => {
+  const t = translator(en)
+  expect(deleteHint(t, "Retain")).toContain("keeps files by default")
+  expect(deleteHint(t, "Delete")).toContain("deletes files by default")
+  expect(deleteHint(t, undefined)).toContain("reclaim policy")
 })

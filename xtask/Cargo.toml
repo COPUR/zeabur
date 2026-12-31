@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Development tasks for this repository, run as `cargo xtask` (the development cluster and Zeabur Proxy's canary)"
+description = "Development tasks for this repository, run as `cargo xtask` (the development cluster and project history tests)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,8 @@ readme = "README.md"
 clap.workspace = true
 # The objects the development cluster applies, and the namespaces it lists.
 k8s-openapi.workspace = true
+# Stops a command with everything it started.
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Zeabur's Chart.yaml, whose identity dependency names the Zeabur Identity release; and scenes,

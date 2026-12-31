@@ -6,7 +6,8 @@
 //! `get` returns it as one document. The service and resource endpoints are cuts of that same read,
 //! for deep links and scripts; the web interface derives its service, variables and objects views
 //! from the cached document instead of reading the namespace again for each, so the parts of one
-//! screen cannot contradict each other.
+//! screen cannot contradict each other. `get` adds the project's databases: one more LIST per
+//! database operator, at the same time, with their pods and claims from the read above.
 //!
 //! # Consistency
 //!
@@ -40,6 +41,7 @@
 //!
 //! [k8s-concepts]: https://kubernetes.io/docs/reference/using-api/api-concepts/
 
+pub mod attacks;
 pub mod backups;
 pub mod batch;
 pub mod bucket_files;
@@ -48,7 +50,6 @@ pub mod builds;
 pub mod compose;
 pub mod database_changes;
 pub mod database_export;
-pub mod database_readers;
 pub mod database_restores;
 pub mod databases;
 pub mod deploy_keys;
@@ -62,12 +63,12 @@ pub mod namespace_access;
 pub mod network_policy;
 pub mod object_storage;
 pub mod object_storage_changes;
-pub mod oci_push;
 mod owners;
 pub mod placement;
 pub mod private_address;
 pub mod project_isolation;
 mod public_domains;
+pub(crate) mod readers;
 pub mod recommendations;
 pub mod scaling;
 pub mod servers;
@@ -88,17 +89,27 @@ use futures_util::StreamExt as _;
 use zeabur_core::names::LABEL_PROJECT;
 use zeabur_core::problem::{Kind, Problem, Status};
 use zeabur_graph::Snapshot;
-use zeabur_kube::k8s_openapi::api::core::v1::Node;
+use zeabur_kube::k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use zeabur_kube::k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
+use zeabur_kube::k8s_openapi::api::batch::v1::{CronJob, Job};
+use zeabur_kube::k8s_openapi::api::core::v1::{
+    ConfigMap, Namespace, Node, PersistentVolumeClaim, Pod, Secret, Service,
+};
 use zeabur_kube::k8s_openapi::api::events::v1::Event;
+use zeabur_kube::k8s_openapi::api::networking::v1::Ingress;
+use zeabur_kube::k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, ClusterExt as _, NamespaceObjects, ResourceRef};
 use zeabur_model::{
-    AccessReview, Health, ObjectReference, ProjectDetails, ProjectHealth, StatusWord, WorkloadKind,
-    id,
+    AccessReview, Health, ObjectReference, PodSummary, Project, ProjectDetails, ProjectHealth,
+    StatusWord, WorkloadKind, id,
 };
 
-use crate::error::{ApiError, Problems, get_read, list_read, project_read, read_problem};
+use self::databases::DatabaseList;
+use self::object_storage::ProjectObjectStorage;
+use self::readers::{Root, Users};
+use crate::error::{ApiError, Problems, get_read, list_of, list_read, project_read, read_problem};
 use crate::extract::{Json, Path};
 use crate::handlers::{AppState, Person};
 use crate::views::{
@@ -110,21 +121,33 @@ use crate::views::{
 /// whether the person may read them.
 const HEALTH_CONCURRENCY: usize = 8;
 
-/// The projects you may see, with the health of the adopted ones.
-#[utoipa::path(get, path = "/api/v1/projects", tag = "projects",
-    operation_id = "listProjects",
-    responses((status = 200, body = ProjectList), Problems<403>))]
-pub(crate) async fn list(
+/// Names and details for the project picker, without reading workloads or checking roles.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct ProjectNames {
+    /// Adopted projects first, then other namespaces.
+    pub items: Vec<ProjectSummary>,
+}
+
+#[utoipa::path(get, path = "/api/v1/project-names", tag = "projects",
+    operation_id = "listProjectNames",
+    responses((status = 200, body = ProjectNames), Problems<403>))]
+pub(crate) async fn names(
     State(state): State<AppState>,
     Person(cluster): Person,
-) -> Result<Json<ProjectList>, ApiError> {
-    let now = (state.clock)();
-    let namespaces = cluster.namespaces().await.map_err(|e| {
+) -> Result<Json<ProjectNames>, ApiError> {
+    let namespaces = namespaces_of(cluster.as_ref()).await?;
+    Ok(Json(ProjectNames {
+        items: summaries(&state, namespaces),
+    }))
+}
+
+async fn namespaces_of(cluster: &dyn Cluster) -> Result<Vec<Namespace>, ApiError> {
+    cluster.namespaces().await.map_err(|e| {
         let mut problem = e.into_problem("the list of namespaces");
         if problem.kind == Kind::Forbidden {
             problem.deny(list_read("", "namespaces", None));
             // Many people may use some namespaces without listing all of them: say how to go on.
-            "You do not have permission to list the cluster's namespaces, so Zeabur cannot show your projects."
+            "You don't have permission to list the cluster's namespaces, so Zeabur can't show your projects."
                 .clone_into(&mut problem.detail);
             problem.fix_for_occasion(
                 "Ask a cluster administrator for `list` on `namespaces`, for example with a \
@@ -134,16 +157,10 @@ pub(crate) async fn list(
             );
         }
         ApiError::from(problem)
-    })?;
-    let mut created: BTreeMap<String, Timestamp> = namespaces
-        .iter()
-        .filter_map(|n| {
-            Some((
-                n.metadata.name.clone()?,
-                n.metadata.creation_timestamp.as_ref()?.0,
-            ))
-        })
-        .collect();
+    })
+}
+
+fn summaries(state: &AppState, namespaces: Vec<Namespace>) -> Vec<ProjectSummary> {
     let mut items: Vec<ProjectSummary> = namespaces
         .into_iter()
         .filter_map(|namespace| {
@@ -168,6 +185,29 @@ pub(crate) async fn list(
         })
         .collect();
     items.sort_by(|a, b| b.adopted.cmp(&a.adopted).then_with(|| a.name.cmp(&b.name)));
+    items
+}
+
+/// The projects you may see, with the health of the adopted ones.
+#[utoipa::path(get, path = "/api/v1/projects", tag = "projects",
+    operation_id = "listProjects",
+    responses((status = 200, body = ProjectList), Problems<403>))]
+pub(crate) async fn list(
+    State(state): State<AppState>,
+    Person(cluster): Person,
+) -> Result<Json<ProjectList>, ApiError> {
+    let now = (state.clock)();
+    let namespaces = namespaces_of(cluster.as_ref()).await?;
+    let mut created: BTreeMap<String, Timestamp> = namespaces
+        .iter()
+        .filter_map(|n| {
+            Some((
+                n.metadata.name.clone()?,
+                n.metadata.creation_timestamp.as_ref()?.0,
+            ))
+        })
+        .collect();
+    let mut items = summaries(&state, namespaces);
     let adopted: Vec<(usize, String)> = items
         .iter()
         .enumerate()
@@ -251,7 +291,7 @@ async fn workloads_of(
 ) -> Result<ProjectWorkloads, Status> {
     let (objects, databases, domains) = futures_util::join!(
         cluster.namespace_workloads(&project),
-        databases::read_found(cluster.as_ref(), &[], &project, |_| true),
+        databases::list(cluster.as_ref(), &project),
         public_domains::read(cluster.as_ref(), &project),
     );
     let objects = objects.map_err(crate::views::status_of)?;
@@ -267,21 +307,14 @@ async fn workloads_of(
     let mut projection = zeabur_graph::project(&snapshot);
     if !projection.services.is_empty() {
         errors.extend(
-            builds::apply_build_status(cluster.as_ref(), &project, &mut projection.services, now)
+            builds::apply_build_status(cluster.as_ref(), &snapshot, &mut projection.services, now)
                 .await
                 .error,
         );
     }
-    let (databases, database_changed) = match databases {
-        Ok(found) => {
-            errors.extend(found.errors);
-            (found.items, found.changed_at)
-        }
-        Err(error) => {
-            errors.push(crate::views::status_of(error));
-            (Vec::new(), None)
-        }
-    };
+    let databases = databases.found(&[], &project, &snapshot.jobs);
+    errors.extend(databases.errors);
+    let (databases, database_changed) = (databases.items, databases.changed_at);
     let domains = domains.map(|found| {
         errors.extend(found.unread);
         found.items
@@ -408,6 +441,23 @@ pub fn snapshot(objects: NamespaceObjects, now: Timestamp) -> (Snapshot, Vec<Sta
     (snapshot, unreadable)
 }
 
+/// A project's document with its databases and object stores: the one answer that the pages which
+/// list them show.
+///
+/// They are types of their own: a service is built on a workload, and what can be done with
+/// one, such as deploying it again, does not apply to a database that an operator runs.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectWithStores {
+    /// The services, the resources they use and how they relate.
+    #[serde(flatten)]
+    pub document: ProjectDocument,
+    /// The databases that operators run.
+    pub databases: DatabaseList,
+    /// The object stores that an operator runs.
+    pub object_storage: ProjectObjectStorage,
+}
+
 /// One read of a project: the document and what it was made from.
 pub(crate) struct ProjectRead {
     pub(crate) document: ProjectDocument,
@@ -465,12 +515,12 @@ pub(crate) async fn read(
         .map_err(|e| read_problem(e, &format!("project {project}"), project_read(project)))?;
     let http_routes = objects.http_routes.clone();
     let (mut snapshot, mut unreadable) = snapshot(objects, now);
-    owners::read(cluster, &mut snapshot).await;
+    snapshot.owners = owners::read(cluster, &snapshot).await;
     let mut projection = zeabur_graph::project(&snapshot);
     if projection.services.is_empty() {
         exists(cluster, project).await?;
     }
-    zeabur_graph::with_http_routes(&mut projection, &http_routes);
+    zeabur_graph::with_http_routes(&mut projection, &http_routes, &snapshot.services);
     for owner in &mut projection.owners {
         if zeabur_modules::backups::is_backup_kind(
             zeabur_model::adapters::api_group(&owner.api_version),
@@ -504,7 +554,7 @@ pub(crate) async fn read(
     let mut policy_unreadable = Vec::new();
     let (nodes_unreadable, builds, network_policy) = futures_util::join!(
         node_addresses(cluster, &snapshot, &mut projection.endpoints),
-        builds::apply_build_status(cluster, project, &mut projection.services, now),
+        builds::apply_build_status(cluster, &snapshot, &mut projection.services, now),
         network_policy::extension(
             cluster,
             &snapshot,
@@ -521,7 +571,11 @@ pub(crate) async fn read(
     Ok(ProjectRead {
         document: ProjectDocument {
             id: id::project(project),
-            in_progress: builds.moving || projection.services.iter().any(moves),
+            in_progress: builds.moving
+                || projection
+                    .services
+                    .iter()
+                    .any(|s| moves(s.status.health, &s.pods)),
             project: projection,
             errors: unreadable,
             extensions,
@@ -532,12 +586,12 @@ pub(crate) async fn read(
     })
 }
 
-/// Whether `service` is on its way: it rolls out, or a replica that should run is not up. Outside
-/// a rollout that is a replica that starts again or on another node, and one that Kubernetes
-/// keeps trying to start.
-fn moves(service: &zeabur_model::Service) -> bool {
-    service.status.health == Health::Progress
-        || service.pods.iter().any(|pod| {
+/// Whether a service or database is on its way: it rolls out, or a replica that should run is not
+/// up. Outside a rollout that is a replica that starts again or on another node, and one that
+/// Kubernetes keeps trying to start.
+fn moves(health: Health, pods: &[PodSummary]) -> bool {
+    health == Health::Progress
+        || pods.iter().any(|pod| {
             !pod.terminating
                 && pod.phase != "Failed"
                 && matches!(pod.health, Health::Fail | Health::Warn)
@@ -585,24 +639,142 @@ async fn node_addresses(
     }
 }
 
-/// A project's services, the resources they use, and how they relate: the project document.
+/// A project's services, databases and object stores, the resources they use, and how they relate:
+/// the project document.
 #[utoipa::path(get, path = "/api/v1/projects/{project}", tag = "projects",
     operation_id = "getProject",
     params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
-    responses((status = 200, body = ProjectDocument), Problems<403>, Problems<404>))]
+    responses((status = 200, body = ProjectWithStores), Problems<403>, Problems<404>))]
 pub(crate) async fn get(
     State(state): State<AppState>,
     Person(cluster): Person,
     Path(project): Path<String>,
-) -> Result<Json<ProjectDocument>, ApiError> {
-    let read = state
-        .project_reads
-        .get(&cluster, &project, state.clock)
-        .await?;
-    Ok(Json(match Arc::try_unwrap(read) {
-        Ok(read) => read.document,
-        Err(shared) => shared.document.clone(),
-    }))
+) -> Result<Json<ProjectWithStores>, ApiError> {
+    let (read, listed, stores, catalog) = futures_util::join!(
+        state.project_reads.get(&cluster, &project, state.clock),
+        databases::list(cluster.as_ref(), &project),
+        object_storage::list(cluster.as_ref(), &project),
+        async {
+            // Before the first snapshot, the catalog can take a minute.
+            let catalog =
+                tokio::time::timeout(databases::WITHIN, crate::cluster::catalog::current(&state));
+            catalog.await.unwrap_or_default()
+        },
+    );
+    let jobs = read.as_ref().map_or(&[][..], |read| &read.snapshot.jobs);
+    let databases = listed.found(&catalog.components, &project, jobs);
+    let with_stores = |document: ProjectDocument, snapshot: &Snapshot| {
+        let databases = DatabaseList::new(databases, snapshot);
+        let stores = ProjectObjectStorage::new(stores, &catalog, &project, snapshot);
+        ProjectWithStores::new(document, databases, stores, snapshot)
+    };
+    let document = match read {
+        Ok(read) => match Arc::try_unwrap(read) {
+            Ok(read) => with_stores(read.document, &read.snapshot),
+            Err(shared) => with_stores(shared.document.clone(), &shared.snapshot),
+        },
+        Err(problem) if problem.0.kind == Kind::Forbidden => {
+            let document = with_stores(all_refused(&project, &problem), &Snapshot::default());
+            if document.databases.items.is_empty() && document.object_storage.items.is_empty() {
+                return Err(problem);
+            }
+            document
+        }
+        Err(problem) => return Err(problem),
+    };
+    Ok(Json(document))
+}
+
+impl ProjectWithStores {
+    /// The document with the `databases` and object `stores` that were read beside it, and the
+    /// services that use each.
+    fn new(
+        mut document: ProjectDocument,
+        mut databases: DatabaseList,
+        mut stores: ProjectObjectStorage,
+        snapshot: &Snapshot,
+    ) -> Self {
+        let roots: Vec<Root<'_>> = databases
+            .items
+            .iter()
+            .map(Root::from)
+            .chain(stores.items.iter().map(Root::from))
+            .collect();
+        let users = Users::new(snapshot, &document.project.services).of_each(&roots);
+        let slots = databases.items.iter_mut().map(|d| &mut d.readers);
+        let slots = slots.chain(stores.items.iter_mut().map(|s| &mut s.readers));
+        for (slot, users) in slots.zip(users) {
+            *slot = users;
+        }
+        let databases_move = databases
+            .items
+            .iter()
+            .any(|d| moves(d.status.health, &d.pods));
+        let stores_move = stores
+            .items
+            .iter()
+            .any(|s| moves(s.state.status().health, &s.pods));
+        document.in_progress |= databases_move || stores_move;
+        Self {
+            document,
+            databases,
+            object_storage: stores,
+        }
+    }
+}
+
+/// The document of a project whose databases or object stores the person may read and nothing else:
+/// empty, with the refusal of each kind.
+fn all_refused(project: &str, problem: &ApiError) -> ProjectDocument {
+    let status = problem
+        .0
+        .kubernetes
+        .clone()
+        .unwrap_or_else(|| Status::from_code(403, problem.0.detail.clone()));
+    let namespace = Some(project);
+    let reads = [
+        list_of::<Deployment>(namespace),
+        list_of::<StatefulSet>(namespace),
+        list_of::<DaemonSet>(namespace),
+        list_of::<Job>(namespace),
+        list_of::<CronJob>(namespace),
+        list_of::<Pod>(namespace),
+        list_of::<ReplicaSet>(namespace),
+        list_of::<Service>(namespace),
+        list_of::<ConfigMap>(namespace),
+        list_of::<Secret>(namespace),
+        list_of::<PersistentVolumeClaim>(namespace),
+        list_of::<Ingress>(namespace),
+        list_of::<HorizontalPodAutoscaler>(namespace),
+        list_of::<PodDisruptionBudget>(namespace),
+        list_read("gateway.networking.k8s.io", "httproutes", namespace),
+    ];
+    ProjectDocument {
+        id: id::project(project),
+        project: Project {
+            namespace: project.to_owned(),
+            services: Vec::new(),
+            endpoints: Vec::new(),
+            routes: Vec::new(),
+            resources: Vec::new(),
+            connections: Vec::new(),
+            page_server: None,
+            owners: Vec::new(),
+        },
+        in_progress: false,
+        errors: reads
+            .into_iter()
+            .map(|read| {
+                // The answer names the first kind.
+                let status = Status {
+                    details: None,
+                    ..status.clone()
+                };
+                crate::views::refused(read, status)
+            })
+            .collect(),
+        extensions: ProjectExtensions::default(),
+    }
 }
 
 /// The `404` for a service or resource the project document does not have.

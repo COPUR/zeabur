@@ -94,12 +94,12 @@ describe("server sentences", () => {
       total: "30",
     }
     expect(why("liveness", defaults)).toBe(
-      "By default, the cluster checks every 10 seconds and restarts the container after 3 failures in a row (about 30 seconds).",
+      "By default, the cluster checks every 10 seconds and restarts the container after 3 consecutive failures (about 30 seconds).",
     )
     expect(
       why("startup", { ...defaults, threshold: "30", thresholdDefault: "false", total: "300" }),
     ).toBe(
-      "The container has 30 × 10 seconds (5 minutes) to pass the startup check; then the cluster restarts it. Every 10 seconds is the default.",
+      "The container has 30 × 10 seconds (5 minutes) to pass the startup check. If it doesn't pass by then, the cluster restarts it. A check every 10 seconds is the default.",
     )
     expect(why("readiness", { container: "api" })).toBe(
       "While the traffic check fails, the container gets no traffic from its private addresses.",
@@ -111,6 +111,8 @@ describe("lists in Chinese", () => {
   test("space a Latin word from the 和 beside it, never from 、 or a Han word", () => {
     expect(listZh("zh-TW", ["blog.example.com", "私有位址"])).toBe("blog.example.com 和私有位址")
     expect(listZh("zh-CN", ["api", "web", "worker"])).toBe("api、web 和 worker")
+    expect(listZh("zh-TW", ["/tmp", "/cache"])).toBe("/tmp 和 /cache")
+    expect(listZh("zh-CN", ["/tmp", "/cache"])).toBe("/tmp 和 /cache")
     expect(listZh("zh-TW", ["網域", "位址"])).toBe("網域和位址")
   })
 })

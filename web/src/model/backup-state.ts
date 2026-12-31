@@ -5,6 +5,18 @@ import type { Health } from "@/model/service"
 type Coverage = Schemas.BackupCoverage
 type Run = Schemas.BackupRun
 
+export const outcomeHealth: Record<Schemas.BackupOutcome, Health> = {
+  succeeded: "ok",
+  partiallyFailed: "warn",
+  failed: "fail",
+  running: "progress",
+  unknown: "idle",
+}
+
+/** Whether new data is no longer backed up because the backups themselves do not work. */
+export const fails = ({ state }: { state: Schemas.BackupState }) =>
+  state === "failing" || state === "stalled"
+
 /** A target's newest kept backup that read and finished, for its time. */
 export const finishedOf = (coverage: Coverage): Run | undefined =>
   coverage.points.find((r) => !r.error && r.outcome !== "running")
@@ -25,14 +37,16 @@ export function stateBadge(t: Translate, coverage: Coverage): StateBadge {
     case "ok":
       return pill("ok", t("backups.succeeded"))
     case "failing":
-      return pill(
-        "fail",
-        finishedOf(coverage)?.outcome === "partiallyFailed"
-          ? t("backups.partiallyFailed")
-          : t("backups.failed"),
-      )
+      return finishedOf(coverage)?.outcome === "partiallyFailed"
+        ? pill(outcomeHealth.partiallyFailed, t("backups.partiallyFailed"))
+        : pill(outcomeHealth.failed, t("backups.failed"))
+    case "stalled":
+      return pill("warn", t("db.backup.stalled"))
     case "unknown":
       return pill("idle", t("backups.unknown"))
+    case "off":
+    case "notInstalled":
+      return pill("warn", finishedOf(coverage) ? t("backups.off") : t("backups.none"), false)
     case "unscheduled":
       if (coverage.target.kind === "namespace")
         return { pill: false, label: t("backups.unscheduled") }

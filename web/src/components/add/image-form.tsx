@@ -20,6 +20,7 @@ import { Note, PortField, Toggle } from "@/components/add/built-service"
 import { useDeploy } from "@/components/plan/deploy"
 import { SecurityProfileField } from "@/components/security-profile"
 import { growthWords, newDiskSize, useStorage } from "@/components/storage-class"
+import { StartFields } from "@/components/start-fields"
 import { useTyped } from "@/lib/typed"
 import { useT } from "@/i18n"
 import { createdYaml, handOff } from "@/lib/adding"
@@ -46,11 +47,13 @@ import {
   joinImage,
   loginComplete,
   newLogin,
+  pullOf,
   registryOf,
   splitImage,
   type PullLogin,
 } from "@/model/image-settings"
 import { imageProfile, type Profile } from "@/model/pod-security"
+import { startInvalid } from "@/model/start-command"
 import { Input } from "@zeabur-oss/design-system/components/input"
 import { Select } from "@zeabur-oss/design-system/components/select"
 import { Textarea } from "@zeabur-oss/design-system/components/textarea"
@@ -179,11 +182,12 @@ function problemsOf({ service, extras, login, volume, badEnv, taken }: ImageFiel
     image,
     name: serviceNameProblem(service.name, taken),
     host: service.publicUrl ? hostProblem(service.host) : undefined,
-    port: early ? undefined : servedPortProblem(service.port, service.publicUrl),
+    port: early ? undefined : servedPortProblem(service.port, service.publicUrl, service.variables),
     env: badEnv.length > 0,
     mountPath: volume && !MOUNT_PATH.test(extras.mountPath.trim()),
     volumeSize: volume && parseQuantity(extras.volumeSize) === undefined,
     registry: login && !loginComplete(login),
+    start: startInvalid(service.start),
   }
 }
 
@@ -340,11 +344,11 @@ function ImageMore(props: FieldProps) {
   const t = useT()
   const { fields, problems, check } = props
   const { project, options, service, extras, more, volume, portUnknown, set } = fields
-  const { env, mountPath, volumeSize, registry } = problems
+  const { env, mountPath, volumeSize, registry, start } = problems
   const port = portUnknown ? undefined : problems.port
   return (
     <FoldedFields
-      refused={check.tried && [env, mountPath, volumeSize, registry, port].some(Boolean)}
+      refused={check.tried && [env, mountPath, volumeSize, registry, port, start].some(Boolean)}
     >
       <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
         {options.port && !portUnknown ? <ImagePort {...props} /> : null}
@@ -362,6 +366,14 @@ function ImageMore(props: FieldProps) {
           />
         </FormField>
       </div>
+      <StartFields
+        title={t("start.title")}
+        hint={t("start.optional")}
+        value={service.start}
+        set={(patch) => set({ start: { ...service.start, ...patch } })}
+        tried={check.tried}
+        program={fields.inspection?.entrypoint}
+      />
       <Variables {...props} />
       {options.volume ? <VolumeFields {...props} /> : <Note>{t("add.noVolume")}</Note>}
       {options.secrets ? (
@@ -456,12 +468,8 @@ function VolumeFields({ fields, problems, check }: FieldProps) {
   )
 }
 
-function pullWith(login: PullLogin | undefined): ImageService["pull"] {
-  if (!login || !loginComplete(login)) return undefined
-  return "secret" in login
-    ? { pullSecret: login.secret }
-    : { registry: { ...login, server: login.server.trim() } }
-}
+const pullWith = (login: PullLogin | undefined) =>
+  login && loginComplete(login) ? pullOf(login) : undefined
 
 function PrivateRegistry({
   project,

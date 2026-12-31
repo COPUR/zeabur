@@ -13,7 +13,7 @@ mod tests {
     use zeabur_graph::Snapshot;
     use zeabur_model::{PodSecurityLevel, starting};
     use zeabur_plan::{
-        Change, ClusterInputs, EnvValueFrom, HostPort, ImageServiceChange, Input, Plan, PlanError,
+        Change, ClusterInputs, HostPort, ImagePull, ImageServiceChange, Input, Plan, PlanError,
         PlanRequest, PlanSettings, RegistryLogin, ServedKind, ServiceVariable, ServiceVolume,
         WaitFor, Write, plan,
     };
@@ -38,11 +38,9 @@ mod tests {
             secret_variables: true,
             volumes: Vec::new(),
             replicas: 1,
-            registry: None,
-            pull_secret: None,
+            pull: None,
             security: PodSecurityLevel::Baseline,
-            command: Vec::new(),
-            args: Vec::new(),
+            start_command: None,
             wait_for: None,
         }
     }
@@ -77,12 +75,34 @@ mod tests {
         )
     }
 
+    #[test]
+    fn only_literal_ports_are_compared() {
+        let mut change = service();
+        change.port = Some(8080);
+        change
+            .variables
+            .push(serde_json::from_value(json!({"name":"PORT","value":"3000"})).unwrap());
+        assert_eq!(
+            planned(change.clone(), None).unwrap_err().code,
+            "port_mismatch"
+        );
+        change.variables[0] =
+            serde_json::from_value(json!({"name":"PORT","value":"$(HTTP_PORT)","expands":true}))
+                .unwrap();
+        planned(change.clone(), None).unwrap();
+        change.variables[0] = serde_json::from_value(
+            json!({"name":"PORT","valueFrom":{"secretKeyRef":{"name":"web","key":"port"}}}),
+        )
+        .unwrap();
+        planned(change, None).unwrap();
+    }
+
     fn created(plan: &Plan, kind: &str) -> Option<Value> {
         plan.objects
             .iter()
             .find(|o| o.target.kind == kind)
             .map(|o| match &o.write {
-                Write::Create { body } => body.clone(),
+                Write::Create { body, .. } => body.clone(),
                 Write::Patch { .. }
                 | Write::MergePatch { .. }
                 | Write::Apply { .. }
@@ -174,35 +194,10 @@ mod tests {
     #[test]
     fn variables_go_in_a_secret_unless_they_cannot() {
         let variables = vec![
-            ServiceVariable {
-                name: "MODE".to_owned(),
-                value: "production".to_owned(),
-                value_from: None,
-                expands: false,
-            },
-            ServiceVariable {
-                name: "TOKEN".to_owned(),
-                value: "a$(PORT)b".to_owned(),
-                value_from: None,
-                expands: false,
-            },
-            ServiceVariable {
-                name: "URL".to_owned(),
-                value: "http://$(HOST)".to_owned(),
-                value_from: None,
-                expands: true,
-            },
-            ServiceVariable {
-                name: "PASSWORD".to_owned(),
-                value: String::new(),
-                value_from: Some(EnvValueFrom {
-                    secret_name: Some("db-app".to_owned()),
-                    config_map_name: None,
-                    key: Some("password".to_owned()),
-                    field_path: None,
-                }),
-                expands: false,
-            },
+            ServiceVariable::literal("MODE", "production"),
+            ServiceVariable::literal("TOKEN", "a$(PORT)b"),
+            ServiceVariable::expanding("URL", "http://$(HOST)"),
+            ServiceVariable::from_secret("PASSWORD", "db-app", "password"),
         ];
         let kept = planned(with(|c| c.variables = variables.clone()), None).unwrap();
         let secret = created(&kept, "Secret").unwrap();
@@ -237,12 +232,7 @@ mod tests {
     /// plan's dry run, not a stricter rule here.
     #[test]
     fn a_variable_name_kubernetes_takes_plans() {
-        let variable = ServiceVariable {
-            name: "discovery.type".to_owned(),
-            value: "single-node".to_owned(),
-            value_from: None,
-            expands: false,
-        };
+        let variable = ServiceVariable::literal("discovery.type", "single-node");
         let plan = planned(with(|c| c.variables = vec![variable]), None).unwrap();
         let secret = created(&plan, "Secret").unwrap();
         assert_eq!(
@@ -280,11 +270,11 @@ mod tests {
     #[test]
     fn a_private_registry_is_a_secret_the_pods_pull_with() {
         let change = with(|c| {
-            c.registry = Some(RegistryLogin {
+            c.pull = Some(ImagePull::Login(RegistryLogin {
                 server: "ghcr.io".to_owned(),
                 username: "acme".to_owned(),
                 password: "token".to_owned(),
-            });
+            }));
         });
         let plan = planned(change, None).unwrap();
         let secret = created(&plan, "Secret").unwrap();
@@ -303,7 +293,11 @@ mod tests {
     /// A login the project already has is pulled with as it is; no Secret is made.
     #[test]
     fn a_saved_registry_login_is_reused() {
-        let change = with(|c| c.pull_secret = Some("team-registry".to_owned()));
+        let change = with(|c| {
+            c.pull = Some(ImagePull::Secret {
+                name: "team-registry".to_owned(),
+            });
+        });
         let plan = planned(change, None).unwrap();
         assert!(created(&plan, "Secret").is_none());
         let deployment = created(&plan, "Deployment").unwrap();
@@ -389,11 +383,11 @@ mod tests {
             "relative_mount_path"
         );
         assert_eq!(
-            code(with(|c| c.registry = Some(RegistryLogin {
+            code(with(|c| c.pull = Some(ImagePull::Login(RegistryLogin {
                 server: "ghcr.io".to_owned(),
                 username: String::new(),
                 password: "x".to_owned(),
-            }))),
+            })))),
             "invalid_registry"
         );
     }

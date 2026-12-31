@@ -4,16 +4,15 @@ import { useMutation, useQuery } from "@tanstack/react-query"
 import { useEffect, useId, useState, type ReactNode } from "react"
 
 import { isUnread, type Schemas } from "@/api/client"
-import { clusterToolsQuery } from "@/api/cluster-tools"
 import {
   applyNodeMaintenance,
   nodeDrainQuery,
   nodeMaintenancePlanQuery,
   nodesQuery,
-  refresh,
+  refreshNodes,
 } from "@/api/queries"
 import { Command } from "@/components/bits"
-import { useClusterAdmin } from "@/components/gate"
+import { useClusterTools } from "@/components/open-terminal"
 import { LoadingRows } from "@/components/page"
 import { FormDrawer } from "@/components/plan/plan-drawer"
 import { Problem } from "@/components/problem"
@@ -60,10 +59,9 @@ function useChoices(node: string, start: Choice) {
 /** Why the replicas of `node` cannot move; nothing when they can. */
 export function useMoveBlocker(node: string): { pending: boolean; reason?: string } {
   const t = useT()
-  const admin = useClusterAdmin()
-  const tools = useQuery({ ...clusterToolsQuery, enabled: admin })
+  const tools = useClusterTools()
   const nodes = useQuery(nodesQuery)
-  if (nodes.isPending || (admin && tools.isPending)) return { pending: true }
+  if (nodes.isPending || tools.pending) return { pending: true }
   if (!nodes.data) return { pending: false, reason: t("maint.move.notRead") }
   const elsewhere = nodes.data.items.some(
     (other) =>
@@ -72,7 +70,8 @@ export function useMoveBlocker(node: string): { pending: boolean; reason?: strin
       !other.issues.some((issue) => issue.kind === "notReady"),
   )
   if (!elsewhere) return { pending: false, reason: t("maint.move.noServer") }
-  if (!tools.data?.available) return { pending: false, reason: t("maint.move.noTerminal") }
+  if (!tools.ready)
+    return { pending: false, reason: t(tools.notice?.title ?? "maint.move.noTerminal") }
   return { pending: false }
 }
 
@@ -96,7 +95,7 @@ export function MaintainDrawer({
         writes: planned.writes,
       }),
     onSuccess: onClose,
-    onSettled: () => void refresh(nodesQuery),
+    onSettled: () => void refreshNodes(),
   })
   const dryRun = () => {
     tried.set({ node: node.name, options })
@@ -150,7 +149,7 @@ export function MaintainDrawer({
         <WhileOff node={node.name} warnings={plan.data?.warnings ?? []} />
         {plan.isError ? <Problem error={plan.error} /> : null}
         {keep.isError ? <Problem error={keep.error} /> : null}
-        {moving ? (
+        {moving && !blocked ? (
           <>
             <OnServer node={node.name} options={options} onChange={setOptions} />
             <DrainCommand
@@ -232,7 +231,7 @@ function MoveButtons({
       </Button>
       <Button
         size="sm"
-        disabled={blocked || drain.isPending || refused || !validTimeout(options.timeout)}
+        disabled={blocked || !drain.data || refused || !validTimeout(options.timeout)}
         aria-describedby={refused ? "move-refused" : undefined}
         onClick={onMove}
       >

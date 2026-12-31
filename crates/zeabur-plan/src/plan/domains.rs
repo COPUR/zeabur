@@ -1,22 +1,32 @@
 use std::collections::BTreeSet;
 
+use json_patch::PatchOperation;
 use k8s_openapi::api::networking::v1::{Ingress, IngressTLS};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::{Value, json};
 use zeabur_graph::maintenance_of;
-use zeabur_model::{HttpRouteExt, ParentKey, WorkloadRef, http_route as httproutes};
+use zeabur_model::{HttpRouteExt, ParentKey, WorkloadRef, http_route as httproutes, tls_entry};
 
 use super::{ErrorKind, PlanError, Planner, error, route_json, to_json};
 use crate::access::redirect_rule;
 use crate::certificates::{CLUSTER_ISSUER, ISSUER, issued_secret_name, tls_of};
 use crate::change::{
-    AddDomainChange, CertificateSource, GatewayParent, HttpOnlyReason, ObjectName, RouteKind,
-    RouteRef, Warning,
+    AddDomainChange, CertificateSource, DomainRoute, GatewayParent, HttpOnlyReason, ObjectName,
+    RouteKind, RouteRef, Warning,
 };
+use crate::checks::ResourceRef;
 use crate::error_pages::shows_maintenance;
 use crate::json::{add, meta_of, pointer};
-use crate::route_backend::{Feature, NewHost, NewRoute, backend, unsupported};
-use crate::rules::{route_name, validate_hostname};
+use crate::route_backend::{NewHost, NewRoute, backend};
+use crate::rules::{free_name, route_name, validate_hostname};
+
+fn listener_mismatch(gateways: &str, hostname: &str) -> PlanError {
+    error(
+        ErrorKind::Invalid,
+        "listener_hostname_mismatch",
+        format!("No listener of Gateway {gateways} serves {hostname}."),
+    )
+}
 
 #[expect(
     clippy::multiple_inherent_impl,
@@ -50,6 +60,23 @@ impl<'a> Planner<'a> {
         ))
     }
 
+    /// Refuses when the project's `resource` was not read, so that `effect` follows: what was not
+    /// read is not absent.
+    pub(crate) fn refuse_unread(&self, resource: &str, effect: &str) -> Result<(), PlanError> {
+        let unread = self.input.reads.unreadable.iter();
+        let mut of = unread.filter(|status| status.resource() == resource);
+        of.next().map_or(Ok(()), |status| {
+            Err(error(
+                ErrorKind::Unavailable,
+                "unread",
+                format!(
+                    "Zeabur could not read the project's {resource}, so {effect}. {}",
+                    status.message
+                ),
+            ))
+        })
+    }
+
     fn hostname_in_use(&self, hostname: &str) -> bool {
         let ingress = self.input.snapshot.ingresses.iter().any(|i| {
             i.spec
@@ -65,9 +92,7 @@ impl<'a> Planner<'a> {
                 .any(|r| r.spec.hostnames.iter().flatten().any(|h| h == hostname))
     }
 
-    /// The name "Add domain" gives the route of `hostname`, after the first workload behind
-    /// `services` (else `fallback`), so deleting the service takes the route along. A name that
-    /// is taken is the dry run's `409`.
+    /// A split keeps the original route and gives the moved hostname a free name.
     pub(crate) fn own_route_name(
         &self,
         services: &BTreeSet<String>,
@@ -75,10 +100,30 @@ impl<'a> Planner<'a> {
         hostname: &str,
     ) -> String {
         let workload = self.behind(services).into_iter().next();
-        route_name(
+        let base = route_name(
             workload.as_ref().map_or(fallback, |w| w.name.as_str()),
             hostname,
-        )
+        );
+        self.free_route_name(&base, "")
+    }
+
+    /// [`free_name`] among the names of the routes, those that the plan writes included.
+    pub(crate) fn free_route_name(&self, base: &str, suffix: &str) -> String {
+        let mut taken: BTreeSet<&str> = self
+            .input
+            .snapshot
+            .ingresses
+            .iter()
+            .filter_map(|i| i.metadata.name.as_deref())
+            .chain(self.input.http_routes.iter().map(HttpRouteExt::route_name))
+            .collect();
+        taken.extend(
+            self.objects
+                .iter()
+                .filter(|w| matches!(w.target.kind.as_str(), "Ingress" | "HTTPRoute"))
+                .map(|w| w.target.name.as_str()),
+        );
+        free_name(base, suffix, |name| taken.contains(name))
     }
 
     /// The workloads behind Services `services`.
@@ -97,7 +142,7 @@ impl<'a> Planner<'a> {
     #[expect(clippy::too_many_lines, reason = "one change kind, read top to bottom")]
     pub(super) fn add_domain(&mut self, change: &AddDomainChange) -> Result<(), PlanError> {
         let reference = &change.workload;
-        let certificate = change.certificate.as_ref();
+        let certificate = change.certificate();
         let hostname = change.hostname.to_ascii_lowercase();
         validate_hostname(&hostname).map_err(|r| {
             error(
@@ -107,17 +152,6 @@ impl<'a> Planner<'a> {
             )
         })?;
         let gateway = backend(RouteKind::HttpRoute);
-        if change.parent.is_some()
-            && certificate.is_some()
-            && !gateway.supports(Feature::ChosenCertificate)
-        {
-            return Err(unsupported(
-                Feature::ChosenCertificate,
-                gateway,
-                "its certificate comes from the Gateway's listener. Choose a certificate only for \
-                 a domain on an Ingress.",
-            ));
-        }
         self.workload(reference)?;
         let endpoints: Vec<(String, Option<i32>)> = self
             .project
@@ -148,7 +182,10 @@ impl<'a> Planner<'a> {
                 format!("{hostname} already routes somewhere in this project."),
             ));
         }
-        let parent = Self::new_route_parent(change);
+        let parent = match &change.route {
+            Some(DomainRoute::Gateway(parent)) => Some(parent),
+            Some(DomainRoute::Ingress { .. }) | None => None,
+        };
         if let Some(parent) = parent {
             self.check_parent(parent, &hostname)?;
         }
@@ -169,7 +206,7 @@ impl<'a> Planner<'a> {
             certificate,
         };
         let new = NewRoute {
-            name: &route_name(&reference.name, &hostname),
+            name: &self.free_route_name(&route_name(&reference.name, &hostname), ""),
             workload: &reference.name,
             service: &service,
             port: port.unwrap_or(80),
@@ -217,8 +254,8 @@ impl<'a> Planner<'a> {
             let name = object.metadata.name.clone().unwrap_or_default();
             return backend(RouteKind::Ingress).join(self, &name, to_json(&object)?, &host);
         }
-        // An HTTPRoute that already routes to the workload, when it can take the certificate.
-        if certificate.is_none_or(|_| gateway.supports(Feature::ChosenCertificate))
+        // An HTTPRoute that already routes to the workload.
+        if change.route.is_none()
             && let Some(route) = self.joinable_http_route(&names, &hostname, None)
         {
             return gateway.join(self, route.route_name(), route_json(route), &host);
@@ -226,17 +263,11 @@ impl<'a> Planner<'a> {
         backend(RouteKind::Ingress).create(self, &new, &host)
     }
 
-    /// The Gateway of a new domain's `HTTPRoute`; without one the domain joins or gets an Ingress.
-    /// This is the one place that picks the kind of a new route: to prefer `HTTPRoute`, return a
-    /// default Gateway here.
-    const fn new_route_parent(change: &AddDomainChange) -> Option<&GatewayParent> {
-        change.parent.as_ref()
-    }
-
     /// Refuses `parent` when the Gateways could be read and none of its listeners accepts a
     /// route from the project for `hostname`.
-    fn check_parent(&self, parent: &GatewayParent, hostname: &str) -> Result<(), PlanError> {
+    fn check_parent(&mut self, parent: &GatewayParent, hostname: &str) -> Result<(), PlanError> {
         let Some(gateways) = self.input.cluster.gateways else {
+            self.warn_gateways_unknown();
             return Ok(());
         };
         let shown = format!("{}/{}", parent.namespace, parent.name);
@@ -256,12 +287,8 @@ impl<'a> Planner<'a> {
                 format!("Gateway {shown} does not accept routes from this project."),
             ));
         };
-        if !gateway.serves(parent.section_name.as_deref(), hostname) {
-            return Err(error(
-                ErrorKind::Invalid,
-                "listener_hostname_mismatch",
-                format!("No listener of Gateway {shown} serves {hostname}."),
-            ));
+        if !gateway.serves(parent.section_name.as_deref(), None, hostname) {
+            return Err(listener_mismatch(&shown, hostname));
         }
         Ok(())
     }
@@ -271,64 +298,80 @@ impl<'a> Planner<'a> {
     /// hostname would do the same. A route whose Gateway listeners cannot serve the hostname is
     /// left out, as Gateway API ignores such a hostname.
     fn joinable_http_route(
-        &self,
+        &mut self,
         names: &BTreeSet<String>,
         hostname: &str,
         parent: Option<&GatewayParent>,
     ) -> Option<&'a httproutes::HttpRoute> {
         let namespace = self.input.snapshot.namespace.as_str();
         let server = self.page_server().ok();
-        self.input
-            .http_routes
-            .iter()
-            .filter(|route| {
-                !self.deletes(
-                    "HTTPRoute",
-                    route.metadata.name.as_deref().unwrap_or_default(),
-                ) && route.routes_to(|name| names.contains(name))
-            })
-            .filter(|route| {
-                redirect_rule(route).is_none() && !shows_maintenance(route, server.as_ref())
-            })
-            .filter(|route| {
-                parent.is_none_or(|p| {
-                    route.spec.parent_refs.iter().flatten().any(|r| {
-                        ParentKey::from(r).gateway(namespace)
-                            == Some((p.namespace.as_str(), p.name.as_str()))
-                            && r.section_name == p.section_name
-                    })
-                })
-            })
-            .find(|route| self.listeners_serve(route, hostname))
+        for route in self.input.http_routes {
+            if self.deletes("HTTPRoute", route.route_name())
+                || !route.routes_to(|name| names.contains(name))
+                || redirect_rule(route).is_some()
+                || shows_maintenance(route, server.as_ref())
+            {
+                continue;
+            }
+            if let Some(p) = parent {
+                let matches = route.spec.parent_refs.iter().flatten().any(|r| {
+                    ParentKey::from(r).gateway(namespace)
+                        == Some((p.namespace.as_str(), p.name.as_str()))
+                        && r.section_name == p.section_name
+                        && self.input.cluster.gateways.is_none_or(|gateways| {
+                            gateways.iter().any(|g| {
+                                g.namespace == p.namespace
+                                    && g.name == p.name
+                                    && g.serves(r.section_name.as_deref(), r.port, hostname)
+                            })
+                        })
+                });
+                if matches {
+                    return Some(route);
+                }
+            } else if self.listeners_serve(route, hostname).is_ok() {
+                return Some(route);
+            }
+        }
+        None
     }
 
-    /// Whether a Gateway listener of `route` may serve `hostname`: false only when every Gateway
-    /// parent is known and none of its listeners serves it.
-    fn listeners_serve(&self, route: &httproutes::HttpRoute, hostname: &str) -> bool {
-        let Some(gateways) = self.input.cluster.gateways else {
-            return true;
-        };
-        let namespace = self.input.snapshot.namespace.as_str();
-        let mut parents = route
-            .spec
-            .parent_refs
-            .iter()
-            .flatten()
-            .filter_map(|r| {
-                ParentKey::from(r)
-                    .gateway(namespace)
-                    .map(|g| (g, r.section_name.as_deref()))
-            })
-            .peekable();
-        if parents.peek().is_none() {
-            return true;
+    /// One warning, however many routes were looked at.
+    fn warn_gateways_unknown(&mut self) {
+        if !self.warnings.contains(&Warning::GatewaysUnknown) {
+            self.warnings.push(Warning::GatewaysUnknown);
         }
-        parents.any(|((ns, name), section)| {
-            gateways
-                .iter()
-                .find(|g| g.namespace == ns && g.name == name)
-                .is_none_or(|g| g.serves(section, hostname))
-        })
+    }
+
+    /// Refuse only when the Gateways were read and no listener serves the name.
+    fn listeners_serve(
+        &mut self,
+        route: &httproutes::HttpRoute,
+        hostname: &str,
+    ) -> Result<(), PlanError> {
+        let namespace = self.input.snapshot.namespace.as_str();
+        let mut refused = Vec::new();
+        for parent in route.spec.parent_refs.iter().flatten() {
+            let Some((ns, name)) = ParentKey::from(parent).gateway(namespace) else {
+                continue;
+            };
+            let Some(gateways) = self.input.cluster.gateways else {
+                self.warn_gateways_unknown();
+                return Ok(());
+            };
+            if gateways.iter().any(|g| {
+                g.namespace == ns
+                    && g.name == name
+                    && g.serves(parent.section_name.as_deref(), parent.port, hostname)
+            }) {
+                return Ok(());
+            }
+            refused.push(format!("{ns}/{name}"));
+        }
+        if refused.is_empty() {
+            return Ok(());
+        }
+        Err(listener_mismatch(&refused.join(", "), hostname))
     }
 
     /// Lists `hostname` for HTTPS on Ingress `index`, with the certificate the person chose.
@@ -358,7 +401,6 @@ impl<'a> Planner<'a> {
     /// renewals; the Secret is `<ingress>-tls` while that is free, as a new service's is.
     #[expect(
         clippy::disallowed_methods,
-        clippy::disallowed_types,
         reason = "a plan's working object is a Value edited by JSON Patch"
     )]
     fn https(
@@ -366,7 +408,7 @@ impl<'a> Planner<'a> {
         index: usize,
         ingress: &str,
         hostname: &str,
-    ) -> Result<Vec<Value>, PlanError> {
+    ) -> Result<Vec<PatchOperation>, PlanError> {
         let current = self.current(index);
         let annotations = meta_of(current)?.annotations;
         let named = annotations
@@ -375,6 +417,9 @@ impl<'a> Planner<'a> {
             .cloned();
         let tls = tls_of(current)?;
         let mut operations = Vec::new();
+        if named.is_none() && tls_entry(&tls, hostname).is_some() {
+            return Ok(operations);
+        }
         let unfit = named
             .as_deref()
             .or(self.input.settings.cluster_issuer)
@@ -443,6 +488,13 @@ impl<'a> Planner<'a> {
         &self,
         route: &RouteRef,
     ) -> Result<(Value, ObjectMeta, BTreeSet<String>), PlanError> {
+        let ResourceRef {
+            group, resource, ..
+        } = route.kind.resource();
+        self.refuse_unread(
+            &format!("{resource}.{group}"),
+            &format!("it cannot change {}", route.name),
+        )?;
         let named = |meta: &ObjectMeta| meta.name.as_deref() == Some(route.name.as_str());
         let object = match route.kind {
             RouteKind::Ingress => self
@@ -528,6 +580,9 @@ impl<'a> Planner<'a> {
                 format!("{} does not route {from}.", route.name),
             ));
         }
+        if route.kind == RouteKind::HttpRoute {
+            self.listeners_serve(&crate::json::read(self.current(index))?, &to)?;
+        }
         if tls_changed {
             self.warnings.push(Warning::TlsHostChanged {
                 route: route.name.clone(),
@@ -555,7 +610,15 @@ impl<'a> Planner<'a> {
                 format!("{} does not route {hostname}.", route.name),
             ));
         }
+        let removals_only = self.host_removals.contains(&index)
+            || self
+                .objects
+                .get(index)
+                .is_some_and(|w| w.original.is_some() && w.operations.is_empty() && !w.deleted);
         self.patch(index, operations)?;
+        if removals_only {
+            self.host_removals.insert(index);
+        }
         self.end_maintenance_ingress(route, hostname)
     }
 
@@ -573,7 +636,13 @@ impl<'a> Planner<'a> {
     /// maintenance Ingress it owns.
     fn delete_route(&mut self, route: &RouteRef, hostname: &str) -> Result<(), PlanError> {
         let (_, _, services) = self.route(route)?;
-        self.delete(&route.kind.resource(), &route.name, None)?;
+        let target = route.kind.target(&route.name);
+        let removals = self
+            .objects
+            .iter()
+            .position(|w| w.target == target)
+            .filter(|index| self.host_removals.remove(index));
+        self.delete_object(&route.kind.resource(), &route.name, None, removals)?;
         let behind = self.behind(&services);
         self.impact.extend(behind);
         self.warnings.push(Warning::RouteDeleted {

@@ -113,6 +113,7 @@ mod tests {
             },
             namespaces: vec![
                 serde_json::from_value(json!({"metadata": {"name": "shop",
+                    "creationTimestamp": "2026-01-01T00:00:00Z",
                     "labels": {"zeabur.com/project": "true"}}}))
                 .unwrap(),
             ],
@@ -320,11 +321,64 @@ mod tests {
             assert_eq!(probes(&cluster).await, ["mine"], "{change}");
         }
 
+        let cluster = checked_shop(vec![ingress("web", &hosts)]);
+        let recorded = zeabur_kube::recording::Recording::new(cluster);
+        let app = TestApi::new(&recorded).with_clock(now).router();
+        let path = "/api/v1/projects/shop/plan";
+        let request = json!({"changes": removed});
+        let (status, planned) = send(&app, "POST", path, Some(&request)).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        assert_eq!(planned["objects"].as_array().unwrap().len(), 2, "{planned}");
+        assert_eq!(recorded.tally()["namespace_objects shop"], 1);
+
         // Another route still has the host.
         let cluster = checked_shop(vec![ingress("web", &hosts), ingress("api", &hosts)]);
         let app = TestApi::new(&cluster).with_clock(now).router();
         planned_and_applied(&app, "shop", removed).await;
         assert_eq!(probes(&cluster).await.len(), 2);
+    }
+
+    /// Given a check that does not read, removing its domain fails and names it: its alert would
+    /// fire for ever. A probe a person wrote that does not read is not in the way.
+    #[tokio::test]
+    async fn a_check_that_does_not_read_is_not_left_behind_unsaid() {
+        let request = json!({"changes": [{"op": "removeDomain", "hostname": "shop.example.com",
+            "route": {"kind": "Ingress", "name": "web"}}]});
+        for (odd, expected) in [
+            ("shop.example.com", StatusCode::UNPROCESSABLE_ENTITY),
+            ("mine", StatusCode::OK),
+        ] {
+            let cluster = checked_shop(vec![ingress("web", &["shop.example.com"])]);
+            cluster.update(|s| {
+                let probe = s
+                    .dynamic
+                    .iter_mut()
+                    .find(|o| o.metadata.name.as_deref() == Some(odd))
+                    .unwrap();
+                probe.data["spec"]["targets"] = json!("shop.example.com");
+            });
+            let app = TestApi::new(&cluster).with_clock(now).router();
+            let path = "/api/v1/projects/shop/plan";
+            let (status, answer) = send(&app, "POST", path, Some(&request)).await;
+            assert_eq!(status, expected, "{answer}");
+            assert_eq!(
+                answer["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("\"shop.example.com\" is invalid")),
+                expected != StatusCode::OK,
+                "{answer}"
+            );
+
+            // The request may delete the check itself.
+            let mut both = request.clone();
+            both["changes"].as_array_mut().unwrap().push(
+                json!({"op": "delete", "name": odd, "resource":
+                {"group": "operator.victoriametrics.com", "version": "v1beta1",
+                 "resource": "vmprobes"}}),
+            );
+            let (status, answer) = send(&app, "POST", path, Some(&both)).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
     }
 
     #[tokio::test]

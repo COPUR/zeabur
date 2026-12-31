@@ -5,7 +5,14 @@ import { toast } from "sonner"
 
 import { toProblem, type Problem, type Schemas } from "@/api/client"
 import { useDraft } from "@/components/plan/draft"
-import { afterOf, fallback, next, type After, type Open } from "@/components/plan/shell"
+import {
+  afterOf,
+  fallback,
+  next,
+  type After,
+  type OnApplied,
+  type Open,
+} from "@/components/plan/shell"
 import { PlanDialogPending, PlanStepPending, usePreloadPlan } from "@/components/plan/pending"
 import type { Summary } from "@/components/plan/describe"
 import type { Reviewed } from "@/components/plan/replan"
@@ -47,7 +54,7 @@ export interface PlanAsk {
   via?: Schemas.Via
 }
 
-/** For a plan of objects written as YAML. */
+/** What the page does during an apply. */
 export interface PlanHooks {
   /** Where in the YAML a refusal points, in words. */
   where?: (at: Schemas.ProblemAt) => string
@@ -55,6 +62,16 @@ export interface PlanHooks {
   onConfirmed?: () => void
   /** An apply that did not write everything it was asked to. */
   onFailed?: (problem: Problem) => void
+  /** Show the outcome on the page while it is open. */
+  inline?: {
+    here: () => boolean
+    refused: (problem: Problem) => void
+    applied: (
+      plan: Schemas.PlanResponse,
+      undo: (() => void) | undefined,
+      notify: () => void,
+    ) => void
+  }
 }
 
 /** The plan on screen, and how to show one again: here while mounted, else in the shell's. What
@@ -73,10 +90,11 @@ function useOpenPlan(project: string, after: After) {
     setRefusal(undefined)
     setOpen(next(project, ask, reviewed, follows))
   }
-  const again = (ask: PlanAsk, reviewed?: Reviewed) => {
+  const again = (ask: PlanAsk, reviewed?: Reviewed, initial?: Schemas.PlanResponse) => {
     const follows = open ? afterOf(open) : after
-    if (mounted.current) show(ask, reviewed, follows)
-    else fallback.open(project, ask, reviewed, follows)
+    const options = { ...follows, initial }
+    if (mounted.current) show(ask, reviewed, options)
+    else fallback.open(project, ask, reviewed, options)
   }
   return { open, setOpen, refusal, setRefusal, show, again }
 }
@@ -84,7 +102,7 @@ function useOpenPlan(project: string, after: After) {
 /** Inside a service's Configure page, an edit waits in its draft instead; `direct` plans at once. */
 export function usePlanner(
   project: string,
-  onApplied?: () => void,
+  onApplied?: OnApplied,
   direct = false,
   hooks: PlanHooks = {},
 ) {
@@ -108,7 +126,7 @@ export function usePlanner(
         open={open}
         onClose={() => setOpen(null)}
         reopen={again}
-        onRefused={setRefusal}
+        onRefused={open.hooks?.inline?.refused ?? setRefusal}
       />
     </Suspense>
   ) : null
@@ -123,7 +141,7 @@ export const toastRefusal = (t: Translate, locale: Locale) => (error: unknown) =
 }
 
 /** Plans the changes a draft endpoint builds. A refused draft shows as a toast. */
-export function useDraftPlanner(project: string, onApplied?: () => void) {
+export function useDraftPlanner(project: string, onApplied?: OnApplied) {
   const t = useT()
   const { locale } = useI18n()
   const planner = usePlanner(project, onApplied)
@@ -140,7 +158,7 @@ export function useDraftPlanner(project: string, onApplied?: () => void) {
 export function usePlanStep(
   project: string,
   onDone: () => void,
-  onApplied?: () => void,
+  onApplied?: OnApplied,
   onFailed?: () => void,
 ) {
   const { open, setOpen, refusal, setRefusal, show, again } = useOpenPlan(project, {

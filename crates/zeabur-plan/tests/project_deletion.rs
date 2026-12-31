@@ -13,9 +13,11 @@
 mod tests {
     use std::collections::BTreeMap;
 
+    use json_patch::PatchOperation;
     use serde_json::{Value, json};
     use zeabur_graph::Snapshot;
     use zeabur_model::{Tool, WorkloadKind, WorkloadRef};
+    use zeabur_plan::json::{replace, test};
     use zeabur_plan::{
         BackupDeletion, BackupFate, BackupKind, BackupStore, Change, DeletionInput, HeldBy,
         ObjectName, Plan, PlanError, PlanRequest, ProjectBackup, ProjectDeletion, ProjectObject,
@@ -95,7 +97,7 @@ mod tests {
         let reclaim = BTreeMap::from([("pv-cache".to_owned(), "Retain".to_owned())]);
         plan(
             zeabur_plan::Input {
-                reads: zeabur_plan::Reads {
+                reads: &zeabur_plan::Reads {
                     namespace: Some(namespace),
                     deletion: Some(deletion),
                     reclaim_policies: &reclaim,
@@ -416,7 +418,7 @@ mod tests {
         let ns = shop();
         let error = plan(
             zeabur_plan::Input {
-                reads: zeabur_plan::Reads {
+                reads: &zeabur_plan::Reads {
                     namespace: Some(&ns),
                     deletion: Some(&input),
                     ..zeabur_plan::Reads::default()
@@ -466,7 +468,7 @@ mod tests {
         };
         plan(
             zeabur_plan::Input {
-                reads: zeabur_plan::Reads {
+                reads: &zeabur_plan::Reads {
                     namespace: Some(namespace),
                     deletion: Some(&input),
                     ..zeabur_plan::Reads::default()
@@ -503,10 +505,9 @@ mod tests {
                 &Write::Patch {
                     uid: "db-uid".to_owned(),
                     operations: vec![
-                        json!({"op": "test", "path": "/metadata/generation", "value": 2}),
-                        json!({"op": "test", "path": "/metadata/finalizers",
-                            "value": ["cnpg.io/cleanup"]}),
-                        json!({"op": "replace", "path": "/metadata/finalizers", "value": []}),
+                        test("/metadata/generation", json!(2)),
+                        test("/metadata/finalizers", json!(["cnpg.io/cleanup"])),
+                        replace("/metadata/finalizers", json!([])),
                     ]
                 }
             )]
@@ -587,10 +588,12 @@ mod tests {
             .objects
             .iter()
             .filter_map(|o| match &o.write {
-                Write::Patch { operations, .. } => operations
-                    .iter()
-                    .find(|op| op["op"] == "test" && op["path"] == "/metadata/finalizers")
-                    .map(|op| op["value"].clone()),
+                Write::Patch { operations, .. } => operations.iter().find_map(|op| {
+                    let PatchOperation::Test(op) = op else {
+                        return None;
+                    };
+                    (op.path == *"/metadata/finalizers").then(|| op.value.clone())
+                }),
                 Write::Create { .. }
                 | Write::MergePatch { .. }
                 | Write::Apply { .. }

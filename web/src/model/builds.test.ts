@@ -8,11 +8,11 @@ import {
   durationOf,
   focusPhase,
   foldCached,
-  notReadyMessage,
   sourceTrouble,
+  uploadBlocked,
   phaseWeights,
+  planStop,
   reasonKey,
-  repositoryOf,
   runsLatest,
   shortSha,
   stepKind,
@@ -46,29 +46,19 @@ const service = (images: string[]) =>
     containers: images.map((image, i) => container({ name: `c${i}`, image })),
   })
 
-describe("repositoryOf", () => {
-  test("drops the tag and digest but keeps a registry's port", () => {
-    expect(repositoryOf(`zot.zot.svc:5000/shop/web:main-1@${digest("a")}`)).toBe(
-      "zot.zot.svc:5000/shop/web",
-    )
-    expect(repositoryOf("localhost:5000/web")).toBe("localhost:5000/web")
-  })
-
-  test("spells out Docker Hub", () => {
-    expect(repositoryOf("nginx:1.27")).toBe("docker.io/library/nginx")
-    expect(repositoryOf("acme/web")).toBe("docker.io/acme/web")
-    expect(repositoryOf("index.docker.io/acme/web:1")).toBe("docker.io/acme/web")
-    expect(repositoryOf("Docker.io/library/nginx")).toBe("docker.io/library/nginx")
-  })
-})
-
 describe("builtContainers", () => {
-  test("matches containers whose image is in a Build's repository, whatever the tag", () => {
-    const found = builtContainers(
-      service(["zot.zot.svc:5000/shop/web:main-1-aaaaaaa", "redis:7"]),
-      [build()],
-    )
-    expect(found.map((b) => b.container)).toEqual(["c0"])
+  test("only a resolved container gets options and runs", () => {
+    const web = service(["acme/web:1", "acme/web:1"])
+    const candidates = ["main", "dev"]
+    web.buildSources = {
+      c0: { candidates, build: "dev", reason: "choice" },
+      c1: { candidates, build: null, reason: null },
+    }
+    const builds = candidates.map((name) => build({ name, repository: "acme/web" }))
+    expect(builtContainers(web, builds).map((b) => [b.container, b.build.name])).toEqual([
+      ["c0", "dev"],
+    ])
+    expect(builtContainers(web, builds.slice(0, 1))).toEqual([])
   })
 
   test("a Build with no repository yet matches nothing", () => {
@@ -105,18 +95,7 @@ describe("shortSha", () => {
   })
 })
 
-describe("notReadyMessage", () => {
-  test("only a Ready condition that is False speaks", () => {
-    const said = (status: string) => [{ type: "Ready", status, message: "pushing failed" }]
-    expect(notReadyMessage(build({ conditions: said("False") }))).toBe("pushing failed")
-    expect(notReadyMessage(build({ conditions: said("True") }))).toBeUndefined()
-    expect(notReadyMessage(build({ conditions: [] }))).toBeUndefined()
-  })
-})
-
 describe("sourceTrouble", () => {
-  const waits = [{ type: "Ready", status: "False" as const, message: "waiting" }]
-
   test("a refused key is said even when the Build names no problem", () => {
     const refused = build({ rejectedCredentials: "deployKey" })
     expect(sourceTrouble(refused)).toMatchObject({ as: "sourceFailed", refused: "deployKey" })
@@ -126,11 +105,21 @@ describe("sourceTrouble", () => {
     expect(sourceTrouble(build({ rejectedCredentials: null, conditions: [] }))).toBeUndefined()
   })
 
-  test("a Build that is not ready says why, unless its run says it", () => {
-    expect(sourceTrouble(build({ conditions: waits }))?.as).toBe("notReady")
+  test("the raw condition cannot override the server's verdict", () => {
+    const conditions = [{ type: "Ready", status: "False" as const, message: "previous failure" }]
+    expect(sourceTrouble(build({ conditions }))).toBeUndefined()
     expect(
-      sourceTrouble(build({ conditions: waits }), buildRun({ phase: "Failed" })),
-    ).toBeUndefined()
+      sourceTrouble(
+        build({ problem: { condition: "Ready", lasting: true, message: "current failure" } }),
+      ),
+    ).toMatchObject({ as: "notReady", message: "current failure" })
+  })
+
+  test("a project without build permission says so, also before the first upload", () => {
+    const problem = { condition: "SourceReady", lasting: true, reason: "NamespaceNotAllowed" }
+    expect(sourceTrouble(build({ problem }))?.as).toBe("notAllowed")
+    expect(uploadBlocked(build({ problem, awaitingUpload: true }))).toBe(true)
+    expect(uploadBlocked(build({ awaitingUpload: true }))).toBe(false)
   })
 
   test("a missing builder is not the source's fault", () => {
@@ -141,6 +130,8 @@ describe("sourceTrouble", () => {
 
 describe("reasonKey", () => {
   test("a reason the builder reports gets its own sentence", () => {
+    expect(reasonKey("NamespaceNotAllowed")).toBe("builds.reason.NamespaceNotAllowed")
+    expect(reasonKey("InfraError")).toBe("builds.reason.InfraError")
     expect(reasonKey("PlanFailed")).toBe("builds.reason.PlanFailed")
     expect(reasonKey("BuildkitdNotStarted")).toBe("builds.reason.BuildkitdNotStarted")
   })
@@ -149,6 +140,12 @@ describe("reasonKey", () => {
     expect(reasonKey("SomethingNew")).toBe("builds.reason.other")
     expect(reasonKey(undefined)).toBe("builds.reason.other")
   })
+})
+
+test("a plan that stopped for a reason Zeabur does not know has no reason of its own", () => {
+  expect(planStop({ stopped: "ModelFailed" })).toBe("ModelFailed")
+  expect(planStop({ stopped: "SomethingNew" })).toBeUndefined()
+  expect(planStop({ dockerfile: "agent" })).toBeUndefined()
 })
 
 test("the build switch is on only when Keel takes every new build", () => {

@@ -295,6 +295,26 @@ mod tests {
         );
     }
 
+    /// A mounted claim is that claim alone, and a claim template is its replicas' claims alone.
+    #[tokio::test]
+    async fn claims_with_similar_names_stay_separate_disks() {
+        let cluster = shop(&["data", "data-db-0", "shared", "shared-web-0"]);
+        add(&cluster, stateful_set("db", "postgres:18", None));
+        let mut web = stateful_set("web", "nginx", None);
+        web["spec"]["volumeClaimTemplates"] = json!([]);
+        web["spec"]["template"] = template("shared");
+        add(&cluster, web);
+        assert_eq!(
+            uses(&answer(&cluster).await),
+            found(&[
+                ("shop", "data-db-0", "service"),
+                ("shop", "shared", "service"),
+                ("shop", "data", "other"),
+                ("shop", "shared-web-0", "other"),
+            ])
+        );
+    }
+
     #[tokio::test]
     async fn a_disk_without_a_service_says_whether_an_unfinished_pod_mounts_it() {
         let cluster = shop(&["data"]);
@@ -313,6 +333,31 @@ mod tests {
 
         cluster.update(|s| s.objects.get_mut("shop").unwrap().pods = vec![pod("Succeeded")]);
         assert_eq!(mounted(&answer(&cluster).await, 0), false);
+    }
+
+    #[tokio::test]
+    async fn a_disk_says_since_when_no_pod_uses_it_until_one_mounts_it() {
+        let cluster = shop(&["old"]);
+        let mut unused = claim_of("shop", "unused");
+        unused["status"]["conditions"] = json!([{"type": "Unused", "status": "True",
+            "reason": "NoPodsUsingPVC", "lastTransitionTime": "2026-12-03T08:00:00Z"}]);
+        add(&cluster, unused);
+        let since = |answer: &Value| -> Vec<Value> {
+            let disks = rows(answer).iter();
+            disks
+                .map(|row| row["storage"][0]["unusedSince"].clone())
+                .collect()
+        };
+        let read = answer(&cluster).await;
+        assert_eq!(since(&read), [Value::Null, json!("2026-12-03T08:00:00Z")]);
+
+        let mut shell = template("unused");
+        shell["apiVersion"] = json!("v1");
+        shell["kind"] = json!("Pod");
+        shell["metadata"] = json!({"name": "shell", "namespace": "shop"});
+        shell["status"] = json!({"phase": "Running"});
+        add(&cluster, shell);
+        assert_eq!(since(&answer(&cluster).await), [Value::Null, Value::Null]);
     }
 
     #[tokio::test]

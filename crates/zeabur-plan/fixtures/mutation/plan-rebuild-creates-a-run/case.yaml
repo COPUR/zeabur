@@ -1,0 +1,7 @@
+description: "Building again creates a BuildRun of the Build, named after the plan's time; the Build stays as it is."
+operation: mutation.plan
+params:
+  now: '2026-10-23T08:00:00Z'
+  request:
+    changes:
+      - {op: rebuild, build: web}

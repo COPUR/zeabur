@@ -40,10 +40,11 @@
 //!   makes it the owner of its claims and deletes them: they are listed with what goes with it.
 //! - **A `Cluster` (CloudNativePG) and a `MySQLCluster`** own their claims [cnpg-claims]
 //!   [moco-claims], so the garbage collector deletes them.
-//! - **Which claims are its own** comes from the StatefulSets that the database or the store owns:
-//!   the claims that their claim templates make for a replica or a pod they have. A claim that only
-//!   has a name such a StatefulSet would give, from an older database or from before it was scaled
-//!   down, stays unless the person chooses it (`with`). Any other claim that a pod mounts stays.
+//! - **Which claims are its own** comes from the StatefulSets that go with the database or the
+//!   store, also the one of a `MariaDB`'s `MaxScale`: the claims that their claim templates make
+//!   for a replica or a pod they have. A claim that only has a name such a StatefulSet would give,
+//!   from an older database or from before it was scaled down, stays unless the person chooses it
+//!   (`with`). Any other claim that a pod mounts stays.
 //! - **A ConfigMap, Secret or claim in use**: the plan names the workloads that still read or mount
 //!   it, whose new pods will not start without it; a claim a pod uses stays until no pod does
 //!   [k8s-in-use].
@@ -51,7 +52,9 @@
 //!   the person chose (`with`; by default all but its claims): its Kubernetes Services, routes,
 //!   ConfigMaps, Secrets, claims and egress limit, each deleted the same way after it (the `owned`
 //!   module). The workload is not counted among the users of what goes with it.
-//! - **An Ingress** takes the Certificates cert-manager made for it, and their Secrets.
+//! - **An Ingress** takes the Certificates that cert-manager made for it and so owns
+//!   [cert-manager-shim], and their Secrets where cert-manager runs with
+//!   `--enable-certificate-owner-ref`. A Certificate that a person made stays.
 //! - **A NetworkPolicy**'s effect on reachability (which services are no longer isolated, which
 //!   connections open) is added by the API, which composes the network-policy module.
 //!
@@ -67,11 +70,12 @@
 //! [mdbc-claims]: https://github.com/mongodb/mongodb-kubernetes/blob/1.16.0/mongodb-community-operator/controllers/construct/mongodbstatefulset.go
 //! [k8s-retention]: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention
 //! [cnpg-claims]: https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.30.1/pkg/reconciler/persistentvolumeclaim/build.go
+//! [cert-manager-shim]: https://github.com/cert-manager/cert-manager/blob/v1.19.2/pkg/controller/certificate-shim/sync.go
 //! [moco-claims]: https://github.com/cybozu-go/moco/blob/v0.37.0/controllers/mysqlcluster_controller.go
 
 use std::collections::BTreeSet;
 
-use k8s_openapi::api::apps::v1::StatefulSet;
+use k8s_openapi::api::apps::v1::{StatefulSet, StatefulSetSpec};
 use k8s_openapi::api::core::v1::{Pod, Volume};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde::Deserialize;
@@ -80,8 +84,11 @@ use serde::Deserialize;
     reason = "a plan's working object is a Value edited by JSON Patch"
 )]
 use serde_json::Value;
-use zeabur_graph::{ObjectKey, OwnerGraph, Snapshot, created_by_claim_template};
+use zeabur_graph::{
+    ObjectKey, OwnerGraph, OwnerObject, Snapshot, Workload, created_by_claim_template, is_ordinal,
+};
 use zeabur_model::adapters::provenance::{Tool, detect_tool};
+use zeabur_model::kernel::names::LABEL_DATABASE;
 use zeabur_model::{
     GATEWAY_GROUP, LocalObjectRef, Message, RelationKind, WorkloadKind, WorkloadRef,
 };
@@ -139,12 +146,11 @@ fn named_for_mongodb(cluster: &Value, snapshot: &Snapshot) -> Result<Vec<String>
     if cluster.spec.sharding.enabled {
         replsets.push("cfg");
     }
-    let ordinal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let of_member = |rest: &str| {
-        ordinal(rest)
+        is_ordinal(rest)
             || ["nv-", "hidden-"]
                 .iter()
-                .any(|p| rest.strip_prefix(p).is_some_and(ordinal))
+                .any(|p| rest.strip_prefix(p).is_some_and(is_ordinal))
     };
     Ok(snapshot
         .persistent_volume_claims
@@ -176,6 +182,13 @@ struct MongoSpec {
     replsets: Vec<MongoReplset>,
     #[serde(default)]
     sharding: MongoSharding,
+    #[serde(default)]
+    secrets: MongoSecrets,
+}
+
+#[derive(Default, Deserialize)]
+struct MongoSecrets {
+    users: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -201,7 +214,6 @@ struct MongoSharding {
 fn named_for_seaweed(store: &Value, snapshot: &Snapshot) -> Result<Vec<String>, ReadError> {
     let name = meta_of(store)?.name.unwrap_or_default();
     let name = name.as_str();
-    let ordinal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let volume = format!("-{name}-volume-");
     let parts = [
         format!("{name}-master-{name}-master-"),
@@ -215,12 +227,12 @@ fn named_for_seaweed(store: &Value, snapshot: &Snapshot) -> Result<Vec<String>, 
         .filter(|claim| {
             let disk = claim.strip_prefix("mount").and_then(|rest| {
                 let (d, rest) = rest.split_once(&volume)?;
-                (ordinal(d) && ordinal(rest)).then_some(())
+                (is_ordinal(d) && is_ordinal(rest)).then_some(())
             });
             disk.is_some()
                 || parts
                     .iter()
-                    .any(|p| claim.strip_prefix(p.as_str()).is_some_and(ordinal))
+                    .any(|p| claim.strip_prefix(p.as_str()).is_some_and(is_ordinal))
         })
         .collect())
 }
@@ -281,11 +293,8 @@ fn uses_claim(set: &StatefulSet, pods: &[Pod], claim: &str) -> bool {
     let Some(spec) = &set.spec else {
         return false;
     };
-    let first = spec.ordinals.as_ref().and_then(|o| o.start).unwrap_or(0);
-    // `replicas` is 1 when it is absent.
-    let ordinals = first..first.saturating_add(spec.replicas.unwrap_or(1));
     let ordinal = claim.rsplit('-').next().and_then(|n| n.parse().ok());
-    let of_replica = ordinal.is_some_and(|n: i32| ordinals.contains(&n));
+    let of_replica = ordinal.is_some_and(|n: i32| ordinals(spec).contains(&n));
     let uid = set.metadata.uid.as_deref();
     let mounted = || {
         pods.iter()
@@ -297,6 +306,42 @@ fn uses_claim(set: &StatefulSet, pods: &[Pod], claim: &str) -> bool {
     of_template(set, claim) && (of_replica || mounted())
 }
 
+/// The claims that the pod template of `workload` mounts and those that the claim templates of a
+/// StatefulSet make for its replicas, without those that Kubernetes deletes with it.
+fn claims_of(workload: Workload<'_>) -> Vec<String> {
+    let volumes = workload
+        .pod_template()
+        .and_then(|t| t.spec.as_ref())
+        .into_iter()
+        .flat_map(|s| s.volumes.iter().flatten());
+    let mut out: Vec<String> = volumes
+        .filter_map(|v| Some(v.persistent_volume_claim.as_ref()?.claim_name.clone()))
+        .collect();
+    let Workload::StatefulSet(set) = workload else {
+        return out;
+    };
+    let Some(spec) = &set.spec else {
+        return out;
+    };
+    let retention = spec.persistent_volume_claim_retention_policy.as_ref();
+    if retention.and_then(|r| r.when_deleted.as_deref()) == Some("Delete") {
+        return out;
+    }
+    let set_name = set.metadata.name.as_deref().unwrap_or_default();
+    for template in spec.volume_claim_templates.iter().flatten() {
+        let template = template.metadata.name.as_deref().unwrap_or_default();
+        out.extend(ordinals(spec).map(|n| format!("{template}-{set_name}-{n}")));
+    }
+    out
+}
+
+/// The ordinals of the replicas of a StatefulSet.
+fn ordinals(spec: &StatefulSetSpec) -> std::ops::Range<i32> {
+    let first = spec.ordinals.as_ref().and_then(|o| o.start).unwrap_or(0);
+    // `replicas` is 1 when it is absent.
+    first..first.saturating_add(spec.replicas.unwrap_or(1))
+}
+
 /// Whether deleting a `resource` leaves data claims that the plan has to delete itself.
 fn has_data_claims(resource: &ResourceRef) -> bool {
     matches!(
@@ -305,8 +350,20 @@ fn has_data_claims(resource: &ResourceRef) -> bool {
     ) || !claim_templates(resource).is_empty()
 }
 
+/// The owner references of `snapshot`'s objects and of their `owners` of other kinds.
+fn owner_graph(snapshot: &Snapshot, owners: &[OwnerObject]) -> OwnerGraph {
+    let mut graph = OwnerGraph::new(snapshot);
+    for owner in owners {
+        graph.insert_object(&owner.api_version, &owner.kind, &owner.metadata);
+    }
+    graph
+}
+
 /// The data claims of `object`, a `resource` that is deleted. A claim that the garbage collector
 /// deletes with it is not among them.
+///
+/// `owners` are those the StatefulSets name: the one of a `MariaDB`'s `MaxScale` is owned through
+/// the `MaxScale`.
 ///
 /// # Errors
 ///
@@ -319,6 +376,7 @@ pub fn data_claims(
     resource: &ResourceRef,
     object: &Value,
     snapshot: &Snapshot,
+    owners: &[OwnerObject],
 ) -> Result<DataClaims, ReadError> {
     if !has_data_claims(resource) {
         return Ok(DataClaims::default());
@@ -334,17 +392,16 @@ pub fn data_claims(
         ),
     };
     let kind = read_at::<String>(object, "/kind")?.unwrap_or_default();
-    let graph = OwnerGraph::new(snapshot);
-    let collected = graph.deleted_with(&ObjectKey::of_meta(&resource.api_version(), &kind, &meta));
+    let graph = owner_graph(snapshot, owners);
+    let gone = graph.deleted_with(&ObjectKey::of_meta(&resource.api_version(), &kind, &meta));
     let collected = |claim: &str| {
-        collected
-            .iter()
+        gone.iter()
             .any(|key| key.kind == "PersistentVolumeClaim" && key.name == claim)
     };
     let sets: Vec<&StatefulSet> = snapshot
         .stateful_sets
         .iter()
-        .filter(|set| made_for(&set.metadata, meta.uid.as_deref(), None))
+        .filter(|set| gone.contains(&&ObjectKey::of(*set)))
         .collect();
     let (made, others): (Vec<String>, Vec<String>) = snapshot
         .persistent_volume_claims
@@ -369,6 +426,49 @@ fn operator_deletes_claims(meta: &ObjectMeta) -> bool {
         .iter()
         .flatten()
         .any(|f| f == MONGODB_CLAIMS_FINALIZER)
+}
+
+/// What the Percona operator deletes with the MongoDB `cluster` whose claims finalizer is set: the
+/// claims with the labels of the cluster, whatever their name, and the Secrets of its users and
+/// keys [psmdb-finalizer-code]. A Secret that Zeabur made for it is listed with those.
+///
+/// [psmdb-finalizer-code]: https://github.com/percona/percona-server-mongodb-operator/blob/v1.24.0/pkg/controller/perconaservermongodb/finalizers.go
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+fn deleted_by_percona(snapshot: &Snapshot, cluster: &Value) -> Result<Vec<ObjectName>, ReadError> {
+    let cluster: MongoCluster = read(cluster)?;
+    let name = cluster.metadata.name.unwrap_or_default();
+    let labels = [
+        ("app.kubernetes.io/name", "percona-server-mongodb"),
+        ("app.kubernetes.io/part-of", "percona-server-mongodb"),
+        (
+            "app.kubernetes.io/managed-by",
+            "percona-server-mongodb-operator",
+        ),
+        ("app.kubernetes.io/instance", name.as_str()),
+    ];
+    let of_cluster = |meta: &ObjectMeta| labels.iter().all(|l| made_for(meta, None, Some(*l)));
+    let claims = snapshot
+        .persistent_volume_claims
+        .iter()
+        .filter(|c| of_cluster(&c.metadata))
+        .filter_map(|c| c.metadata.name.as_deref())
+        .map(|claim| ObjectName::of("PersistentVolumeClaim", claim));
+    let secrets = [
+        cluster.spec.secrets.users.unwrap_or_default(),
+        format!("internal-{name}"),
+        format!("internal-{name}-users"),
+        format!("{name}-mongodb-encryption-key"),
+    ];
+    let secrets = secrets
+        .iter()
+        .filter_map(|secret| snapshot.secret(secret))
+        .filter(|s| !made_for(&s.metadata, None, Some((LABEL_DATABASE, &name))))
+        .filter_map(|s| s.metadata.name.as_deref())
+        .map(|secret| ObjectName::of("Secret", secret));
+    Ok(claims.chain(secrets).collect())
 }
 
 impl Planner<'_> {
@@ -397,17 +497,21 @@ impl Planner<'_> {
         })
     }
 
-    #[expect(clippy::too_many_lines, reason = "one change kind, read top to bottom")]
-    #[expect(
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "a plan's working object is a Value edited by JSON Patch"
-    )]
     pub(crate) fn delete(
         &mut self,
         resource: &ResourceRef,
         name: &str,
         expected: Option<&str>,
+    ) -> Result<(), PlanError> {
+        self.delete_object(resource, name, expected, None)
+    }
+
+    pub(crate) fn delete_object(
+        &mut self,
+        resource: &ResourceRef,
+        name: &str,
+        expected: Option<&str>,
+        replaced_patch: Option<usize>,
     ) -> Result<(), PlanError> {
         if let Some(reason) = refused(resource) {
             return Err(error(
@@ -416,23 +520,18 @@ impl Planner<'_> {
                 format!("{} cannot be deleted here ({reason}).", resource.resource),
             ));
         }
-        let object = self.deletable_object(resource, name)?;
-        let data_claims = data_claims(resource, &object, self.input.snapshot)?;
-        let meta: ObjectMeta = object
-            .get("metadata")
-            .cloned()
-            .and_then(|m| serde_json::from_value(m).ok())
-            .unwrap_or_default();
-        let kind = object
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let api_version = object
-            .get("apiVersion")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let object = match replaced_patch.and_then(|i| self.objects.get(i)?.original.clone()) {
+            Some(original) => original,
+            None => self.deletable_object(resource, name)?,
+        };
+        let data_claims = data_claims(
+            resource,
+            &object,
+            self.input.snapshot,
+            self.input.reads.owners,
+        )?;
+        let meta = meta_of(&object)?;
+        let kind = read_at::<String>(&object, "/kind")?.unwrap_or_default();
         if kind == "Service" {
             self.refuse_unreadable_routes("whether it sends to this Service")?;
         }
@@ -471,7 +570,27 @@ impl Planner<'_> {
                 format!("{kind} {name} changed after version {expected}; review it again."),
             ));
         }
-        let controller = zeabur_graph::controller_of(&meta);
+        self.check_owner(&meta, &kind, name)?;
+        let existing = self.objects.iter().position(|w| w.target == target);
+        if existing != replaced_patch {
+            return Err(deleted_and_changed(&kind, name));
+        }
+        let deletion = Working {
+            target,
+            original: Some(object.clone()),
+            current: object.clone(),
+            operations: Vec::new(),
+            deleted: true,
+        };
+        match existing.and_then(|index| self.objects.get_mut(index)) {
+            Some(working) => *working = deletion,
+            None => self.objects.push(deletion),
+        }
+        self.deletion_effects(ObjectName::of(&kind, name), &object, &meta, &data_claims)
+    }
+
+    fn check_owner(&mut self, meta: &ObjectMeta, kind: &str, name: &str) -> Result<(), PlanError> {
+        let controller = zeabur_graph::controller_of(meta);
         match controller {
             Some(owner) if kind == "Pod" => self.warnings.push(Warning::PodReplaced {
                 pod: name.to_owned(),
@@ -493,32 +612,31 @@ impl Planner<'_> {
                     ),
                 ));
             }
-            None => refuse_managed_deletion(&meta, &kind, name)?,
+            None => refuse_managed_deletion(meta, kind, name)?,
         }
-        if self.objects.iter().any(|w| w.target == target) {
-            return Err(deleted_and_changed(&kind, name));
-        }
-        self.objects.push(Working {
-            target,
-            original: Some(object.clone()),
-            current: object,
-            operations: Vec::new(),
-            deleted: true,
-        });
-        let this = ObjectName {
-            kind: kind.clone(),
-            name: name.to_owned(),
-        };
-        let mut dependents = self.dependents(&this, &api_version, &meta);
-        let operator_deletes_claims = operator_deletes_claims(&meta);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    fn deletion_effects(
+        &mut self,
+        this: ObjectName,
+        root: &Value,
+        meta: &ObjectMeta,
+        data_claims: &DataClaims,
+    ) -> Result<(), PlanError> {
+        let api_version = read_at::<String>(root, "/apiVersion")?.unwrap_or_default();
+        let kind = this.kind.as_str();
+        let name = &this.name;
+        let mut dependents = self.dependents(&this, &api_version, meta);
+        let operator_deletes_claims = operator_deletes_claims(meta);
         if operator_deletes_claims {
-            for claim in data_claims.made.iter().chain(&data_claims.named) {
-                let claim = ObjectName {
-                    kind: "PersistentVolumeClaim".to_owned(),
-                    name: claim.clone(),
-                };
-                if !dependents.contains(&claim) {
-                    dependents.push(claim);
+            for object in deleted_by_percona(self.input.snapshot, root)? {
+                if !dependents.contains(&object) {
+                    dependents.push(object);
                 }
             }
         }
@@ -528,7 +646,7 @@ impl Planner<'_> {
                 dependents,
             });
         }
-        if let Some(workload) = WorkloadKind::parse(&kind) {
+        if let Some(workload) = WorkloadKind::parse(kind) {
             self.impact.insert(WorkloadRef {
                 kind: workload,
                 name: name.to_owned(),
@@ -582,11 +700,59 @@ impl Planner<'_> {
         }
         self.delete(resource, name, expected)?;
         self.offer_data_claims(resource, name, with)?;
+        // Any other database owns its claims, so they go with it.
+        if (owned && workload.is_some()) || has_data_claims(resource) {
+            self.name_unlisted_claims(resource, name)?;
+        }
         match workload {
             Some(workload) if owned => self.delete_owned(&workload, with),
             None if owned => self.delete_made(resource, name),
             _ => Ok(()),
         }
+    }
+
+    /// Names the claims that stay after `name`, a `resource`, because the person may not list
+    /// claims: those the pod templates that go with it mount.
+    fn name_unlisted_claims(
+        &mut self,
+        resource: &ResourceRef,
+        name: &str,
+    ) -> Result<(), PlanError> {
+        let claims = persistent_volume_claims().resource;
+        if !self
+            .input
+            .reads
+            .unreadable
+            .iter()
+            .any(|u| u.resource() == claims)
+        {
+            return Ok(());
+        }
+        let object = self.deletable_object(resource, name)?;
+        let meta = meta_of(&object)?;
+        if operator_deletes_claims(&meta) {
+            return Ok(());
+        }
+        let target = ObjectName {
+            kind: read_at::<String>(&object, "/kind")?.unwrap_or_default(),
+            name: name.to_owned(),
+        };
+        let graph = owner_graph(self.input.snapshot, self.input.reads.owners);
+        let key = ObjectKey::of_meta(&resource.api_version(), &target.kind, &meta);
+        let mut goes = graph.deleted_with(&key);
+        goes.push(&key);
+        let mounted: BTreeSet<String> = zeabur_graph::workloads(self.input.snapshot)
+            .into_iter()
+            .filter(|workload| goes.contains(&&workload.key()))
+            .flat_map(claims_of)
+            .collect();
+        if !mounted.is_empty() {
+            self.warnings.push(Warning::ClaimsUnlisted {
+                target,
+                claims: mounted.into_iter().collect(),
+            });
+        }
+        Ok(())
     }
 
     /// Deletes, after root `name`, the claims that only have the name of its data claims and that
@@ -605,11 +771,16 @@ impl Planner<'_> {
             return Ok(());
         }
         let claims = Owned {
-            offered: data_claims(resource, &object, self.input.snapshot)?
-                .named
-                .into_iter()
-                .map(|claim| (persistent_volume_claims(), claim))
-                .collect(),
+            offered: data_claims(
+                resource,
+                &object,
+                self.input.snapshot,
+                self.input.reads.owners,
+            )?
+            .named
+            .into_iter()
+            .map(|claim| (persistent_volume_claims(), claim))
+            .collect(),
             ..Owned::default()
         };
         let (chosen, stays) = claims.choose(with);
@@ -648,6 +819,9 @@ impl Planner<'_> {
             workload,
         );
         crate::ip_limits::offer_policy(self, name, &mut owned)?;
+        if self.input.reads.builds_refused && !self.warnings.contains(&Warning::BuildsUnknown) {
+            self.warnings.push(Warning::BuildsUnknown);
+        }
         self.offer_builds(workload, &mut owned)?;
         let (chosen, stays) = owned.choose(with);
         let at = self.warnings.len();
@@ -757,15 +931,19 @@ impl Planner<'_> {
         else {
             return Ok(true);
         };
-        Ok(
-            list_at::<Volume>(&working.current, "/spec/template/spec/volumes")?
-                .iter()
-                .any(|v| {
-                    v.persistent_volume_claim
-                        .as_ref()
-                        .is_some_and(|c| c.claim_name == target.name)
-                }),
-        )
+        Ok(list_at::<Volume>(
+            &working.current,
+            &format!(
+                "{}/spec/volumes",
+                crate::json::pointer(workload.kind.pod_template_path())
+            ),
+        )?
+        .iter()
+        .any(|v| {
+            v.persistent_volume_claim
+                .as_ref()
+                .is_some_and(|c| c.claim_name == target.name)
+        }))
     }
 
     fn claim_data_warning(&mut self, claim: &ObjectName) -> Result<(), PlanError> {
@@ -920,7 +1098,7 @@ impl Planner<'_> {
         meta: &ObjectMeta,
     ) -> Vec<ObjectName> {
         let snapshot = self.input.snapshot;
-        let mut graph = OwnerGraph::new(snapshot);
+        let mut graph = owner_graph(snapshot, self.input.reads.owners);
         for set in &snapshot.replica_sets {
             graph.insert_object("apps/v1", "ReplicaSet", set);
         }
@@ -929,15 +1107,11 @@ impl Planner<'_> {
             graph.insert_object(&route_api_version, "HTTPRoute", &route.metadata);
         }
         let key = ObjectKey::of_meta(api_version, &target.kind, meta);
-        let mut out: Vec<ObjectName> = graph
+        graph
             .deleted_with(&key)
             .into_iter()
             .map(|key| ObjectName::of(&key.kind, &key.name))
-            .collect();
-        if target.kind == "Ingress" {
-            out.extend(certificates_of(snapshot, &target.name));
-        }
-        out
+            .collect()
     }
 
     /// The workloads that read ConfigMap or Secret `target` (into variables or as files) or
@@ -970,41 +1144,6 @@ impl Planner<'_> {
             .collect();
         used.into_iter().cloned().collect()
     }
-}
-
-/// The Certificates cert-manager made for Ingress `name` and their Secrets: a Certificate is
-/// named after the Secret the Ingress lists and owned by the Ingress, and the Secret is owned
-/// by its Certificate when cert-manager runs with `--enable-certificate-owner-ref`, as the
-/// catalog installs it [cert-manager-ingress].
-///
-/// [cert-manager-ingress]: https://cert-manager.io/docs/usage/ingress/
-fn certificates_of(snapshot: &Snapshot, name: &str) -> Vec<ObjectName> {
-    let listed = snapshot
-        .ingresses
-        .iter()
-        .filter(|i| i.metadata.name.as_deref() == Some(name))
-        .flat_map(|i| i.spec.iter().flat_map(|s| s.tls.iter().flatten()))
-        .filter_map(|t| t.secret_name.as_deref());
-    let mut out = Vec::new();
-    for secret_name in listed {
-        let Some(secret) = snapshot.secret(secret_name) else {
-            continue;
-        };
-        let Some(certificate) =
-            zeabur_graph::controller_of(&secret.metadata).filter(|c| c.kind == "Certificate")
-        else {
-            continue;
-        };
-        out.push(ObjectName {
-            kind: "Certificate".to_owned(),
-            name: certificate.name.clone(),
-        });
-        out.push(ObjectName {
-            kind: "Secret".to_owned(),
-            name: secret_name.to_owned(),
-        });
-    }
-    out
 }
 
 /// The volume the working PersistentVolumeClaim `name` is bound to.
@@ -1077,6 +1216,7 @@ pub(crate) fn deletion(working: Working) -> Result<PlannedObject, PlanError> {
         },
         change: None,
         warnings: Vec::new(),
+        waits: false,
         raw_before: None,
         fills: Vec::new(),
         after_from_dry_run: false,
@@ -1099,13 +1239,13 @@ mod tests {
             resource: "perconaservermongodbs".to_owned(),
         };
         let cluster = json!({"metadata": {"name": "db"}, "spec": {"replsets": "rs0"}});
-        assert!(data_claims(&mongodb, &cluster, &Snapshot::default()).is_err());
+        assert!(data_claims(&mongodb, &cluster, &Snapshot::default(), &[]).is_err());
         let seaweed = ResourceRef {
             group: "seaweed.seaweedfs.com".to_owned(),
             version: "v1".to_owned(),
             resource: "seaweeds".to_owned(),
         };
         let store = json!({"metadata": {"name": ["files"]}});
-        assert!(data_claims(&seaweed, &store, &Snapshot::default()).is_err());
+        assert!(data_claims(&seaweed, &store, &Snapshot::default(), &[]).is_err());
     }
 }

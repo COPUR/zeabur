@@ -1,5 +1,6 @@
 // The catalog component installs of this tab: the drawer of one component, the floating progress
 // of the others, and a question before the tab closes while one runs.
+import { useNavigate, useSearch } from "@tanstack/react-router"
 import {
   createContext,
   lazy,
@@ -12,7 +13,7 @@ import {
 } from "react"
 
 import { InstallIndicator } from "@/components/install-indicator"
-import { installs } from "@/lib/installs"
+import { installs, isRunning } from "@/model/installs"
 
 const ComponentDrawer = lazy(() =>
   import("@/components/component-drawer").then((m) => ({ default: m.ComponentDrawer })),
@@ -39,8 +40,16 @@ export function OpenComponentButton({
 /** Mounted once in the shell. Closing or reloading the tab asks first while an install runs,
  * since the install stops with the tab. */
 export function ComponentInstalls({ children }: { children: ReactNode }) {
-  const [opened, setOpened] = useState<string>()
-  const running = installs.useValue().some((i) => i.running)
+  const [local, setOpened] = useState<string>()
+  const search = useSearch({ from: "/cluster/components", shouldThrow: false })
+  const navigate = useNavigate()
+  const opened = search?.component ?? local
+  const open = (id?: string) => {
+    setOpened(id)
+    if (search?.component)
+      void navigate({ to: "/cluster/components", search: { q: search.q }, replace: true })
+  }
+  const running = installs.useValue().some(isRunning)
   useEffect(() => {
     if (!running) return
     const ask = (event: BeforeUnloadEvent) => event.preventDefault()
@@ -50,10 +59,10 @@ export function ComponentInstalls({ children }: { children: ReactNode }) {
   return (
     <OpenComponent value={setOpened}>
       {children}
-      <InstallIndicator opened={opened} onOpen={setOpened} />
+      <InstallIndicator opened={opened} onOpen={open} />
       {opened ? (
         <Suspense fallback={null}>
-          <ComponentDrawer key={opened} id={opened} onClose={() => setOpened(undefined)} />
+          <ComponentDrawer key={opened} id={opened} onClose={() => open(undefined)} />
         </Suspense>
       ) : null}
     </OpenComponent>

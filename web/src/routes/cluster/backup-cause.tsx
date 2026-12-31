@@ -3,37 +3,23 @@
 import type { ReactNode } from "react"
 
 import type { Schemas } from "@/api/client"
-import { GateTip, type Gate } from "@/components/gate"
+import type { Gate } from "@/components/gate"
 import { ListRow } from "@/components/list-row"
-import { useI18n, useT, type Translate } from "@/i18n"
+import { useI18n, useT, type Locale, type Translate } from "@/i18n"
 import { formatDayTime } from "@/lib/format"
+import { isRefused } from "@/lib/status"
+import { verdictWords } from "@/model/backup-verdict"
 import { nextStep, type Cause, type NextStep } from "@/model/cluster-backup-page"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Card } from "@zeabur-oss/design-system/components/card"
 
-function what(t: Translate, cause: Cause): string {
-  switch (cause.kind) {
-    case "location":
-      return t(
-        `clusterBackups.cause.${cause.location?.problem ?? "other"}`,
-        cause.location?.name ?? "",
-      )
-    case "data":
-      return t("clusterBackups.cause.data", cause.affected)
-    case "timesUnknown":
-      return t("clusterBackups.cause.timesUnknown", cause.schedule ?? "")
-    default:
-      return t(`clusterBackups.cause.${cause.kind}`)
-  }
-}
-
 /** Failures say since when nothing has been backed up. */
-function useTitle(cause: Cause): string {
+function useTitle(cause: Cause, { verdict }: Schemas.ClusterBackups): string {
   const { t, locale } = useI18n()
-  const said = what(t, cause)
-  const failing = ["location", "failed", "partial", "missed"].includes(cause.kind)
-  return failing && cause.since
-    ? t("clusterBackups.cause.since", said, formatDayTime(cause.since, locale))
+  if (cause.kind === "data") return t("clusterBackups.cause.data", cause.affected)
+  const said = verdictWords(t, { ...verdict, state: cause.kind })
+  return verdict.since
+    ? t("clusterBackups.cause.since", said, formatDayTime(verdict.since, locale))
     : said
 }
 
@@ -42,22 +28,42 @@ function told(t: Translate, cause: Cause, notice: Schemas.ClusterBackups["notice
   if (cause.kind === "missed" || cause.kind === "scheduleRefused") return ""
   if (notice.state === "told")
     return t("clusterBackups.cause.told", t("common.list", notice.channels))
-  return t(`clusterBackups.cause.${notice.state === "nobody" ? "nobody" : "toldUnknown"}`)
+  return notice.state === "nobody" ? t("clusterBackups.cause.nobody") : ""
 }
+
+const unreadReason = (error: Schemas.Status | null | undefined) =>
+  error && !isRefused(error) ? error.message : ""
+
+const nextBackup = (t: Translate, locale: Locale, { nextRun }: Schemas.ClusterBackups) =>
+  nextRun ? t("clusterBackups.cause.next", formatDayTime(nextRun, locale)) : ""
 
 function useDetail(cause: Cause, data: Schemas.ClusterBackups): string {
   const { t, locale } = useI18n()
-  if (["ok", "waiting", "running"].includes(cause.kind))
-    return data.nextRun ? t("clusterBackups.cause.next", formatDayTime(data.nextRun, locale)) : ""
-  if (["unknown", "timesUnknown"].includes(cause.kind)) return ""
-  return [
-    data.verdict.reason,
-    cause.affected > 0 ? t("clusterBackups.cause.affects", cause.affected) : "",
-    cause.kind === "data" ? t("common.list", cause.projects) : told(t, cause, data.notice),
-  ]
-    .filter(Boolean)
-    .join(t("common.sep"))
+  const next = nextBackup(t, locale, data)
+  if (["ok", "waiting", "running", "unread"].includes(cause.kind)) return next
+  if (cause.kind === "otherKey")
+    return t("common.sentences", [t("clusterBackups.cause.otherKeyFix"), next])
+  if (["unknown", "timesUnknown"].includes(cause.kind)) return unreadReason(data.verdict.error)
+  const affected =
+    cause.affected === 0
+      ? undefined
+      : cause.kind === "data" && cause.projects.length > 0
+        ? t(
+            "clusterBackups.cause.affectsProjects",
+            cause.affected,
+            t("common.list", cause.projects),
+          )
+        : t("clusterBackups.cause.affects", cause.affected)
+  return t("common.sentences", [
+    affected,
+    cause.kind === "data" ? undefined : told(t, cause, data.notice),
+    // Kubernetes' own words, which end as they are.
+    data.verdict.reason ?? undefined,
+  ])
 }
+
+/** The steps that change nothing. */
+const READS: ReadonlySet<NextStep> = new Set(["openVelero", "details", "openProject"])
 
 export function CauseCard({
   cause,
@@ -74,25 +80,25 @@ export function CauseCard({
   children?: ReactNode
 }) {
   const t = useT()
-  const title = useTitle(cause)
+  const title = useTitle(cause, data)
   const detail = useDetail(cause, data)
   const step = nextStep(data, cause)
-  const writes = step === "backupNow" || step === "resume"
-  const button = step ? (
-    <Button
-      size="sm"
-      variant={cause.tone === "ok" || cause.tone === "progress" ? "secondary" : "default"}
-      onClick={() => onStep(step)}
-    >
-      {t(`clusterBackups.step.${step}`)}
-    </Button>
-  ) : null
+  const button =
+    step && (gate.open || READS.has(step)) ? (
+      <Button
+        size="sm"
+        variant={cause.tone === "ok" || cause.tone === "progress" ? "secondary" : "default"}
+        onClick={() => onStep(step)}
+      >
+        {t(`clusterBackups.step.${step}`)}
+      </Button>
+    ) : null
   return (
     <div className="flex flex-col gap-2">
       <Card variant="list" role="status">
         <ul>
           <ListRow tone={cause.tone} title={title} sub={detail || undefined}>
-            {button && writes ? <GateTip gate={gate}>{button}</GateTip> : button}
+            {button}
           </ListRow>
         </ul>
       </Card>

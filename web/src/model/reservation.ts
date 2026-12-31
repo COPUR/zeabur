@@ -8,24 +8,41 @@ export const workloadKey = ({ namespace, kind, name }: Workload) => `${namespace
 export const workloadName = ({ namespace, name }: Workload) => `${namespace}/${name}`
 
 export interface ReservationForm {
-  who: "all" | "chosen"
   /** The services ticked, by `workloadKey`. */
   ticked: ReadonlySet<string>
   /** Services listed because the person added them. */
   added: ReadonlySet<string>
-  /** The replicas of the others leave at once. */
-  now: boolean
 }
 
+export type Who = "all" | "chosen" | "builds"
+
+/** Who can use the server now. */
+export function whoNow({ builds, reserved }: Pick<Schemas.NodeView, "builds" | "reserved">): Who {
+  if (builds) return "builds"
+  return reserved ? "chosen" : "all"
+}
+
+/** Every build waits for a server for builds, and there is none. */
+export const buildsWait = (builds: Schemas.Reservation["builds"]) =>
+  builds?.only === true && builds.servers.length === 0
+
+/** The services that stay on a server for builds until they are placed again. */
+export const stayingHere = (services: Service[]) =>
+  services.filter((s) => s.here && s.fixed?.type !== "everywhere").map((s) => s.workload)
+
+/** The processors of the other servers that can't run what `node` builds. */
+export const otherArchitectures = (
+  node: Pick<Schemas.NodeView, "name" | "architecture">,
+  servers: Pick<Schemas.NodeView, "name" | "architecture">[],
+) =>
+  [...new Set(servers.map((s) => s.architecture))]
+    .filter((architecture) => architecture && architecture !== node.architecture)
+    .sort()
+
 /** The form as the server is now. One that is open starts with what runs on it ticked. */
-export function reservationForm({ reserved, now, services }: Schemas.Reservation): ReservationForm {
+export function reservationForm(reserved: boolean, services: Service[]): ReservationForm {
   const ticked = services.filter((s) => s.allowed || (!reserved && s.here && !s.fixed))
-  return {
-    who: reserved ? "chosen" : "all",
-    ticked: new Set(ticked.map((s) => workloadKey(s.workload))),
-    added: new Set(),
-    now,
-  }
+  return { ticked: new Set(ticked.map((s) => workloadKey(s.workload))), added: new Set() }
 }
 
 /** The tick of a service. One that is not chosen here shows what its own settings allow now. */
@@ -48,10 +65,6 @@ export const addable = (services: Service[], form: ReservationForm) =>
     (s) => !s.here && !s.allowed && !s.fixed && !form.added.has(workloadKey(s.workload)),
   )
 
-/** The services on the server that are not to stay. */
-export const unticked = (services: Service[], form: ReservationForm) =>
-  services.filter((s) => s.here && !isTicked(s, form))
-
 export function tick(form: ReservationForm, workload: Workload, on: boolean): ReservationForm {
   const ticked = new Set(form.ticked)
   if (on) ticked.add(workloadKey(workload))
@@ -72,22 +85,18 @@ export function add(form: ReservationForm, workload: Workload): ReservationForm 
 
 /** What the form asks for. The plan itself says which services that are not chosen here can still use
  * the server. */
-export function reservationRequest(
+export const reservationRequest = (
   services: Service[],
   form: ReservationForm,
-): Schemas.ReservationRequest {
-  if (form.who === "all") return { type: "all" }
-  return {
-    type: "chosen",
-    services: services.filter((s) => !s.fixed && isTicked(s, form)).map((s) => s.workload),
-    now: form.now,
-  }
-}
+): Schemas.ReservationRequest => ({
+  type: "chosen",
+  services: services.filter((s) => !s.fixed && isTicked(s, form)).map((s) => s.workload),
+})
 
-/** Whether the form asks for something else than what is there now. */
-export const isChanged = (now: Schemas.Reservation, form: ReservationForm) =>
-  JSON.stringify(reservationRequest(now.services, form)) !==
-  JSON.stringify(reservationRequest(now.services, reservationForm(now)))
+/** Whether the form asks a reserved server for other services than it has now. */
+export const isChanged = (services: Service[], form: ReservationForm) =>
+  JSON.stringify(reservationRequest(services, form)) !==
+  JSON.stringify(reservationRequest(services, reservationForm(true, services)))
 
 /** What a label may be called, and its value, as Kubernetes accepts them. */
 const WORD = /^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$/
@@ -113,8 +122,9 @@ export interface LabelRow {
 
 const isEmpty = ({ key, value }: LabelRow) => key === "" && value === ""
 
-/** The domains whose labels Kubernetes and its distributions write; the form does not show them. */
-const SYSTEM = /(^|\.)(kubernetes\.io|k8s\.io|k3s\.io|rke2\.io|cattle\.io)\//
+/** The domains whose labels Kubernetes and its distributions write, and that of the label for
+ * builds; the form does not show them. */
+const SYSTEM = /(^|\.)(kubernetes\.io|k8s\.io|k3s\.io|rke2\.io|cattle\.io|builder\.zeabur\.com)\//
 
 export type LabelProblem = "key" | "value" | "twice" | "system"
 
@@ -151,4 +161,26 @@ export function labelsElsewhere(
       .map(([key, value]) => [`${key}=${value}`, [key, value] as [string, string]]),
   )
   return [...found.values()].sort(([a], [b]) => a.localeCompare(b))
+}
+
+/** What to ask the server for, or nothing while the form says what is so already. */
+export function nextReservation({
+  who,
+  now,
+  builds,
+  services,
+  form,
+}: {
+  who: Who
+  now: Who
+  builds: Schemas.Reservation["builds"]
+  services: Service[] | undefined
+  form: ReservationForm | undefined
+}): Schemas.ReservationRequest | undefined {
+  // Zeabur Builder does not say what the servers say: the same choice again sets it.
+  const again = buildsWait(builds) || (now === "builds" && builds?.only === false)
+  if (who !== "chosen") return who !== now || again ? { type: who } : undefined
+  if (!services || !form) return undefined
+  if (now === "chosen" && !isChanged(services, form)) return undefined
+  return reservationRequest(services, form)
 }

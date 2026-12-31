@@ -1,10 +1,16 @@
 // The disks of a service, one row each, and the way to add one.
+import {
+  ChangeDisk,
+  diskProblem,
+  otherMounts,
+  rightsOver,
+  type DiskRowProps,
+} from "@/components/disks/change"
 import { useState } from "react"
 
 import type { Schemas } from "@/api/client"
-import { useDiskDeletion } from "@/components/disks/deletion"
 import { missingCopies, placeWords, useRoom } from "@/components/disks/words"
-import { useHold } from "@/components/plan/draft"
+import { useHold, type SaidEdit } from "@/components/plan/draft"
 import { SettingButton, SettingRow, useReadOnly } from "@/components/setting-rows"
 import { StatusPill } from "@/components/status"
 import { useStorage } from "@/components/storage-class"
@@ -17,7 +23,6 @@ import { cn } from "@/lib/utils"
 import { diskOf, onlyServer, smallerClaims, type Disk } from "@/model/disk"
 import { claimOf, type Service } from "@/model/service"
 import type { ProjectStorage } from "@/model/storage"
-import { backupUser } from "@/model/volume-backups"
 import {
   changesOf,
   problemsOf,
@@ -27,18 +32,12 @@ import {
   type VolumeProblem,
   type VolumeRow,
 } from "@/model/volume-edit"
-import { claimMounts, type MissingReason } from "@/model/volume-use"
-import { DiskEdit, DiskView } from "@/routes/service/disk-drawer"
+import { claimMounts } from "@/model/volume-use"
+import { DiskView } from "@/components/disks/drawer"
 import { NewDiskDrawer } from "@/routes/service/new-disk"
 import { Button } from "@zeabur-oss/design-system/components/button"
 
 type Mount = Schemas.Mount
-
-/** What is wrong with a disk as typed, beside the service's other disks and mounts. */
-export function diskProblem(service: Service, disks: readonly VolumeRow[], typed: VolumeRow) {
-  const taken = new Set(otherMounts(service).map(({ mount }) => mount.mountPath))
-  return problemsOf([...disks.filter((r) => r.id !== typed.id), typed], taken).get(typed.id)
-}
 
 /** The disks with their edits, which wait in the draft. */
 function useDiskEdits(
@@ -69,7 +68,13 @@ function useDiskEdits(
     mount,
     row: edits.find((r) => r.id === now.id) ?? now,
   }))
-  const taken = new Set(otherMounts(service).map(({ mount }) => mount.mountPath))
+  const taken = service.containers.flatMap((c) =>
+    c.mounts.map((m) => ({
+      container: multi || c.init ? c.name : undefined,
+      mountPath: m.mountPath,
+      name: m.name,
+    })),
+  )
   const problemOf = (typed: VolumeRow) =>
     diskProblem(
       service,
@@ -78,10 +83,7 @@ function useDiskEdits(
     )
   /** The same for a new disk, which is there before the draft is applied. */
   const newProblemOf = (typed: VolumeRow) =>
-    problemsOf(
-      [typed],
-      new Set([...taken, ...live.map(({ now }) => now.mountPath), ...rows.map(pathOf)]),
-    ).get(typed.id)
+    problemsOf([typed], [...taken, ...rows.map(({ row }) => row)]).get(typed.id)
   const claimsBehind = (claim: string) => {
     const mount = mounts.find((m) => claimOf(m.mount) === claim)?.mount
     return mount ? diskOf(storage, service, mount).claims : [claim]
@@ -166,12 +168,6 @@ export function StorageRows({ project, service }: { project: string; service: Se
   )
 }
 
-/** A Job's template cannot change; a StatefulSet's disks come from its claim templates. */
-export const rightsOver = ({ kind }: Service) => ({
-  editable: kind !== "Job",
-  addable: kind !== "Job" && kind !== "StatefulSet",
-})
-
 /** The last row: what a service without a disk loses, and the way to add one. */
 function AddDiskRow({
   project,
@@ -227,13 +223,6 @@ export function StorageBackups({ project, service }: { project: string; service:
   )
 }
 
-const otherMounts = (service: Service) =>
-  service.containers.flatMap((c) =>
-    c.mounts
-      .filter((m) => m.kind !== "PersistentVolumeClaim")
-      .map((mount) => ({ container: c.name, mount })),
-  )
-
 /** Files that do not come from a volume of the service's own: its config files, Secrets and scratch space. */
 function OtherMounts({ service }: { service: Service }) {
   const t = useT()
@@ -278,27 +267,11 @@ function changedParts(t: Translate, row: VolumeRow): string {
 }
 
 /** A disk's edit in a few words, for the bar that holds it. */
-const diskSaid = (t: Translate, row: VolumeRow): string => {
+const diskSaid = (t: Translate, row: VolumeRow): SaidEdit => {
   const path = row.was?.mountPath ?? row.mountPath
   return row.removed
-    ? t("storage.said.removed", path)
-    : t("storage.said.changed", path, changedParts(t, row))
-}
-
-interface DiskRowProps {
-  project: string
-  service: Service
-  storage: ProjectStorage | undefined
-  row: VolumeRow
-  /** As in the cluster. */
-  mount: Mount
-  disk: Disk
-  missing?: MissingReason
-  problemOf: (row: VolumeRow) => VolumeProblem | undefined
-  editable: boolean
-  removable: boolean
-  onSave: (row: VolumeRow) => void
-  onUndo: () => void
+    ? { name: t("storage.said.removed", path) }
+    : { name: t("storage.said.changed", path), value: changedParts(t, row) }
 }
 
 function DiskRow(props: DiskRowProps) {
@@ -344,43 +317,6 @@ function DiskRow(props: DiskRowProps) {
       {open === "view" ? <DiskView {...props} onClose={() => setOpen(undefined)} /> : null}
       <ChangeDisk {...props} open={open === "edit"} onClose={() => setOpen(undefined)} />
     </SettingRow>
-  )
-}
-
-/** The drawer that changes a disk, and the dialog that deletes it, which opens in its place. */
-export function ChangeDisk({
-  open,
-  onClose,
-  ...props
-}: Omit<DiskRowProps, "onUndo"> & {
-  open: boolean
-  onClose: () => void
-  saveLabel?: string
-  onBackups?: () => void
-}) {
-  const { project, service, row, mount, removable, onSave } = props
-  const deletion = useDiskDeletion(project, claimOf(mount), backupUser(service), {
-    workload: { kind: service.kind, name: service.name },
-    container: row.container,
-    mountPath: mount.mountPath,
-  })
-  const leave = (then: () => void) => () => {
-    onClose()
-    then()
-  }
-  return (
-    <>
-      {open ? (
-        <DiskEdit
-          {...props}
-          onUnmount={removable ? leave(() => onSave({ ...row, removed: true })) : undefined}
-          // A claim that is not there has nothing to delete.
-          onDelete={removable && mount.size ? leave(deletion.start) : undefined}
-          onClose={onClose}
-        />
-      ) : null}
-      {deletion.dialog}
-    </>
   )
 }
 

@@ -1,4 +1,5 @@
-//! A change of one setting of a health check or of the resources leaves the others as they are.
+//! A change of one setting of a health check, of the resources or of the start command leaves the
+//! others as they are.
 
 #![allow(
     clippy::disallowed_types,
@@ -24,6 +25,7 @@ mod tests {
                 "metadata": {"labels": {"app": "web"}},
                 "spec": {"containers": [{
                     "name": "web", "image": "example/web:1",
+                    "command": ["/web"], "args": ["--listen", "8443"],
                     "ports": [{"name": "https", "containerPort": 8443}, {"containerPort": 9000}],
                     "readinessProbe": {
                         "httpGet": {
@@ -71,7 +73,7 @@ mod tests {
     }
 
     /// The Deployment with `operations` applied to it.
-    fn patched(operations: &[Value]) -> Value {
+    fn patched(operations: &[json_patch::PatchOperation]) -> Value {
         apply_patch(&web(), operations).unwrap()
     }
 
@@ -106,13 +108,13 @@ mod tests {
         let cases = [
             (
                 "readiness",
-                json!({"path": "/ready"}),
+                json!({"httpGet": {"path": "/ready"}}),
                 "/readinessProbe/httpGet/path",
                 json!("/ready"),
             ),
             (
                 "readiness",
-                json!({"port": 9000}),
+                json!({"httpGet": {"port": 9000}}),
                 "/readinessProbe/httpGet/port",
                 json!(9000),
             ),
@@ -124,13 +126,13 @@ mod tests {
             ),
             (
                 "liveness",
-                json!({"command": ["sh", "-c", "a && c"]}),
+                json!({"exec": {"command": ["sh", "-c", "a && c"]}}),
                 "/livenessProbe/exec/command",
                 json!(["sh", "-c", "a && c"]),
             ),
             (
                 "startup",
-                json!({"port": 8443}),
+                json!({"grpc": {"port": 8443}}),
                 "/startupProbe/grpc/port",
                 json!(8443),
             ),
@@ -146,7 +148,7 @@ mod tests {
 
     #[test]
     fn another_kind_of_check_keeps_when_and_how_often_it_runs() {
-        let set = json!({"handler": "Exec", "command": ["cat", "/tmp/ready file"]});
+        let set = json!({"exec": {"command": ["cat", "/tmp/ready file"]}});
         assert_eq!(
             probe("readiness", &set).unwrap(),
             stored_with(&[(
@@ -162,15 +164,14 @@ mod tests {
     }
 
     #[test]
-    fn a_field_that_the_present_check_does_not_have_is_refused() {
+    fn another_kind_of_check_needs_its_port() {
         for (kind, set) in [
-            ("liveness", json!({"path": "/ready"})),
-            ("liveness", json!({"port": 9000})),
-            ("startup", json!({"scheme": "HTTPS"})),
-            ("readiness", json!({"command": ["true"]})),
+            ("liveness", json!({"httpGet": {"path": "/ready"}})),
+            ("startup", json!({"httpGet": {"scheme": "HTTPS"}})),
+            ("readiness", json!({"tcpSocket": {}})),
         ] {
             let refused = probe(kind, &set).unwrap_err();
-            assert_eq!(refused.code, "probe_field_mismatch", "{set}");
+            assert_eq!(refused.code, "missing_probe_port", "{set}");
         }
     }
 
@@ -198,5 +199,31 @@ mod tests {
                 ),
             ])
         );
+    }
+    #[test]
+    fn a_start_command_replaces_command_and_args_together() {
+        let set = |set: Value| written(json!({"op": "startCommand", "set": set}));
+        let without = |fields: &[&str]| {
+            let mut object = web();
+            let container = object.pointer_mut(CONTAINER).unwrap();
+            for field in fields {
+                container.as_object_mut().unwrap().remove(*field);
+            }
+            object
+        };
+        let mut shell = without(&["args"]);
+        shell.pointer_mut(CONTAINER).unwrap()["command"] =
+            json!(["/bin/sh", "-c", "echo $$$ $$(PORT) $$(date +%F)"]);
+        assert_eq!(
+            set(json!({"type": "shell", "line": "echo $$ $(PORT) $(date +%F)"})).unwrap(),
+            shell
+        );
+        for own in [
+            json!(null),
+            json!({"type": "shell", "line": " \n"}),
+            json!({"type": "program"}),
+        ] {
+            assert_eq!(set(own).unwrap(), without(&["command", "args"]));
+        }
     }
 }

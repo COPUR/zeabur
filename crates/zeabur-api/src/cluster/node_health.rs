@@ -40,7 +40,9 @@ impl Threshold {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeThresholds {
-    /// The share of allocatable reserved above which new pods may not fit.
+    /// CPU in use.
+    pub cpu: Threshold,
+    /// The share of allocatable reserved above which new pods may not fit: amber at most.
     pub tight: f64,
     /// Memory in use: the kernel kills processes as it runs out.
     pub memory: Threshold,
@@ -51,6 +53,10 @@ pub struct NodeThresholds {
 
 /// The thresholds Zeabur judges nodes by.
 pub const THRESHOLDS: NodeThresholds = NodeThresholds {
+    cpu: Threshold {
+        warn: 0.8,
+        fail: 0.9,
+    },
     tight: 0.9,
     memory: Threshold {
         warn: 0.85,
@@ -442,6 +448,8 @@ mod tests {
             taints: Vec::new(),
             labels: BTreeMap::new(),
             restricted: false,
+            reserved: false,
+            builds: false,
             internal_ip: None,
             kubelet_version: String::new(),
             os_image: String::new(),
@@ -455,7 +463,6 @@ mod tests {
             movable_pods: None,
             leaving_pods: None,
             usage: None,
-            memory: None,
             disk: None,
             created_at: None,
             issues: Vec::new(),

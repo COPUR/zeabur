@@ -1,9 +1,9 @@
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import FolderSimpleIcon from "~icons/ph/folder-simple"
 import GitBranchIcon from "~icons/ph/git-branch"
 
 import { useAfterRead } from "@/components/add/create-form"
-import { Note, PathFields, useOfferedMethods, type Shown } from "@/components/add/built-service"
+import { Note, PathFields, type Shown } from "@/components/add/built-service"
 import { FolderDrop, useFolder } from "@/components/add/folder-drop"
 import {
   AccessFields,
@@ -11,7 +11,9 @@ import {
   RepositoryFields,
   useDeployKeyReveal,
   useGitSource,
+  type GitSourceState,
 } from "@/components/add/git-source-fields"
+import { MethodField, useAiMissing } from "@/components/add/method-field"
 import { gitEntry, useGitChoice } from "@/components/add/menu"
 import { useGitHubSource } from "@/components/add/repository-field"
 import { FormField } from "@/components/form-field"
@@ -19,7 +21,7 @@ import { PlanDrawer, ReviewFooter, ReviewForm } from "@/components/plan/plan-dra
 import { usePlanStep } from "@/components/plan/planner"
 import { SettingRow } from "@/components/setting-rows"
 import { useT } from "@/i18n"
-import { branchOf, sourceContainer, type Build } from "@/model/builds"
+import { branchOf, createdRun, sourceContainer, type Build } from "@/model/builds"
 import {
   gitSourceChange,
   gitSourceOf,
@@ -29,9 +31,9 @@ import {
   type GitSource,
 } from "@/model/git-service"
 import type { Service } from "@/model/service"
-import { newRequest, startUpload } from "@/model/upload"
+import { startUpload } from "@/model/upload"
 import { folderMethod, uploadSourceChange } from "@/model/upload-service"
-import { UploadAction } from "@/routes/service/builds"
+import { RepositoryName, UploadAction } from "@/routes/service/builds"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Select } from "@zeabur-oss/design-system/components/select"
 
@@ -44,9 +46,11 @@ export function BuildSource({
   service,
   build,
   secrets,
+  alternative,
 }: {
   project: string
   service: Service
+  alternative?: ReactNode
   /** The Build named after the service, if any. */
   build?: Build
   secrets: boolean
@@ -62,6 +66,7 @@ export function BuildSource({
       label={t(build ? "buildSource.title" : "buildSource.fromSource")}
       hint={<SourceSummary build={build} why={why} />}
     >
+      {alternative}
       <SourceActions project={project} build={build} disabled={!choice.open} onOpen={setOpen} />
       {open === "git" ? <Connect {...form} secrets={secrets} /> : null}
       {open === "folder" ? <UploadSource {...form} /> : null}
@@ -80,10 +85,15 @@ function SourceSummary({ build, why }: { build?: Build; why?: string }) {
   return (
     <>
       {build?.gitUrl ? (
-        <span className="flex min-w-0 items-center gap-3 type-mono text-main" translate="no">
-          <span className="truncate">{build.gitUrl}</span>
+        <span
+          className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 type-mono text-main"
+          translate="no"
+        >
+          <span className="truncate">
+            <RepositoryName url={build.gitUrl} />
+          </span>
           {branch ? (
-            <span className="inline-flex shrink-0 items-center gap-1">
+            <span className="inline-flex min-w-0 items-center gap-1 wrap-anywhere">
               <GitBranchIcon aria-hidden="true" className="size-3.5" />
               {branch}
             </span>
@@ -94,6 +104,8 @@ function SourceSummary({ build, why }: { build?: Build; why?: string }) {
     </>
   )
 }
+
+const gitTitle = (build?: Build) => (build?.gitUrl ? "buildSource.changeGit" : "gitSource.open")
 
 /** Git, and a folder: a new one for an uploaded folder's Build, else a switch to one. */
 function SourceActions({
@@ -118,7 +130,7 @@ function SourceActions({
         onClick={() => onOpen("git")}
       >
         <GitBranchIcon aria-hidden="true" data-icon="inline-start" />
-        {t(build?.gitUrl ? "buildSource.changeGit" : "gitSource.open")}
+        {t(gitTitle(build))}
       </Button>
       {build?.archive ? (
         <UploadAction project={project} build={build.name} primary={false} />
@@ -163,33 +175,6 @@ function ContainerField({
   )
 }
 
-/** How the source is built: Railpack, its Dockerfile or the agent. */
-function MethodSelect({
-  project,
-  value,
-  onChange,
-  source = "add",
-}: {
-  project: string
-  value: BuildMethod
-  onChange: (method: BuildMethod) => void
-  /** `upload` says "folder" where `add` says "repository". */
-  source?: "add" | "upload"
-}) {
-  const t = useT()
-  const methods = useOfferedMethods(project, value)
-  return (
-    <FormField label={t("add.field.method")} hint={t(`${source}.methodHint.${value}`)}>
-      <Select
-        size="sm"
-        value={value}
-        onValueChange={(method) => onChange(method as BuildMethod)}
-        items={methods.map((m) => ({ value: m, label: t(`add.method.${m}`) }))}
-      />
-    </FormField>
-  )
-}
-
 /** The review of a source. With a deploy key the drawer stays open after the apply, to show the
  * key. */
 function useKeyedStep(project: string, build: string, withKey: boolean, onClose: () => void) {
@@ -206,6 +191,15 @@ function useKeyedStep(project: string, build: string, withKey: boolean, onClose:
     () => setPhase("form"),
   )
   return { step, phase, reveal }
+}
+
+function useProblems(project: string, form: GitSource, git: GitSourceState) {
+  return {
+    ...git.problems,
+    method: useAiMissing(project, form.method).blocked,
+    directory: pathProblem(form.directory),
+    dockerfile: pathProblem(form.dockerfile),
+  }
 }
 
 function Connect({
@@ -226,15 +220,11 @@ function Connect({
   const github = useGitHubSource(project, current.url)
   const [form, setForm] = useState<GitSource>(current)
   const set = (patch: Partial<GitSource>) => setForm((f) => ({ ...f, ...patch }))
-  const git = useGitSource(github, form, set, secrets)
+  const git = useGitSource(github, form, set, secrets, current)
   const [tried, setTried] = useState(false)
   const shown: Shown = (problem, text) => (tried && problem ? [text()] : [])
   const [container, setContainer] = useState(sourceContainer(service, build) ?? "")
-  const problems = {
-    ...git.problems,
-    directory: pathProblem(form.directory),
-    dockerfile: pathProblem(form.dockerfile),
-  }
+  const problems = useProblems(project, form, git)
   const { step, phase, reveal } = useKeyedStep(
     project,
     service.name,
@@ -263,7 +253,7 @@ function Connect({
   const drawer = {
     step,
     onClose,
-    title: t(build?.gitUrl ? "buildSource.changeGit" : "gitSource.open"),
+    title: t(gitTitle(build)),
     description: t("add.gitAfter"),
   }
   if (phase !== "form")
@@ -287,13 +277,16 @@ function Connect({
       </PlanDrawer>
     )
   return (
-    <PlanDrawer {...drawer} footer={<ReviewFooter onCancel={onClose} onReview={review} />}>
+    <PlanDrawer
+      {...drawer}
+      footer={<ReviewFooter onCancel={onClose} onReview={review} disabled={problems.method} />}
+    >
       <ReviewForm onReview={review}>
         <RepositoryFields git={git} shown={shown} />
-        <MethodSelect
+        <MethodField
           project={project}
           value={form.method}
-          onChange={(method) => set({ method })}
+          onChange={(method) => set({ method: method as BuildMethod })}
         />
         {/* A Build's paths stay as its own options set them. */}
         {build ? null : (
@@ -332,25 +325,25 @@ function UploadSource({
 }) {
   const t = useT()
   const folder = useFolder()
-  const [request] = useState(newRequest)
   const [tried, setTried] = useState(false)
   const ready = folder.state.phase === "ready" ? folder.state : undefined
   const [chosen, setChosen] = useState<BuildMethod>()
   const method = chosen ?? folderMethod(build, (path) => ready?.dockerfiles?.has(path) ?? false)
-  const planner = usePlanStep(project, onClose, () => {
-    if (ready)
-      void startUpload({ project, build: service.name, blob: ready.packed.blob, request, t })
+  const aiMissing = useAiMissing(project, method).blocked
+  const planner = usePlanStep(project, onClose, (plan) => {
+    if (!ready) return
+    const run = createdRun(plan)
+    void startUpload({ project, build: service.name, blob: ready.packed.blob, run, t })
   })
   const review = () => {
     setTried(true)
-    if (!ready) return
+    if (!ready || aiMissing) return
     planner.plan({
       title: t("title.uploadSource", service.name),
       changes: [
         uploadSourceChange(build, {
           workload: { kind: service.kind, name: service.name },
           container: sourceContainer(service, build),
-          request,
           method,
         }),
       ],
@@ -362,11 +355,16 @@ function UploadSource({
       onClose={onClose}
       title={t("builds.upload")}
       description={t("buildSource.uploadBody", service.name)}
-      footer={<ReviewFooter onCancel={onClose} onReview={review} />}
+      footer={<ReviewFooter onCancel={onClose} onReview={review} disabled={aiMissing} />}
     >
       <ReviewForm onReview={review}>
         <FolderDrop folder={folder} missing={tried && !ready} />
-        <MethodSelect project={project} value={method} onChange={setChosen} source="upload" />
+        <MethodField
+          project={project}
+          value={method}
+          onChange={(next) => setChosen(next as BuildMethod)}
+          source="upload"
+        />
         <Note>{t("upload.after")}</Note>
       </ReviewForm>
     </PlanDrawer>

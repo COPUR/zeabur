@@ -14,8 +14,11 @@
 //! - **Objects Helm, Argo CD or Flux manage** may be restarted but not edited or deleted. A write
 //!   that takes a field one of them owns is refused by its dry run ([`PlannedObject::answered`]).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use json_patch::PatchOperation;
+use k8s_openapi::api::core::v1::ServiceAccount;
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::{Value, json};
@@ -29,11 +32,12 @@ use zeabur_model::{
 
 use crate::certificates::{CheckedCertificate, IssuerRead};
 use crate::change::{
-    Change, Fill, Plan, PlanClass, PlanRequest, PlannedObject, Target, Warning, Write,
+    Change, FieldManager, Fill, Plan, PlanClass, PlanRequest, PlannedObject, Target, Warning, Write,
 };
 use crate::checks::ResourceRef;
 use crate::create::ServedKind;
 use crate::json::{add, apply_patch, meta_of, pointer, remove, replace, test};
+use crate::project::DEFAULT_ACCOUNT;
 use crate::releases::Release;
 use crate::resume::ResumedObject;
 use crate::rules::{diff, managed_code};
@@ -60,7 +64,7 @@ pub struct Input<'a> {
     /// The time the plan is made, RFC 3339; the restart annotation's value.
     pub now: &'a str,
     /// What the API read or checked for the request's changes.
-    pub reads: Reads<'a>,
+    pub reads: &'a Reads<'a>,
     /// What the API knows of the cluster.
     pub cluster: ClusterInputs<'a>,
     /// Zeabur's settings a plan writes into objects.
@@ -70,10 +74,17 @@ pub struct Input<'a> {
 /// What the API read or checked for the request's changes.
 #[derive(Debug, Clone, Copy)]
 pub struct Reads<'a> {
+    /// Project resources the person could not list.
+    pub unreadable: &'a [zeabur_model::Status],
+    /// Permissions observed in a replica, by change index.
+    pub file_modes: &'a BTreeMap<usize, i32>,
     /// The objects the request edits as YAML or deletes, as read.
     pub objects: &'a [Fetched],
-    /// The values of the Secrets the request edits as YAML, by name, where the person could read
-    /// them.
+    /// The project's `BuildRun` objects, when the list was read.
+    pub build_runs: Option<&'a [Fetched]>,
+    /// The person could not list Builds or `BuildRuns` when deleting a service.
+    pub builds_refused: bool,
+    /// Secrets read for YAML edits or to check that a new key is free, by name.
     pub secret_values: &'a BTreeMap<String, BTreeMap<String, Vec<u8>>>,
     /// The releases of the workloads the request rolls back.
     pub releases: &'a BTreeMap<WorkloadRef, Vec<Release>>,
@@ -97,29 +108,41 @@ pub struct Reads<'a> {
     /// What Zeabur made for the project's databases, when the request deletes an object other
     /// than a workload with what was made for it.
     pub made: Option<&'a crate::made::MadeReads>,
+    /// The owners of other kinds that the project's objects name, such as a `MaxScale` or a
+    /// `Certificate`, when the request deletes an object: what they own goes with their own owner.
+    pub owners: &'a [zeabur_graph::OwnerObject],
 }
+
+static NO_SECRET_VALUES: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+static NO_RELEASES: BTreeMap<WorkloadRef, Vec<Release>> = BTreeMap::new();
+static NO_ISSUERS: BTreeMap<String, IssuerRead> = BTreeMap::new();
+static NO_CERTIFICATES: BTreeMap<String, CheckedCertificate> = BTreeMap::new();
+static NO_TEXTS: BTreeMap<String, String> = BTreeMap::new();
+static NO_MODES: BTreeMap<usize, i32> = BTreeMap::new();
+
+/// Nothing read.
+static NOTHING_READ: Reads<'static> = Reads {
+    unreadable: &[],
+    file_modes: &NO_MODES,
+    objects: &[],
+    build_runs: None,
+    builds_refused: false,
+    owners: &[],
+    secret_values: &NO_SECRET_VALUES,
+    releases: &NO_RELEASES,
+    reclaim_policies: &NO_TEXTS,
+    namespace: None,
+    deletion: None,
+    issuers: &NO_ISSUERS,
+    certificates: &NO_CERTIFICATES,
+    known_hosts: &NO_TEXTS,
+    made: None,
+};
 
 impl Default for Reads<'_> {
     /// Nothing read.
     fn default() -> Self {
-        static NO_SECRET_VALUES: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-        static NO_RELEASES: BTreeMap<WorkloadRef, Vec<Release>> = BTreeMap::new();
-        static NO_RECLAIM_POLICIES: BTreeMap<String, String> = BTreeMap::new();
-        static NO_ISSUERS: BTreeMap<String, IssuerRead> = BTreeMap::new();
-        static NO_CERTIFICATES: BTreeMap<String, CheckedCertificate> = BTreeMap::new();
-        static NO_KNOWN_HOSTS: BTreeMap<String, String> = BTreeMap::new();
-        Self {
-            objects: &[],
-            secret_values: &NO_SECRET_VALUES,
-            releases: &NO_RELEASES,
-            reclaim_policies: &NO_RECLAIM_POLICIES,
-            namespace: None,
-            deletion: None,
-            issuers: &NO_ISSUERS,
-            certificates: &NO_CERTIFICATES,
-            known_hosts: &NO_KNOWN_HOSTS,
-            made: None,
-        }
+        NOTHING_READ
     }
 }
 
@@ -139,6 +162,12 @@ pub struct ClusterInputs<'a> {
     /// Some namespace carries [`zeabur_model::kernel::isolation::PLATFORM_LABEL`]: a new project
     /// gets its `NetworkPolicy`. `None` when the namespaces could not be read.
     pub platform_namespaces: Option<bool>,
+    /// The namespace role of Zeabur Builder.
+    pub builder_role: &'a zeabur_model::kernel::builder::BuilderRole,
+    /// The project's bindings, empty for a new project.
+    pub role_bindings: &'a [zeabur_model::kernel::builder::RoleBinding],
+    /// Both access reviews permit a new binding.
+    pub can_allow_builds: bool,
     /// Whether a list of what may use an object of the project (its pods and workloads) could not
     /// be read: an object that seems unused may be in use.
     pub users_unread: bool,
@@ -158,6 +187,9 @@ impl Default for ClusterInputs<'_> {
             reloader: None,
             kinds: &[],
             platform_namespaces: Some(false),
+            builder_role: &zeabur_model::kernel::builder::BuilderRole::Absent,
+            role_bindings: &[],
+            can_allow_builds: false,
             users_unread: false,
             node_capacity: None,
             servers: None,
@@ -197,7 +229,7 @@ impl<'a> Input<'a> {
             snapshot,
             http_routes: &[],
             now,
-            reads: Reads::default(),
+            reads: &NOTHING_READ,
             cluster: ClusterInputs::default(),
             settings: PlanSettings::default(),
         }
@@ -264,6 +296,8 @@ pub struct Words {
 pub enum ErrorKind {
     /// The request is malformed.
     BadRequest,
+    /// The object already is as the change asks.
+    Unchanged,
     /// Something it names does not exist.
     NotFound,
     /// It conflicts with who manages the object or what is already there.
@@ -313,6 +347,20 @@ pub(crate) fn error(kind: ErrorKind, code: &str, detail: impl Into<String>) -> P
     }
 }
 
+/// A refusal a client words from `summary` and `fix`.
+pub(crate) fn refusal(
+    kind: ErrorKind,
+    code: &str,
+    detail: String,
+    summary: Message,
+    fix: Message,
+) -> PlanError {
+    PlanError {
+        words: Some(Box::new(Words { summary, fix })),
+        ..error(kind, code, detail)
+    }
+}
+
 impl From<zeabur_graph::fields::FieldsError> for PlanError {
     fn from(unread: zeabur_graph::fields::FieldsError) -> Self {
         error(ErrorKind::Invalid, "unreadable_object", unread.to_string())
@@ -334,7 +382,7 @@ pub(crate) struct Working {
     pub(crate) original: Option<Value>,
     /// The object after the edits so far.
     pub(crate) current: Value,
-    pub(crate) operations: Vec<Value>,
+    pub(crate) operations: Vec<PatchOperation>,
     /// The write deletes the object.
     pub(crate) deleted: bool,
 }
@@ -351,7 +399,10 @@ pub(crate) struct Planner<'a> {
     pub(crate) project: Project,
     /// What ties the snapshot's objects to its workloads and pods.
     pub(crate) evidence: zeabur_graph::Evidence,
+    workloads: OnceCell<Vec<Workload<'a>>>,
     pub(crate) objects: Vec<Working>,
+    /// Working routes whose only edits so far remove hostnames.
+    pub(crate) host_removals: BTreeSet<usize>,
     pub(crate) restarts: BTreeSet<WorkloadRef>,
     pub(crate) impact: BTreeSet<WorkloadRef>,
     pub(crate) warnings: Vec<Warning>,
@@ -392,6 +443,7 @@ pub(crate) struct Merge {
 /// [k8s-secret]: https://kubernetes.io/docs/reference/kubernetes-api/config-and-storage-resources/secret-v1/
 #[derive(Debug, Default)]
 pub(crate) struct KeyChanges {
+    file: bool,
     /// The keys set, with their values as the person entered them.
     set: BTreeMap<String, String>,
     /// The keys removed.
@@ -419,14 +471,13 @@ impl KeyChanges {
     /// no `stringData`, so the keys set go as one `add` of the whole `/stringData`.
     ///
     /// [rfc6902-add]: https://www.rfc-editor.org/rfc/rfc6902#section-4.1
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a plan's working object is a Value edited by JSON Patch"
-    )]
-    fn operations(self) -> Vec<Value> {
+    fn operations(self) -> Vec<PatchOperation> {
         let mut operations = Vec::new();
         if !self.set.is_empty() {
             operations.push(add("/stringData", json!(self.set)));
+        }
+        if self.file {
+            operations.push(add("/data/file", json!(files::placeholder())));
         }
         operations.extend(self.removed.iter().map(|k| remove(&pointer(&["data", k]))));
         operations.extend(self.unmarked.iter().map(|p| remove(p)));
@@ -439,7 +490,7 @@ impl Merge {
         clippy::disallowed_types,
         reason = "a plan's working object is a Value edited by JSON Patch"
     )]
-    fn body(self) -> Value {
+    fn body(self, version: Option<&str>) -> Value {
         #[expect(
             clippy::disallowed_types,
             reason = "a plan's working object is a Value edited by JSON Patch"
@@ -458,6 +509,9 @@ impl Merge {
         put(&mut body, "stringData", self.string_data);
         put(&mut metadata, "labels", self.labels);
         put(&mut metadata, "annotations", self.annotations);
+        if let Some(version) = version {
+            metadata.insert("resourceVersion".to_owned(), Value::from(version));
+        }
         put(&mut body, "metadata", metadata);
         Value::Object(body)
     }
@@ -605,7 +659,9 @@ fn plan_of(
         conventions,
         project: zeabur_graph::project_with(input.snapshot, conventions),
         evidence: zeabur_graph::evidence(input.snapshot),
+        workloads: OnceCell::new(),
         objects: Vec::new(),
+        host_removals: BTreeSet::new(),
         restarts: BTreeSet::new(),
         impact: BTreeSet::new(),
         warnings: Vec::new(),
@@ -621,6 +677,7 @@ fn plan_of(
         fills: BTreeMap::new(),
     };
     let mut gone = Vec::new();
+    let mut updates = BTreeMap::new();
     for index in crate::create::order(&request.changes) {
         let Some(change) = request.changes.get(index) else {
             continue;
@@ -636,6 +693,19 @@ fn plan_of(
             change: Some(index),
             ..e
         })?;
+        if let Change::AutoUpdate { workload, update } = change {
+            updates.insert(workload, (index, update));
+        }
+    }
+    for (workload, (index, update)) in updates {
+        if let crate::change::Update::Image { policy, .. } = update {
+            planner
+                .check_image_policy(workload, *policy)
+                .map_err(|e| PlanError {
+                    change: Some(index),
+                    ..e
+                })?;
+        }
     }
     if !gone.is_empty() || !made.is_empty() {
         planner.delete_left(&gone)?;
@@ -654,11 +724,33 @@ impl<'a> Planner<'a> {
                 container,
                 changes,
             } => self.env(workload, container.as_deref(), changes),
+            Change::KeepFile {
+                workload,
+                container,
+                path,
+                content,
+                secret,
+                resource_version,
+            } => self.keep_file(
+                workload,
+                container,
+                path,
+                content,
+                *secret,
+                index,
+                resource_version.as_deref(),
+            ),
+            Change::StopKeepingFile {
+                workload,
+                container,
+                path,
+            } => self.stop_keeping_file(workload, container, path),
             Change::Data {
                 kind,
                 name,
                 changes,
-            } => self.data(*kind, name, changes),
+                resource_version,
+            } => self.data(*kind, name, changes, resource_version.as_deref()),
             Change::AddDomain(add) => self.add_domain(add),
             Change::Certificate(change) => {
                 self.certificate(&change.route, &change.hostname, &change.certificate)
@@ -685,6 +777,11 @@ impl<'a> Planner<'a> {
             Change::CopyS3Keys(copy) => self.copy_s3_keys(copy, index),
             Change::CreateBuiltService(service) => self.create_built_service(service, index),
             Change::SetBuild(change) => self.set_build(change, index),
+            Change::ChooseBuild {
+                workload,
+                container,
+                build,
+            } => self.choose_build(workload, container, build),
             Change::RemoveBuild { workload } => self.remove_build(workload),
             Change::CreateImageService(service) => self.create_image_service(service, index),
             Change::Restart { workload } => self.restart_workload(workload),
@@ -724,6 +821,11 @@ impl<'a> Planner<'a> {
                 probe,
                 set,
             } => self.probe(workload, container.as_deref(), *probe, set.as_ref()),
+            Change::StartCommand {
+                workload,
+                container,
+                set,
+            } => self.start_command(workload, container.as_deref(), set.as_ref()),
             Change::Port {
                 workload,
                 container,
@@ -735,9 +837,11 @@ impl<'a> Planner<'a> {
                 container,
                 image,
             } => self.image(workload, container.as_deref(), image),
-            Change::Rebuild { build } => self.rebuild(build),
-            Change::UploadToken { build, request } => self.upload_token(build, request),
-            Change::ArchiveDigest { build, digest } => self.archive_digest(build, digest),
+            Change::Rebuild {
+                build,
+                cache_policy,
+            } => self.rebuild(build, *cache_policy),
+            Change::Upload { build } => self.upload(build),
             Change::BuildOptions(change) => self.build_options(change),
             Change::AutoUpdate { workload, update } => self.auto_update(workload, update),
             Change::SetServiceDisplayName {
@@ -847,7 +951,7 @@ impl<'a> Planner<'a> {
                 cron_job,
                 schedule: schedule.as_deref(),
                 time_zone: time_zone.as_deref(),
-                command: command.as_deref(),
+                command: command.as_ref(),
                 concurrency: *concurrency,
                 keep_succeeded: *keep_succeeded,
                 keep_failed: *keep_failed,
@@ -931,21 +1035,29 @@ impl<'a> Planner<'a> {
 
     // ── Lookups ──────────────────────────────────────────────────────────────────────────────
 
+    pub(crate) fn workloads(&self) -> &[Workload<'a>] {
+        self.workloads
+            .get_or_init(|| workloads(self.input.snapshot))
+    }
+
     pub(crate) fn workload(&self, reference: &WorkloadRef) -> Result<Workload<'a>, PlanError> {
-        workloads(self.input.snapshot)
-            .into_iter()
-            .find(|w| w.kind() == reference.kind && w.name() == reference.name)
-            .ok_or_else(|| {
-                error(
-                    ErrorKind::NotFound,
-                    "unknown_workload",
-                    format!(
-                        "There is no {} named {}.",
-                        reference.kind.as_str(),
-                        reference.name
-                    ),
-                )
-            })
+        let all = self.workloads();
+        all.binary_search_by_key(&(reference.kind, reference.name.as_str()), |w| {
+            (w.kind(), w.name())
+        })
+        .ok()
+        .and_then(|at| all.get(at).copied())
+        .ok_or_else(|| {
+            error(
+                ErrorKind::NotFound,
+                "unknown_workload",
+                format!(
+                    "There is no {} named {}.",
+                    reference.kind.as_str(),
+                    reference.name
+                ),
+            )
+        })
     }
 
     /// The working copy of an object, read once.
@@ -977,16 +1089,17 @@ impl<'a> Planner<'a> {
     }
 
     /// Applies `operations` to object `index` now, so later edits see their effect.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a plan's working object is a Value edited by JSON Patch"
-    )]
-    pub(crate) fn patch(&mut self, index: usize, operations: Vec<Value>) -> Result<(), PlanError> {
+    pub(crate) fn patch(
+        &mut self,
+        index: usize,
+        operations: Vec<PatchOperation>,
+    ) -> Result<(), PlanError> {
         let Some(working) = self.objects.get_mut(index) else {
             return Ok(());
         };
         working.current = apply_patch(&working.current, &operations)
             .map_err(|e| error(ErrorKind::Invalid, "patch_does_not_apply", e.to_string()))?;
+        self.host_removals.remove(&index);
         working.operations.extend(operations);
         Ok(())
     }
@@ -1036,20 +1149,7 @@ impl<'a> Planner<'a> {
         }
         let mut objects: Vec<PlannedObject> = Vec::new();
         for (index, working) in self.objects.into_iter().enumerate() {
-            // Each write is dry-run alone, so two of one object both pass it.
-            let namespace = &self.input.snapshot.namespace;
-            let key = working.target.object_key(namespace);
-            if objects
-                .iter()
-                .any(|o| o.target.object_key(namespace) == key)
-            {
-                let target = &working.target;
-                return Err(error(
-                    ErrorKind::BadRequest,
-                    "duplicate_object",
-                    format!("{} {} is in the plan twice.", target.kind, target.name),
-                ));
-            }
+            check_unique(&objects, &working.target, &self.input.snapshot.namespace)?;
             let merge = self.merges.remove(&index);
             let keys = self.keys.remove(&index);
             if (merge.is_some() || keys.is_some())
@@ -1078,19 +1178,29 @@ impl<'a> Planner<'a> {
             let write = if let Some(merge) = merge {
                 Write::MergePatch {
                     uid: uid.clone(),
-                    body: merge.body(),
+                    body: merge.body(resource_version.as_deref()),
                 }
             } else if let Some(keys) = keys {
                 let mut operations = keys.operations();
-                operations.splice(0..0, precondition(working.original.as_ref()));
+                operations.splice(0..0, precondition(working.original.as_ref(), &[]));
                 Write::patch(uid.as_deref(), operations)
             } else if working.original.is_none() {
-                Write::Create {
-                    body: working.current.clone(),
+                if working.target == Target::of::<ServiceAccount>(DEFAULT_ACCOUNT)
+                    && objects.iter().any(|o| o.target.plural == "namespaces")
+                {
+                    // Kubernetes makes it in the new namespace too, before or after this write.
+                    Write::Apply {
+                        uid: None,
+                        body: working.current.clone(),
+                        field_manager: FieldManager::Zeabur,
+                        take: Vec::new(),
+                    }
+                } else {
+                    Write::create(working.current.clone())
                 }
             } else {
                 let mut operations = Vec::with_capacity(working.operations.len() + 1);
-                operations.extend(precondition(working.original.as_ref()));
+                operations.extend(precondition(working.original.as_ref(), &working.operations));
                 operations.extend(working.operations);
                 Write::patch(uid.as_deref(), operations)
             };
@@ -1102,7 +1212,7 @@ impl<'a> Planner<'a> {
             let before = working.original.as_ref().map(shown);
             let after = Some(shown(&working.current));
             let changes = diff(working.original.as_ref(), &working.current);
-            objects.push(PlannedObject {
+            let planned = PlannedObject {
                 target: working.target,
                 before_yaml: yaml(before.as_ref()),
                 after_yaml: yaml(after.as_ref()),
@@ -1117,9 +1227,19 @@ impl<'a> Planner<'a> {
                 conflicts: Vec::new(),
                 change,
                 warnings: Vec::new(),
+                waits: false,
                 raw_before: working.original,
                 after_from_dry_run,
-            });
+            };
+            // Put new disks first only after resolving the working object's index.
+            if planned.target.kind == "PersistentVolumeClaim"
+                && planned.change.is_none()
+                && matches!(planned.write, Write::Create { .. })
+            {
+                objects.insert(0, planned);
+            } else {
+                objects.push(planned);
+            }
         }
         Ok(Plan {
             objects,
@@ -1129,12 +1249,33 @@ impl<'a> Planner<'a> {
     }
 }
 
+// Each write is dry-run alone, so two writes to one object could both pass.
+fn check_unique(
+    objects: &[PlannedObject],
+    target: &Target,
+    namespace: &str,
+) -> Result<(), PlanError> {
+    let key = target.object_key(namespace);
+    if objects
+        .iter()
+        .any(|o| o.target.object_key(namespace) == key)
+    {
+        return Err(error(
+            ErrorKind::BadRequest,
+            "duplicate_object",
+            format!("{} {} is in the plan twice.", target.kind, target.name),
+        ));
+    }
+    Ok(())
+}
+
 /// The `test` that pins a patch to the object its plan read.
 ///
 /// An object with `metadata.generation` is pinned by it, as the server raises it only when the spec
 /// changes [k8s-conventions-metadata], so a controller writing status [k8s-status-subresource] does
 /// not make the plan stale. Every value the patch replaces or removes is tested as well. An object
-/// without a generation is pinned by its `resourceVersion` [k8s-resource-version].
+/// without a generation, or a patch adding missing metadata, uses `resourceVersion`
+/// [k8s-resource-version].
 ///
 /// [k8s-conventions-metadata]: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#metadata
 /// [k8s-status-subresource]: https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#status-subresource
@@ -1144,18 +1285,27 @@ impl<'a> Planner<'a> {
     clippy::disallowed_types,
     reason = "a plan's working object is a Value edited by JSON Patch"
 )]
-pub(crate) fn precondition(original: Option<&Value>) -> Option<Value> {
+pub(crate) fn precondition(
+    original: Option<&Value>,
+    operations: &[PatchOperation],
+) -> Option<PatchOperation> {
     let original = original?;
-    if let Some(generation) = original
-        .pointer("/metadata/generation")
-        .filter(|g| g.is_i64() || g.is_u64())
+    // Generation can stay the same when metadata changes. JSON Patch can't test absence.
+    let adds_metadata = operations.iter().any(|op| {
+        matches!(op, PatchOperation::Add(op) if op.path.as_str().starts_with("/metadata/")
+            && op.path.resolve(original).is_err())
+    });
+    let version = original
+        .pointer("/metadata/resourceVersion")
+        .filter(|v| v.is_string());
+    if (!adds_metadata || version.is_none())
+        && let Some(generation) = original
+            .pointer("/metadata/generation")
+            .filter(|g| g.is_i64() || g.is_u64())
     {
         return Some(test("/metadata/generation", generation.clone()));
     }
-    original
-        .pointer("/metadata/resourceVersion")
-        .filter(|v| v.is_string())
-        .map(|version| test("/metadata/resourceVersion", version.clone()))
+    version.map(|v| test("/metadata/resourceVersion", v.clone()))
 }
 
 /// `object` as a person may see it: the YAML view's trimming and hiding
@@ -1205,38 +1355,6 @@ pub(crate) fn to_json<T: serde::Serialize>(object: &T) -> Result<Value, PlanErro
         .map_err(|e| error(ErrorKind::Invalid, "unreadable_object", e.to_string()))
 }
 
-/// The name and index of `container` in `found`'s pod, or of its only container.
-pub(crate) fn container_at(
-    found: Workload<'_>,
-    reference: &WorkloadRef,
-    container: Option<&str>,
-) -> Result<(String, usize), PlanError> {
-    let containers: Vec<&str> = found.pod_spec().map_or_else(Vec::new, |s| {
-        s.containers.iter().map(|c| c.name.as_str()).collect()
-    });
-    let name = match container {
-        Some(name) => name.to_owned(),
-        None if containers.len() == 1 => containers
-            .first()
-            .map_or_else(String::new, |c| (*c).to_owned()),
-        None => {
-            return Err(error(
-                ErrorKind::BadRequest,
-                "container_required",
-                "The workload has several containers; name one.",
-            ));
-        }
-    };
-    let Some(position) = containers.iter().position(|c| *c == name) else {
-        return Err(error(
-            ErrorKind::NotFound,
-            "unknown_container",
-            format!("{} has no container {name}.", reference.name),
-        ));
-    };
-    Ok((name, position))
-}
-
 #[expect(
     clippy::disallowed_types,
     reason = "a plan's working object is a Value edited by JSON Patch"
@@ -1284,7 +1402,7 @@ pub(crate) fn http_route_target(name: &str) -> Target {
     clippy::disallowed_types,
     reason = "a plan's working object is a Value edited by JSON Patch"
 )]
-fn restarted_at(object: &Value, metadata: &[&str], now: &str) -> Vec<Value> {
+fn restarted_at(object: &Value, metadata: &[&str], now: &str) -> Vec<PatchOperation> {
     let metadata_pointer = pointer(metadata);
     let mut annotation = metadata.to_vec();
     annotation.extend(["annotations", RESTARTED_AT]);
@@ -1313,13 +1431,14 @@ fn restarted_at(object: &Value, metadata: &[&str], now: &str) -> Vec<Value> {
 mod data;
 mod domains;
 mod environment;
+mod files;
 
 #[cfg(test)]
 mod class_tests {
     use zeabur_model::{WorkloadKind, WorkloadRef};
 
     use super::class_of;
-    use crate::change::{AddDomainChange, Change, ChangeReads, PlanClass};
+    use crate::change::{AddDomainChange, Change, ChangeReads, PlanClass, RouteKind, RouteRef};
     use crate::checks::ResourceRef;
 
     fn restart() -> Change {
@@ -1391,17 +1510,25 @@ mod class_tests {
     }
 
     #[test]
-    fn only_a_request_that_adds_a_domain_reads_the_gateways() {
+    fn domain_changes_read_the_gateways() {
         let add = Change::AddDomain(AddDomainChange {
             workload: WorkloadRef {
                 kind: WorkloadKind::Deployment,
                 name: "web".to_owned(),
             },
             hostname: "shop.example.com".to_owned(),
-            certificate: None,
-            parent: None,
+            route: None,
         });
+        let rename = Change::RenameDomain {
+            route: RouteRef {
+                kind: RouteKind::HttpRoute,
+                name: "web".into(),
+            },
+            from: "shop.example.com".into(),
+            to: "store.example.com".into(),
+        };
         assert!(ChangeReads::of(&[restart(), add]).gateways);
+        assert!(ChangeReads::of(&[rename]).gateways);
         assert!(!ChangeReads::of(&[restart()]).gateways);
     }
 
@@ -1427,7 +1554,13 @@ mod class_tests {
                 .made
         );
         let alone = delete(resource("apps", "statefulsets"), false).reads();
-        assert_eq!(alone, ChangeReads::default());
+        assert_eq!(
+            alone,
+            ChangeReads {
+                owners: true,
+                ..ChangeReads::default()
+            }
+        );
     }
 }
 

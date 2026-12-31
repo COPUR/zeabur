@@ -40,7 +40,8 @@ mod tests {
         fn new() -> Self {
             let config = serde_json::to_vec(&json!({
                 "architecture": "arm64", "os": "linux",
-                "config": {"ExposedPorts": {"3000/tcp": {}}, "User": "node"},
+                "config": {"ExposedPorts": {"3000/tcp": {}}, "User": "node",
+                    "Entrypoint": ["docker-entrypoint.sh"], "Cmd": ["node", "server.js"]},
             }))
             .unwrap();
             let manifest = serde_json::to_vec(&json!({
@@ -65,7 +66,8 @@ mod tests {
         fn get<'a>(
             &'a self,
             get: Get,
-        ) -> Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = Result<Answer, zeabur_http::Failed>> + Send + 'a>>
+        {
             let authorization = get
                 .authorization
                 .as_ref()
@@ -133,6 +135,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_private_address_leaves_the_port_to_the_person_deploying() {
+        struct Refused;
+        impl Transport for Refused {
+            fn get<'a>(
+                &'a self,
+                _get: Get,
+            ) -> Pin<Box<dyn Future<Output = Result<Answer, zeabur_http::Failed>> + Send + 'a>>
+            {
+                Box::pin(async { Err(zeabur_http::Failed::Private("registry.test".to_owned())) })
+            }
+        }
+
+        let app = TestApi::new(&cluster(false))
+            .with_images(Inspector::new(Arc::new(Refused), Vec::new()))
+            .router();
+        let image = "registry.test:5000/acme/api:1";
+        let (status, body) = send(&app, "POST", PATH, Some(&json!({"image": image}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["image"], image);
+        assert_eq!(body["unreadable"], "private-address");
+        assert_eq!(body["exposedPorts"], json!([]));
+    }
+
+    #[tokio::test]
     async fn a_private_image_is_read_with_the_projects_pull_secret() {
         let registry = Arc::new(Private::new());
         let app = app(&cluster(false), &registry);
@@ -140,7 +166,7 @@ mod tests {
             &app,
             "POST",
             PATH,
-            Some(&json!({"image": "registry.test/acme/api:1", "pullSecret": "api-registry"})),
+            Some(&json!({"image": "registry.test/acme/api:1", "pull": {"type": "secret", "name": "api-registry"}})),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -150,6 +176,8 @@ mod tests {
         );
         assert_eq!(body["platform"], "linux/arm64");
         assert_eq!(body["user"], "node");
+        assert_eq!(body["entrypoint"], json!(["docker-entrypoint.sh"]));
+        assert_eq!(body["cmd"], json!(["node", "server.js"]));
         assert!(body.get("unreadable").is_none(), "{body}");
         let sent = registry.sent.lock().unwrap().clone();
         assert!(
@@ -160,6 +188,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspection_uses_the_most_specific_repository_credential() {
+        let registry = Arc::new(Private::new());
+        let cluster = cluster(false);
+        let config = json!({"auths": {
+            "registry.test/acme/api": {"username":"me","password":"pw"},
+            "https://registry.test/acme/": {"username":"team","password":"other"},
+            "registry.test": {"username":"all","password":"other"},
+        }});
+        cluster.update(|s| {
+            s.secret_values.insert(
+                "shop/scoped".to_owned(),
+                BTreeMap::from([(
+                    ".dockerconfigjson".to_owned(),
+                    serde_json::to_vec(&config).unwrap(),
+                )]),
+            );
+        });
+        let app = app(&cluster, &registry);
+        let (_, body) = send(
+            &app,
+            "POST",
+            PATH,
+            Some(&json!({"image":"registry.test/acme/api:1","pull": {"type": "secret", "name": "scoped"}})),
+        )
+        .await;
+        assert_eq!(body["exposedPorts"][0]["port"], 3000, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_repository_credential_matches_whole_path_segments() {
+        let registry = Arc::new(Private::new());
+        let cluster = cluster(false);
+        cluster.update(|s| {
+            s.secret_values.insert(
+                "shop/scoped".to_owned(),
+                BTreeMap::from([(
+                    ".dockercfg".to_owned(),
+                    serde_json::to_vec(&json!({
+                        "registry.test/ac": {"username":"me","password":"pw"}
+                    }))
+                    .unwrap(),
+                )]),
+            );
+        });
+        let app = app(&cluster, &registry);
+        let (_, body) = send(
+            &app,
+            "POST",
+            PATH,
+            Some(&json!({"image":"registry.test/acme/api:1","pull": {"type": "secret", "name": "scoped"}})),
+        )
+        .await;
+        assert_eq!(body["unreadable"], "credentials", "{body}");
+    }
+
+    #[tokio::test]
     async fn a_secret_the_person_may_not_read_lends_nothing() {
         let registry = Arc::new(Private::new());
         let app = app(&cluster(true), &registry);
@@ -167,7 +251,7 @@ mod tests {
             &app,
             "POST",
             PATH,
-            Some(&json!({"image": "registry.test/acme/api:1", "pullSecret": "api-registry"})),
+            Some(&json!({"image": "registry.test/acme/api:1", "pull": {"type": "secret", "name": "api-registry"}})),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -185,7 +269,7 @@ mod tests {
             "POST",
             PATH,
             Some(&json!({"image": "registry.test/acme/api:1",
-                         "registry": {"server": "ghcr.io", "username": "me", "password": "pw"}})),
+                         "pull": {"type": "login", "server": "ghcr.io", "username": "me", "password": "pw"}})),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -203,7 +287,16 @@ mod tests {
             "POST",
             PATH,
             Some(&json!({"image": "registry.test/acme/api:1",
-                         "registry": {"server": "https://registry.test", "username": "me", "password": "pw"}})),
+                         "pull": {"type": "login", "server": "registry.test/other", "username": "me", "password": "pw"}})),
+        )
+        .await;
+        assert_eq!(body["unreadable"], "unauthorized");
+        let (_, body) = send(
+            &app,
+            "POST",
+            PATH,
+            Some(&json!({"image": "registry.test/acme/api:1",
+                         "pull": {"type": "login", "server": "https://registry.test", "username": "me", "password": "pw"}})),
         )
         .await;
         assert_eq!(body["exposedPorts"][0]["port"], 3000, "{body}");
@@ -221,7 +314,7 @@ mod tests {
             &app,
             "POST",
             PATH,
-            Some(&json!({"image": "registry.test/acme/api:1", "pullSecret": "api-registry"})),
+            Some(&json!({"image": "registry.test/acme/api:1", "pull": {"type": "secret", "name": "api-registry"}})),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -237,9 +330,15 @@ mod tests {
     #[tokio::test]
     async fn what_is_not_an_image_reference_is_a_bad_request() {
         let app = app(&cluster(false), &Arc::new(Private::new()));
-        let (status, body) =
-            send(&app, "POST", PATH, Some(&json!({"image": "Not An Image"}))).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        for image in [
+            "Not An Image",
+            "registry.test/acme/api-:1",
+            "acme/web..api:1",
+            "acme/web___api:1",
+        ] {
+            let (status, body) = send(&app, "POST", PATH, Some(&json!({"image": image}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
     }
 
     /// An HTTPS registry whose certificate CA A signed, holding `<address>/shop/web:1`.

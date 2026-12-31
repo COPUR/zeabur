@@ -52,10 +52,10 @@ sudo /var/lib/rancher/rke2/bin/kubectl \
 | Reloader、监控、告警、通知配置 | 各自保留，由原控制器继续运行 |
 | 项目的 `zeabur.com/project` 标签和显示信息 | 保留，不影响工作负载运行 |
 | 成员的 RoleBinding／ClusterRoleBinding | `helm uninstall` 会保留，需要自行删除 |
-| `zeabur-s3-destinations` | Chart 标记为保留的 Namespace，已添加的目的地和密钥留在其中 |
+| `zeabur-s3-destinations` | Chart 标记为保留的 Namespace，已添加的存放位置和密钥留在其中 |
 | Zeabur Identity | Chart 安装的 Identity 会停止，账号和签名密钥留在 `zeabur-identity` Namespace。自己运行的 Identity（`identity.enabled=false`）照常运行 |
 
-备份使用的密钥已复制到各备份所在的 Namespace，运行时不会再读取 S3 目的地列表。删除列表不会撤销这些密钥，也不会删除远程备份。
+备份使用的密钥已复制到各备份所在的 Namespace，运行时不会再读取存放位置列表。删除列表不会撤销这些密钥，也不会删除远程备份。
 
 维护页和自定义错误页在项目内有自己的工作负载、Service 和配置。移除 Zeabur 开源版不会把维护中的域名自动切回应用。需要恢复流量时，先按[维护模式](../configure/maintenance.mdx)完成切换。
 
@@ -83,7 +83,7 @@ kubectl get deployments,services,ingresses,configmaps,secrets --namespace zeabur
 helm uninstall zeabur --namespace zeabur --wait
 ```
 
-Chart 管理的 Deployment、Service、Ingress／HTTPRoute、ServiceAccount、生成的变更密钥和可选的 Proxy 都会移除，成员角色和 Namespace 准入策略也会移除。Zeabur 开源版运行时创建的成员 binding 不属于 chart，会保留下来，删除方式见[成员权限和准入策略](#成员权限和准入策略)。
+Chart 管理的 Deployment、Service、Ingress／HTTPRoute、ServiceAccount 和生成的变更密钥都会移除，成员角色和 Namespace 准入策略也会移除。Zeabur 开源版运行时创建的成员 binding 不属于 chart，会保留下来，删除方式见[成员权限和准入策略](#成员权限和准入策略)。
 
 你预先创建的 OAuth client 机密变量、外部指定的变更密钥或 CA 配置文件不属于 chart，会保留。通过界面创建的 `zeabur-settings` 配置文件也不会随 chart 卸载。先检查这些对象是否仍有用途，再逐一删除。不需要为了移除界面而删除整个 Namespace。
 
@@ -100,11 +100,11 @@ kubectl get storageclasses
 
 应用和卷都还在，公开网址和数据库连接的结果与移除前相同。Zeabur 开源版的网址不再提供界面，之后用 kubectl、Helm 或原来的 GitOps 工具调整配置。
 
-确认数据库和备份 operator 仍在，并在下一次按原定时间运行备份后查看结果。卸载 Zeabur 开源版 chart 也会卸载 chart 中的 Proxy。VictoriaLogs 本身会保留，但 Zeabur 开源版的历史日志入口会消失。
+确认数据库和备份 operator 仍在，并在下一次按原定时间运行备份后查看结果。VictoriaLogs 本身会保留，但 Zeabur 开源版的历史日志入口会消失。
 
 ## 成员权限和准入策略
 
-卸载 Chart 会移除 `zeabur-member`、项目的聚合 ClusterRole、其规则集，以及 `zeabur-project-namespace` ValidatingAdmissionPolicy 和 binding。
+卸载 Chart 会移除 `zeabur-member`、项目的聚合 ClusterRole、其规则集，以及 `zeabur-project-namespace`、`zeabur-project-middlewares` 这两个 ValidatingAdmissionPolicy 和 binding。
 
 Chart 也会移除 `zeabur-system-hosts` 策略和对应的 binding，之后项目可以使用 Zeabur 开源版或 Zeabur Identity 的域名。见 [Zeabur 开源版和 Zeabur Identity 的域名](../reference/security.mdx#zeabur-开源版和-zeabur-identity-的域名)。
 
@@ -126,11 +126,11 @@ kubectl delete rolebindings,clusterrolebindings --all-namespaces \
   -l app.kubernetes.io/managed-by=zeabur,zeabur.com/api-token
 ```
 
-## 清理临时工具和目的地信息
+## 清理临时工具和存放位置信息
 
 ### 终端对象
 
-移除 chart 时，`zeabur-terminals` Namespace 和其中的 tools 副本会一起删除，服务器终端副本则会保留。关闭终端后，列出仍在的服务器终端副本：
+移除 chart 时，`zeabur-terminals` Namespace 和其中的 tools 副本会一起删除，服务器终端副本则会保留。关闭终端后，用 `kubectl get pods -n kube-system` 查找自己复制 `kubectl debug` 命令创建的 Pod。要列出 Zeabur 开源版创建且仍留在集群中的服务器终端 Pod，请运行：
 
 ```sh
 kubectl get pods --namespace kube-system -l zeabur.com/server-terminal
@@ -152,16 +152,16 @@ kubectl delete namespace zeabur-node-shell --ignore-not-found
 
 删除终端副本不会自动还原在服务器终端中对主机所做的修改。
 
-### S3 目的地
+### 存放位置
 
-`zeabur-s3-destinations` 会保留已添加的目的地和密钥。要继续管理备份，就保留这个 Namespace。确定不再需要列表和原始凭证后，先查看对象，再删除此专用 Namespace：
+`zeabur-s3-destinations` 会保留已添加的存放位置和密钥。要继续管理备份，就保留这个 Namespace。确定不再需要列表和原始凭证后，先查看对象，再删除此专用 Namespace：
 
 ```sh
 kubectl get configmaps,secrets --namespace zeabur-s3-destinations
 kubectl delete namespace zeabur-s3-destinations
 ```
 
-这只会删除目的地列表和其中的机密变量，不会删除远程 bucket、备份，也不会删除已复制到其他 Namespace 的机密变量。要撤销密钥，先更新仍在使用这个密钥的备份，再到存储服务中停用密钥。
+这只会删除存放位置列表和其中的机密变量，不会删除远程 bucket、备份，也不会删除已复制到其他 Namespace 的机密变量。要撤销密钥，先更新仍在使用这个密钥的备份，再到存储服务中停用密钥。
 
 ## 同时移除 Zeabur Identity
 
@@ -210,7 +210,7 @@ kubectl delete namespace zeabur
 sudo zeatend uninstall
 ```
 
-命令会先列出要移除和保留的内容，确认后才开始。命令会移除 K3s、RKE2 或 KubeSolo 和数据，以及 Zeatend 写入的文件，集群上所有工作负载都会停止。由 Zeabur 开源版 0.2 安装的服务器也由 Zeatend 接管，同样用这条命令。集群是你自己装的，就用发行版自带的卸载脚本，例如 `k3s-uninstall.sh`。
+命令会先列出要移除和保留的内容，确认后才开始。命令会移除 K3s 或 RKE2 和数据，以及 Zeatend 写入的文件，集群上所有工作负载都会停止。由 Zeabur 开源版 0.2 安装的服务器也由 Zeatend 接管，同样用这条命令。如果服务器用的是 KubeSolo，请用 [Zeatend 0.2.1](https://github.com/zeabur-oss/zeatend/releases/tag/v0.2.1)。集群是你自己装的，就用发行版自带的卸载脚本，例如 `k3s-uninstall.sh`。
 
 不加 `--delete-volumes` 时，`zeatend uninstall` 会保留 `/var/lib/zeabur/storage` 中的 local-path 数据和 `/var/lib/longhorn` 中的 replica 数据。即使保留原始数据目录，也仍需要对应的 PV／PVC 和存储系统信息，才能重新接入服务。确认已有可还原的备份后，再决定如何处理这些目录。
 

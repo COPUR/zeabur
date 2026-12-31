@@ -22,8 +22,7 @@ mod tests {
     use zeabur_kube::{Identity, NamespaceObjects, SecretSummary, ServedResource};
     use zeabur_telemetry::Feature;
 
-    use crate::common::app;
-    use crate::support::{TestApi, of_replica_set, recorder, replica_set, taken};
+    use crate::support::{TestApi, fixed_app as app, of_replica_set, recorder, replica_set, taken};
 
     const SECRET_VALUE: &str = "correct-horse-battery-staple";
 
@@ -277,6 +276,41 @@ mod tests {
     async fn the_local_session_offers_no_sign_out() {
         let session = get(&cluster(), "/api/v1/session").await;
         assert_eq!(session, json!({"signsIn": false}));
+    }
+
+    #[tokio::test]
+    async fn member_project_titles_only_read_namespaces() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            let shop = s
+                .namespaces
+                .iter_mut()
+                .find(|ns| ns.metadata.name.as_deref() == Some("shop"))
+                .unwrap();
+            shop.metadata
+                .annotations
+                .get_or_insert_default()
+                .insert("zeabur.com/display-name".to_owned(), "Store".to_owned());
+        });
+        let recorded = zeabur_kube::recording::Recording::new(cluster.clone());
+        let api = TestApi::new(&recorded).router();
+        let path = "/api/v1/project-names";
+        let (status, list) = crate::common::send(&api, "GET", path, None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["items"][0]["displayName"], "Store");
+        assert_eq!(recorded.tally().get("namespaces"), Some(&1));
+        assert!(
+            !recorded
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("namespace_workloads ")
+                    || call.starts_with("namespace_objects "))
+        );
+        cluster.update(|s| s.granted_reads = Some(BTreeSet::new()));
+        assert_eq!(
+            crate::common::send(&api, "GET", path, None).await.0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]
@@ -780,6 +814,10 @@ mod tests {
         let open = get(&cluster, "/api/v1/projects/shop").await;
         let reach = &open["extensions"]["networkPolicy"];
         assert_eq!(reach["policies"], json!([]));
+        assert_eq!(
+            reach["project"],
+            json!({"closed": false, "from": [], "others": []})
+        );
         assert_eq!(reach["services"][0]["fromIngressController"], "allowed");
         cluster.update(|s| {
             s.dynamic.push(
@@ -849,40 +887,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_isolation_drafts_create_and_delete_the_projects_policies_and_plan() {
+    async fn who_can_connect_is_a_draft_that_plans_from_the_policies_as_they_are() {
+        let url = "/api/v1/projects/shop/network-policy/reach";
         let cluster = cluster();
-        let isolate = get(&cluster, "/api/v1/projects/shop/network-policy/isolate").await;
-        plans_cleanly(&cluster, &isolate).await;
-        assert_eq!(isolate["changes"][0]["op"], "create");
-        assert_eq!(
-            isolate["changes"][0]["object"]["metadata"]["name"],
-            "zeabur-project"
-        );
-        assert_eq!(
-            isolate["changes"][0]["object"]["metadata"]["namespace"],
-            "shop"
-        );
-        let allow = get(
-            &cluster,
-            "/api/v1/projects/shop/network-policy/allow?from=blog",
-        )
-        .await;
-        assert_eq!(
-            allow["changes"][0]["object"]["metadata"]["name"],
-            "zeabur-allow-from-blog"
-        );
-        plans_cleanly(&cluster, &allow).await;
-        let disallow = get(
-            &cluster,
-            "/api/v1/projects/shop/network-policy/disallow?policy=zeabur-allow-from-blog",
-        )
-        .await;
-        assert_eq!(disallow["changes"][0]["op"], "delete");
-        assert_eq!(disallow["changes"][0]["name"], "zeabur-allow-from-blog");
-        assert_eq!(
-            disallow["changes"][0]["resource"]["resource"],
-            "networkpolicies"
-        );
         cluster.update(|s| {
             s.served.push(ServedResource::readable(
                 "networking.k8s.io",
@@ -891,26 +898,37 @@ mod tests {
                 "NetworkPolicy",
                 true,
             ));
-            s.dynamic.push(
-                serde_json::from_value(json!({
-                    "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
-                    "metadata": {"name": "zeabur-allow-from-blog", "namespace": "shop",
-                        "resourceVersion": "3"},
-                    "spec": {"podSelector": {}}
-                }))
-                .unwrap(),
-            );
         });
-        plans_cleanly(&cluster, &disallow).await;
-        for url in [
-            "/api/v1/projects/shop/network-policy/allow",
-            "/api/v1/projects/shop/network-policy/allow?from=shop",
-            "/api/v1/projects/shop/network-policy/allow?from=Not%20A%20Name",
-            "/api/v1/projects/shop/network-policy/disallow?policy=",
-        ] {
-            let (status, ..) = call(app(&cluster), "GET", url).await;
+        let close = get(&cluster, &format!("{url}?closed=true&from=blog")).await;
+        let names: Vec<_> = close["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| &c["object"]["metadata"]["name"])
+            .collect();
+        assert_eq!(names, ["zeabur-allow-from-blog", "zeabur-project"]);
+        plans_cleanly(&cluster, &close).await;
+        cluster.update(|s| {
+            for change in close["changes"].as_array().unwrap() {
+                let mut policy = change["object"].clone();
+                policy["metadata"]["resourceVersion"] = json!("3");
+                s.dynamic.push(serde_json::from_value(policy).unwrap());
+            }
+        });
+        let open = get(&cluster, url).await;
+        assert_eq!(open["changes"][1]["op"], "delete", "{open}");
+        plans_cleanly(&cluster, &open).await;
+        for from in ["shop", "Not%20A%20Name", ""] {
+            let url = format!("{url}?closed=true&from={from}");
+            let (status, ..) = call(app(&cluster), "GET", &url).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url}");
         }
+        cluster.update(|s| {
+            s.forbidden_in_namespaces
+                .insert("networkpolicies.networking.k8s.io".to_owned());
+        });
+        let (status, ..) = call(app(&cluster), "GET", url).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1018,7 +1036,12 @@ mod tests {
             [&json!("k8up"), &json!("velero"), &json!("cloudnative-pg")]
         );
         assert_eq!(backups["errors"][0]["details"]["kind"], "schedules");
-        assert_eq!(backups.get("cluster"), None);
+        assert_eq!(whole(&backups)["state"], "unknown");
+    }
+
+    /// The row of the whole project.
+    fn whole(backups: &Value) -> &Value {
+        backups["coverage"].as_array().unwrap().last().unwrap()
     }
 
     #[tokio::test]
@@ -1034,7 +1057,7 @@ mod tests {
             .unwrap()
         };
         let coverage = get(&cluster, "/api/v1/projects/shop/backups").await;
-        assert_eq!(coverage["cluster"], json!({"type": "noVelero"}));
+        assert_eq!(whole(&coverage)["state"], "unscheduled");
 
         cluster.update(|s| {
             for (resource, kind) in [("schedules", "Schedule"), ("backups", "Backup")] {
@@ -1049,7 +1072,7 @@ mod tests {
             crate::velero::run_velero(s, "velero");
         });
         let coverage = get(&cluster, "/api/v1/projects/shop/backups").await;
-        assert_eq!(coverage["cluster"], json!({"type": "notCovered"}));
+        assert_eq!(whole(&coverage)["state"], "unscheduled");
 
         cluster.update(|s| {
             s.dynamic.push(velero(
@@ -1060,7 +1083,7 @@ mod tests {
             ));
         });
         let coverage = get(&cluster, "/api/v1/projects/shop/backups").await;
-        assert_eq!(coverage["cluster"], json!({"type": "waiting"}));
+        assert_eq!(whole(&coverage)["state"], "waiting");
 
         cluster.update(|s| {
             s.dynamic.push(velero(
@@ -1071,10 +1094,8 @@ mod tests {
             ));
         });
         let coverage = get(&cluster, "/api/v1/projects/shop/backups").await;
-        assert_eq!(
-            coverage["cluster"],
-            json!({"type": "last", "at": "2026-10-23T03:10:00Z", "outcome": "succeeded"})
-        );
+        assert_eq!(whole(&coverage)["state"], "ok");
+        assert_eq!(whole(&coverage)["restorableTo"], "2026-10-23T03:10:00Z");
     }
 
     /// A claim of a StatefulSet a `MariaDB` controls and a claim a CloudNativePG `Cluster`
@@ -1135,11 +1156,13 @@ mod tests {
             );
         });
 
+        let rows = |backups: &Value| -> Vec<String> {
+            let coverage = backups["coverage"].as_array().unwrap();
+            let name = |c: &Value| c["target"]["name"].as_str().unwrap().to_owned();
+            coverage.iter().map(name).collect()
+        };
         let backups = get(&cluster, "/api/v1/projects/shop/backups").await;
-        assert_eq!(
-            backups["unscheduled"],
-            json!([{"kind": "volume", "name": "uploads"}, {"kind": "database", "name": "pg", "engine": "postgresql"}])
-        );
+        assert_eq!(rows(&backups), ["uploads", "pg", "shop"]);
         let gaps = get(&cluster, "/api/v1/projects/shop/gaps").await;
         let subjects = |rule: &str| -> Vec<&str> {
             gaps["items"]
@@ -1159,10 +1182,8 @@ mod tests {
         });
         let refused = get(&cluster, "/api/v1/projects/shop/backups").await;
         assert_eq!(
-            refused["unscheduled"],
-            json!([{"kind": "volume", "name": "storage-mariadb-0"},
-                   {"kind": "volume", "name": "uploads"},
-                   {"kind": "database", "name": "pg", "engine": "postgresql"}])
+            rows(&refused),
+            ["storage-mariadb-0", "uploads", "pg", "shop"]
         );
         assert_eq!(refused["errors"][0]["details"]["kind"], "statefulsets");
     }
@@ -1246,7 +1267,8 @@ mod tests {
                     "metadata": {"name": "web", "namespace": "shop"},
                     "spec": {"builderRef": "dockerfile",
                         "source": {"type": "git", "git": {"url": "https://example.com/acme/web", "ref": "main"}}},
-                    "status": {"latestImage": "zot:5000/shop/web:main-1-abc@sha256:00"}
+                    "status": {"lastSuccessfulRun": {"name": "web-x0",
+                        "image": "zot:5000/shop/web:main-1-abc@sha256:00"}}
                 }))
                 .unwrap(),
             );
@@ -1281,6 +1303,86 @@ mod tests {
             builds["runs"]["items"][0]["containers"],
             json!(["fetch", "build"])
         );
+        assert_eq!(builds["runs"]["items"][0].get("node"), None);
+    }
+
+    #[tokio::test]
+    async fn a_build_names_the_node_of_the_builder_that_ran_it() {
+        let node = async |daemon: Value, status: Value| {
+            let cluster = cluster();
+            cluster.update(|s| {
+                for (resource, kind) in [("builds", "Build"), ("buildruns", "BuildRun")] {
+                    s.served.push(ServedResource::readable(
+                        "builder.zeabur.com",
+                        "v1alpha1",
+                        resource,
+                        kind,
+                        true,
+                    ));
+                }
+                s.dynamic.push(
+                    serde_json::from_value(json!({
+                        "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "BuildRun",
+                        "metadata": {"name": "web-x1", "namespace": "shop",
+                            "creationTimestamp": "2026-10-23T08:00:00Z"},
+                        "spec": {"buildRef": "web",
+                            "revision": "1ce75d01b6978863647da42557a707a479da3a51"},
+                        "status": status
+                    }))
+                    .unwrap(),
+                );
+                // A build before it, which the same buildkitd ran.
+                s.dynamic.push(
+                    serde_json::from_value(json!({
+                        "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "BuildRun",
+                        "metadata": {"name": "web-x0", "namespace": "shop",
+                            "creationTimestamp": "2026-10-23T07:00:00Z"},
+                        "spec": {"buildRef": "web",
+                            "revision": "1ce75d01b6978863647da42557a707a479da3a51"},
+                        "status": {"phase": "Succeeded", "buildkitdInstance": "buildkitd-shop-0",
+                            "completionTime": "2026-10-23T07:05:00Z"}
+                    }))
+                    .unwrap(),
+                );
+                if let Some(objects) = s.objects.get_mut("shop") {
+                    objects.pods.push(
+                        serde_json::from_value(json!({
+                            "metadata": {"name": "web-x1-abcde", "namespace": "shop",
+                                "labels": {"builder.zeabur.com/buildrun": "web-x1"}},
+                            "spec": {"nodeName": "job-node",
+                                "containers": [{"name": "build"}]}
+                        }))
+                        .unwrap(),
+                    );
+                }
+                s.objects.insert(
+                    "builder-system".to_owned(),
+                    NamespaceObjects {
+                        namespace: "builder-system".to_owned(),
+                        pods: vec![
+                            serde_json::from_value(json!({
+                                "metadata": {"name": "buildkitd-shop-0",
+                                    "namespace": "builder-system", "creationTimestamp": daemon},
+                                "spec": {"nodeName": "daemon-node", "containers": []}
+                            }))
+                            .unwrap(),
+                        ],
+                        ..NamespaceObjects::default()
+                    },
+                );
+            });
+            let builds = get(&cluster, "/api/v1/projects/shop/builds").await;
+            let runs = builds["runs"]["items"].as_array().unwrap();
+            let run = runs.iter().find(|run| run["name"] == "web-x1").unwrap();
+            run["node"].clone()
+        };
+        let (during, later) = (json!("2026-10-23T07:59:00Z"), json!("2026-10-23T09:00:00Z"));
+        let finished = json!({"phase": "Succeeded", "buildkitdInstance": "buildkitd-shop-0",
+            "completionTime": "2026-10-23T08:05:00Z"});
+        assert_eq!(node(during.clone(), finished.clone()).await, "daemon-node");
+        assert_eq!(node(later, finished).await, Value::Null, "another ran it");
+        let waits = json!({"phase": "Pending"});
+        assert_eq!(node(during, waits).await, Value::Null, "none runs it yet");
     }
 
     /// The test cluster with a custom resource besides the built-in kinds.
@@ -1655,12 +1757,20 @@ mod tests {
         let cluster = cluster();
         let binary = vec![0xFF, 0x00, 0x80, b'\n'];
         cluster.update(|s| {
+            s.objects.get_mut("shop").unwrap().secrets[0]
+                .secret
+                .metadata
+                .resource_version = Some("v-read".to_owned());
             s.secret_values
                 .get_mut("shop/db")
                 .unwrap()
                 .insert("blob".to_owned(), binary.clone());
         });
         let secret = get(&cluster, "/api/v1/projects/shop/objects/core/v1/secrets/db").await;
+        assert_eq!(
+            secret.pointer("/origin/resourceVersion"),
+            Some(&json!("v-read"))
+        );
         assert!(secret.get("status").is_none(), "a Secret has no status");
         let yaml = secret["yaml"].as_str().unwrap();
         let value = |key: &str| {
@@ -2023,67 +2133,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_nodes_memory_splits_into_system_components_services_and_free() {
+    async fn a_service_on_two_nodes_has_its_projects_rights() {
         let cluster = with_nodes();
-        let mut pod = String::new();
         cluster.update(|s| {
-            for (resource, kind, namespaced) in [
-                ("nodes", "NodeMetrics", false),
-                ("pods", "PodMetrics", true),
-            ] {
-                s.served.push(ServedResource::readable(
-                    "metrics.k8s.io",
-                    "v1beta1",
-                    resource,
-                    kind,
-                    namespaced,
-                ));
-            }
+            let shop = s.objects.get_mut("shop").unwrap();
+            shop.deployments
+                .first_mut()
+                .unwrap()
+                .metadata
+                .creation_timestamp =
+                Some(serde_json::from_value(json!("2026-01-02T03:04:05Z")).unwrap());
+            let first = shop.pods.first_mut().unwrap();
+            first
+                .metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .insert("pod-template-hash".to_owned(), "5d8f".to_owned());
+            let mut other = first.clone();
+            other.metadata.name = Some("web-2".to_owned());
+            other.spec.as_mut().unwrap().node_name = Some("vps-2".to_owned());
+            shop.pods.push(other);
+            s.forbidden_writes.insert("Namespace/shop".to_owned());
+            s.refused_rights.insert("get pods/log".to_owned());
+        });
+        let data = get(&cluster, "/api/v1/cluster/nodes/vps-1/services").await;
+        let actions = data.pointer("/items/0/actions").unwrap();
+        assert_eq!(actions.get("name"), Some(&json!("web")));
+        assert_eq!(actions.get("kind"), Some(&json!("Deployment")));
+        assert_eq!(actions.get("elsewhere"), Some(&json!(true)));
+        assert_eq!(actions.get("canChange"), Some(&json!(false)));
+        assert_eq!(actions.get("canReadLogs"), Some(&json!(false)));
+        assert!(data.pointer("/items/0/usage").is_none());
+        assert_eq!(
+            actions.get("createdAt"),
+            Some(&json!("2026-01-02T03:04:05Z"))
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_placement_is_unknown() {
+        let cluster = with_nodes();
+        cluster.update(|s| {
+            let shop = s.objects.get_mut("shop").unwrap();
+            shop.pods
+                .first_mut()
+                .unwrap()
+                .metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .insert("pod-template-hash".to_owned(), "5d8f".to_owned());
+            s.forbidden_resources.insert("pods".to_owned());
+        });
+        let data = get(&cluster, "/api/v1/cluster/nodes/vps-1/services").await;
+        let actions = data.pointer("/items/0/actions").unwrap();
+        assert!(actions.get("elsewhere").is_none(), "{actions}");
+    }
+
+    #[tokio::test]
+    async fn missing_cpu_does_not_hide_node_memory() {
+        let cluster = with_nodes();
+        cluster.update(|s| {
+            s.served.push(ServedResource::readable(
+                "metrics.k8s.io",
+                "v1beta1",
+                "nodes",
+                "NodeMetrics",
+                false,
+            ));
             s.dynamic.push(
                 serde_json::from_value(json!({
                     "apiVersion": "metrics.k8s.io/v1beta1", "kind": "NodeMetrics",
-                    "metadata": {"name": "vps-1"},
-                    "usage": {"cpu": "480m", "memory": "1Gi"}
-                }))
-                .unwrap(),
-            );
-            pod = s.objects["shop"].pods[0].metadata.name.clone().unwrap();
-        });
-        let list = get(&cluster, "/api/v1/cluster/nodes").await;
-        assert!(
-            list["items"][0].get("memory").is_some(),
-            "a node without pod samples still splits: {list}"
-        );
-        cluster.update(|s| {
-            s.dynamic.push(
-                serde_json::from_value(json!({
-                    "apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
-                    "metadata": {"name": pod, "namespace": "shop"},
-                    "timestamp": "2026-10-16T08:00:00Z", "window": "15s",
-                    "containers": [{"name": "web", "usage": {"cpu": "2m", "memory": "256Mi"}}]
+                    "metadata": {"name": "vps-1"}, "usage": {"memory": "1Gi"}
                 }))
                 .unwrap(),
             );
         });
         let list = get(&cluster, "/api/v1/cluster/nodes").await;
         assert_eq!(
-            list["items"][0]["memory"],
-            json!({
-                "systemBytes": 768 << 20,
-                "componentsBytes": 0,
-                "servicesBytes": 256 << 20,
-                "freeBytes": 1 << 30,
-            })
+            list.pointer("/items/0/usage"),
+            Some(&json!({"memory": "1Gi"}))
         );
-
-        cluster.update(|s| {
-            s.forbidden_resources
-                .insert("pods.metrics.k8s.io".to_owned());
-        });
-        let list = get(&cluster, "/api/v1/cluster/nodes").await;
-        assert!(list["items"][0].get("memory").is_none(), "{list}");
-        assert_eq!(list["items"][0]["usage"]["memory"], "1Gi");
-        assert_eq!(list["errors"][0]["details"]["kind"], "pods");
     }
 
     #[tokio::test]
@@ -2218,20 +2349,25 @@ mod tests {
         let cluster = cluster();
         let recent: Event = serde_json::from_value(json!({
             "metadata": {"name": "recent", "namespace": "kube-system"},
-            "eventTime": Timestamp::now().to_string(),
+            "eventTime": crate::support::now().to_string(),
             "regarding": {"kind": "Node", "name": "vps-1", "apiVersion": "v1"},
             "type": "Warning", "reason": "NodeNotReady", "note": "x",
             "reportingController": "test", "reportingInstance": "test", "action": "x"
         }))
         .unwrap();
         cluster.update(|s| {
-            s.events.insert("kube-system".to_owned(), vec![recent]);
+            let mut expired = recent.clone();
+            expired.metadata.name = Some("expired".to_owned());
+            expired.event_time.as_mut().unwrap().0 =
+                crate::support::now() - SignedDuration::from_secs(3601);
+            s.events
+                .insert("kube-system".to_owned(), vec![expired, recent]);
         });
         let all = get(&cluster, "/api/v1/cluster/events").await;
-        assert_eq!(all["totalSize"], 8);
+        assert!(names(&all).iter().any(|name| name == "expired"));
         let newest = get(&cluster, "/api/v1/cluster/events?limit=1").await;
-        assert_eq!(names(&newest).len(), 1);
-        assert_eq!(newest["totalSize"], 8);
+        assert_eq!(names(&newest), ["recent"]);
+        assert_eq!(newest["totalSize"], all["totalSize"]);
         assert_eq!(all["items"][0]["id"], "projects/kube-system/events/recent");
         assert_eq!(all["partial"], false);
         let warnings = get(
@@ -2265,7 +2401,7 @@ mod tests {
             |namespace: &str, r#type: &str, reason: &str, kind: &str, about: &str| -> Event {
                 serde_json::from_value(json!({
                     "metadata": {"name": format!("{about}.{reason}"), "namespace": namespace},
-                    "eventTime": Timestamp::now().to_string(),
+                    "eventTime": crate::support::now().to_string(),
                     "regarding": {"kind": kind, "name": about, "apiVersion": "v1",
                         "namespace": (kind != "Node").then_some(namespace)},
                     "type": r#type, "reason": reason, "note": format!("Something about {reason}"),
@@ -2298,7 +2434,7 @@ mod tests {
                         "spec": {"containers": [{"name": "app"}]},
                         "status": {"phase": "Running", "conditions": [{"type": "Ready",
                             "status": "True",
-                            "lastTransitionTime": (Timestamp::now() + SignedDuration::from_secs(5)).to_string()}]}
+                            "lastTransitionTime": (crate::support::now() + SignedDuration::from_secs(5)).to_string()}]}
                     }))
                     .unwrap(),
                 ];
@@ -2933,7 +3069,7 @@ mod tests {
         assert_eq!(keep["maximum"], *days.end());
         assert_eq!(
             variant("BackupsPlanRequest", "restore")["into"]["maxLength"],
-            zeabur_modules::velero::cluster::NAMESPACE_MAX
+            zeabur_model::kernel::dns::LABEL_MAX
         );
     }
 
@@ -2963,9 +3099,7 @@ mod tests {
             Some(json!("#/components/schemas/ServiceMetrics"))
         );
         for id in [
-            "getAllowChanges",
-            "getDisallowChanges",
-            "getIsolationChanges",
+            "getReachChanges",
             "previewBuildOptions",
             "previewImageService",
             "getPrivateAddress",
@@ -3060,8 +3194,15 @@ mod tests {
     /// `op`, as JSON Patch does.
     #[test]
     fn every_response_union_tags_by_type() {
-        const REQUESTS: [(&str, &str); 6] = [
+        const REQUESTS: [(&str, &str); 11] = [
+            ("AiBuilderRequest", "the body of the AI builder plan"),
             ("Change", "the changes of a project plan request"),
+            ("EnvEdit", "the edits of an environment change"),
+            (
+                "EnvEdit_SecretValueFrom",
+                "the edits of the build variables",
+            ),
+            ("DataEdit", "the edits of a ConfigMap or Secret change"),
             ("MemberChange", "the changes of a members plan request"),
             ("BackupsPlanRequest", "the body of the cluster backups plan"),
             ("OpenTerminal", "the terminal to open"),
@@ -3073,6 +3214,7 @@ mod tests {
                 "S3DestinationsPlanRequest",
                 "the body of the S3 destinations plan",
             ),
+            ("PatchOperation", "an operation of a JSON Patch"),
         ];
         let schemas = described_schemas();
         let mut unions = BTreeMap::new();
@@ -3145,10 +3287,9 @@ mod tests {
             assert_eq!(found["maxLength"], max, "{found}");
             assert_eq!(found["pattern"], pattern, "{found}");
         };
-        let backups = zeabur_modules::velero::cluster::NAMESPACE_MAX;
         rule(
             &variant("BackupsPlanRequest", "restore")["into"],
-            backups,
+            LABEL_MAX,
             DNS_LABEL_PATTERN,
         );
         rule(&schemas["ProjectName"], LABEL_MAX, DNS_LABEL_PATTERN);

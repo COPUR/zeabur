@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use k8s_openapi::api::core::v1::{Namespace, Pod};
+use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 #[expect(
     clippy::disallowed_types,
@@ -29,7 +30,7 @@ use crate::objects::{AccessRules, ResourceRef, ServedResource};
 use crate::port::{
     Answer, Cluster, ClusterError, ClusterEvents, ClusterPods, ClusterWorkloads, EachObject,
     ExecRequest, ExecSession, ExecStream, ExitStatus, Identity, IssuedToken, LogLines, LogOptions,
-    NamespaceObjects, ObjectStates, RawList, ServicePort, WriteRequest, Written,
+    NamespaceObjects, RawList, ServicePort, WriteRequest, Written,
 };
 
 /// Wraps a [`Cluster`] and logs each call made through it; a clone shares the log.
@@ -38,6 +39,7 @@ pub struct Recording<C> {
     inner: C,
     calls: Arc<Mutex<Vec<String>>>,
     lost: Option<String>,
+    retry: Option<String>,
     held: Option<(String, Arc<Semaphore>)>,
 }
 
@@ -48,6 +50,7 @@ impl<C> Recording<C> {
             inner,
             calls: Arc::default(),
             lost: None,
+            retry: None,
             held: None,
         }
     }
@@ -58,6 +61,15 @@ impl<C> Recording<C> {
     pub fn losing_answers_to(self, name: &str) -> Self {
         Self {
             lost: Some(name.to_owned()),
+            ..self
+        }
+    }
+
+    /// Repeat a stored write and return the second answer.
+    #[must_use]
+    pub fn retrying_writes_of(self, name: &str) -> Self {
+        Self {
+            retry: Some(name.to_owned()),
             ..self
         }
     }
@@ -206,13 +218,13 @@ impl<C: Cluster> Cluster for Recording<C> {
         self.inner.port_forward(namespace, pod, port)
     }
 
-    fn reveal_secret<'a>(
+    fn reveal_versioned_secret<'a>(
         &'a self,
         namespace: &'a str,
         name: &'a str,
-    ) -> Answer<'a, BTreeMap<String, Vec<u8>>> {
+    ) -> Answer<'a, crate::port::RevealedSecret> {
         self.note(format!("reveal_secret {namespace}/{name}"));
-        self.inner.reveal_secret(namespace, name)
+        self.inner.reveal_versioned_secret(namespace, name)
     }
 
     fn request_token<'a>(
@@ -302,6 +314,16 @@ impl<C: Cluster> Cluster for Recording<C> {
         self.inner.list_metadata(resource, namespace)
     }
 
+    fn named_metadata<'a>(
+        &'a self,
+        resource: &'a ResourceRef,
+        namespace: Option<&'a str>,
+        name: &'a str,
+    ) -> Answer<'a, Vec<ObjectMeta>> {
+        self.note(scoped("named_metadata", resource, namespace));
+        self.inner.named_metadata(resource, namespace, name)
+    }
+
     fn list_served_metadata<'a>(
         &'a self,
         resource: &'a ResourceRef,
@@ -335,6 +357,18 @@ impl<C: Cluster> Cluster for Recording<C> {
         self.inner.list_raw(resource, namespace)
     }
 
+    fn list_raw_labelled<'a>(
+        &'a self,
+        resource: &'a ResourceRef,
+        namespace: Option<&'a str>,
+        key: &'a str,
+        value: &'a str,
+    ) -> Answer<'a, RawList> {
+        self.note(scoped("list_raw_labelled", resource, namespace));
+        self.inner
+            .list_raw_labelled(resource, namespace, key, value)
+    }
+
     fn list_labelled<'a>(
         &'a self,
         resource: &'a ResourceRef,
@@ -344,6 +378,11 @@ impl<C: Cluster> Cluster for Recording<C> {
     ) -> Answer<'a, Vec<ObjectMeta>> {
         self.note(scoped("list_labelled", resource, namespace));
         self.inner.list_labelled(resource, namespace, key, value)
+    }
+
+    fn list_events<'a>(&'a self, namespace: &'a str, fields: &'a str) -> Answer<'a, Vec<Event>> {
+        self.note(format!("list_events {namespace} {fields}"));
+        self.inner.list_events(namespace, fields)
     }
 
     /// Edge: passes the port's answer on, of any kind.
@@ -364,20 +403,6 @@ impl<C: Cluster> Cluster for Recording<C> {
         self.inner.get_object(resource, namespace, name)
     }
 
-    fn watch_object<'a>(
-        &'a self,
-        resource: &'a ResourceRef,
-        namespace: Option<&'a str>,
-        name: &'a str,
-        timeout: std::time::Duration,
-    ) -> ObjectStates<'a> {
-        self.note(format!(
-            "{} {name}",
-            scoped("watch_object", resource, namespace)
-        ));
-        self.inner.watch_object(resource, namespace, name, timeout)
-    }
-
     fn write<'a>(&'a self, request: &'a WriteRequest) -> Answer<'a, Written> {
         self.note(format!("write {}", request.target.name));
         if request.dry_run {
@@ -396,6 +421,9 @@ impl<C: Cluster> Cluster for Recording<C> {
                 permit.forget();
             }
             let answer = self.inner.write(request).await?;
+            if self.retry.as_deref() == Some(name) {
+                return self.inner.write(request).await;
+            }
             if !lost {
                 return Ok(answer);
             }

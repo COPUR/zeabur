@@ -8,7 +8,7 @@
 //!
 //! A URL is fetched only when its host is the location's endpoint, so a changed status cannot
 //! send Zeabur's requests elsewhere, and only at addresses the server may reach
-//! ([`zeabur_http::Reach`]).
+//! ([`Reach`]).
 //!
 //! [velero-download]: https://velero.io/docs/v1.17/api-types/downloadrequest/
 //! [s3-ssec]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/ServerSideEncryptionCustomerKeys.html
@@ -21,7 +21,13 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http_body_util::Empty;
 use hyper_util::client::legacy::Client;
-use zeabur_http::{self, Connector, IDLE, Tls, connector, describe, pooled, refuse_named};
+use md5::{Digest as _, Md5};
+use zeabur_core::message::Message;
+use zeabur_core::problem::{Kind, Problem};
+use zeabur_http::{self, Connector, IDLE, Reach, Tls, connector, describe, pooled};
+
+use crate::cluster::s3::Said;
+use crate::error::ApiError;
 
 /// How long the store may take to start answering.
 const FIRST_BYTE: Duration = Duration::from_secs(30);
@@ -30,7 +36,9 @@ const FIRST_BYTE: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct Fetcher {
     client: Result<Client<Connector, Empty<Bytes>>, String>,
-    reach: zeabur_http::Reach,
+    reach: Reach,
+    /// The server's own extra CAs, which a location with its own CA trusts too.
+    trusted_ca: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Fetcher {
@@ -42,14 +50,28 @@ impl std::fmt::Debug for Fetcher {
 }
 
 impl Fetcher {
-    /// A client that connects where `reach` allows and trusts what `tls` trusts.
+    /// A client that connects where `reach` allows and trusts what `tls` trusts, which is the
+    /// platform's roots and `trusted_ca`.
     #[must_use]
-    pub fn new(reach: zeabur_http::Reach, tls: &Tls) -> Self {
-        let client = tls
-            .as_ref()
-            .map(|tls| pooled(connector(reach, tls), IDLE))
-            .map_err(Clone::clone);
-        Self { client, reach }
+    pub fn new(reach: Reach, tls: &Tls, trusted_ca: Option<Vec<u8>>) -> Self {
+        Self {
+            client: tls
+                .as_ref()
+                .map(|tls| pooled(connector(reach.clone(), tls), IDLE))
+                .map_err(Clone::clone),
+            reach,
+            trusted_ca,
+        }
+    }
+
+    /// This client, trusting the PEM `ca` as well.
+    pub(crate) fn trusting(&self, ca: &[u8]) -> Self {
+        let bundle = [self.trusted_ca.as_deref().unwrap_or_default(), b"\n", ca].concat();
+        Self::new(
+            self.reach.clone(),
+            &zeabur_http::tls(Some(&bundle)),
+            Some(bundle),
+        )
     }
 
     /// `GET url` with `headers`, answered once the store sends its status line.
@@ -60,7 +82,6 @@ impl Fetcher {
     ) -> Result<Response<axum::body::Body>, String> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         let uri: http::Uri = url.parse().map_err(|e| format!("{e}"))?;
-        refuse_named(self.reach, &uri)?;
         let mut request = Request::get(uri).header(http::header::USER_AGENT, "zeabur");
         for (name, value) in headers {
             request = request.header(name, value);
@@ -104,124 +125,81 @@ pub(crate) fn customer_key_headers(key: &[u8]) -> Vec<(HeaderName, HeaderValue)>
         ),
         (
             HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5"),
-            sensitive(STANDARD.encode(md5(key))),
+            sensitive(STANDARD.encode(Md5::digest(key))),
         ),
     ]
 }
 
 /// The body at `url`, fetched with `headers`, or a problem naming `place` and what was asked
-/// for (`asked`: "for the backup's contents").
+/// for (`asked`: "for the backup's contents"). A store refuses an object made with another
+/// customer key than the one in `headers` with `403 AccessDenied`: see [`made_with_another_key`].
 pub(crate) async fn fetched(
     fetcher: &Fetcher,
     url: &str,
     headers: Vec<(HeaderName, HeaderValue)>,
     place: &str,
     asked: &str,
-) -> Result<axum::body::Body, crate::error::ApiError> {
-    let unavailable = |detail: String| {
-        crate::error::ApiError::from(zeabur_core::problem::Problem::new(
-            zeabur_core::problem::Kind::Unavailable,
-            detail,
-        ))
-    };
+) -> Result<axum::body::Body, ApiError> {
+    let unavailable = |detail: String| ApiError::from(Problem::new(Kind::Unavailable, detail));
+    let keyed = !headers.is_empty();
     let answer = fetcher
         .get(url, headers)
         .await
         .map_err(|e| unavailable(format!("{place} could not be reached: {e}")))?;
-    if !answer.status().is_success() {
-        return Err(unavailable(format!(
-            "{place} answered {} {asked}.",
-            answer.status()
-        )));
+    let status = answer.status();
+    if status.is_success() {
+        return Ok(answer.into_body());
     }
-    Ok(answer.into_body())
+    if keyed && status == http::StatusCode::FORBIDDEN {
+        let said = axum::body::to_bytes(answer.into_body(), ERROR_BYTES).await;
+        if said.is_ok_and(|said| Said::of(&said).code == "AccessDenied") {
+            return Err(another_key());
+        }
+    }
+    Err(unavailable(format!("{place} answered {status} {asked}.")))
 }
 
-/// The MD5 digest of `data` (RFC 1321). S3 takes it as the customer key's checksum; it protects
-/// nothing.
-#[must_use]
-pub(crate) fn md5(data: &[u8]) -> [u8; 16] {
-    const SHIFTS: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    let table: [u32; 64] = std::array::from_fn(|i| {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss,
-            reason = "RFC 1321 defines T[i] as the integer part of 2^32 * |sin(i + 1)|"
-        )]
-        let value = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
-        value
-    });
-    let mut message = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bits.to_le_bytes());
-    let mut state: [u32; 4] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
-    for block in message.as_chunks::<64>().0 {
-        let words: Vec<u32> = block
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|w| u32::from_le_bytes(*w))
-            .collect();
-        let [mut first, mut second, mut third, mut fourth] = state;
-        for (round, (shift, constant)) in SHIFTS.iter().zip(table).enumerate() {
-            let (mix, index) = match round / 16 {
-                0 => ((second & third) | (!second & fourth), round),
-                1 => ((fourth & second) | (!fourth & third), (5 * round + 1) % 16),
-                2 => (second ^ third ^ fourth, (3 * round + 5) % 16),
-                _ => (third ^ (second | !fourth), (7 * round) % 16),
-            };
-            let word = words.get(index).copied().unwrap_or_default();
-            let rotated = first
-                .wrapping_add(mix)
-                .wrapping_add(constant)
-                .wrapping_add(word)
-                .rotate_left(*shift);
-            (first, second, third, fourth) = (fourth, second.wrapping_add(rotated), second, third);
-        }
-        for (word, add) in state.iter_mut().zip([first, second, third, fourth]) {
-            *word = word.wrapping_add(add);
-        }
-    }
-    let mut out = [0_u8; 16];
-    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *chunk = word.to_le_bytes();
-    }
-    out
+/// The most bytes read of a store's error.
+const ERROR_BYTES: usize = 64 << 10;
+/// The [`Problem::code`] of a backup that the current key does not read.
+const ANOTHER_KEY: &str = "backup_key";
+
+fn another_key() -> ApiError {
+    let mut problem = Problem::new(
+        Kind::Conflict,
+        "This backup was made with another backup key, so the storage refuses to open it.",
+    );
+    problem.summary = Message::new("problem.summary.backupKey");
+    problem.code = Some(ANOTHER_KEY.to_owned());
+    problem.fix_for_occasion(
+        "Put the key it was made with back in Velero's settings, then try again.",
+        Message::new("problem.conflict.fix.backupKey"),
+    );
+    ApiError::from(problem)
+}
+
+/// Whether `error` says that the backup needs another key than the location has now.
+pub(crate) fn made_with_another_key(error: &ApiError) -> bool {
+    error.0.code.as_deref() == Some(ANOTHER_KEY)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
+    use std::sync::Arc;
 
     use super::*;
 
+    /// The known value is the digest of "abc" in the test suite of RFC 1321.
     #[test]
-    fn md5_matches_the_rfc_1321_test_suite() {
-        for (text, digest) in [
-            ("", "d41d8cd98f00b204e9800998ecf8427e"),
-            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
-            (
-                "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
-                "57edf4a22be3c955ac49da2e2107b67a",
-            ),
-        ] {
-            let hex = md5(text.as_bytes())
-                .iter()
-                .fold(String::new(), |mut out, b| {
-                    write!(out, "{b:02x}").unwrap_or_default();
-                    out
-                });
-            assert_eq!(hex, digest, "{text}");
-        }
+    fn the_customer_keys_headers_carry_its_md5_digest() {
+        let digest = customer_key_headers(b"abc")
+            .into_iter()
+            .find(|(name, _)| name.as_str().ends_with("-md5"))
+            .map(|(_, value)| value);
+        assert_eq!(
+            digest,
+            Some(HeaderValue::from_static("kAFQmDzST7DWlj99KOF/cg=="))
+        );
     }
 
     #[test]
@@ -241,8 +219,9 @@ mod tests {
     #[tokio::test]
     async fn the_store_trusts_the_extra_ca_and_still_refuses_link_local_addresses() {
         let broken = Fetcher::new(
-            zeabur_http::Reach::Public,
+            Reach::Public(Arc::default()),
             &zeabur_http::tls(Some(b"not a certificate")),
+            None,
         );
         let error = broken.get("https://s3.example.com/b/k", Vec::new()).await;
         assert!(
@@ -250,7 +229,7 @@ mod tests {
             "{:?}",
             error.map(|r| r.status())
         );
-        let store = Fetcher::new(zeabur_http::Reach::Public, &zeabur_http::tls(None));
+        let store = Fetcher::new(Reach::Public(Arc::default()), &zeabur_http::tls(None), None);
         let refused = store.get("https://169.254.169.254/b/k", Vec::new()).await;
         assert!(
             refused
@@ -264,8 +243,9 @@ mod tests {
     async fn fetch_over_tls(extra_ca: Option<&str>) -> Result<u16, String> {
         let address = zeabur_test_support::tls::serve().await;
         let store = Fetcher::new(
-            zeabur_http::Reach::Any,
+            Reach::Any,
             &zeabur_http::tls(extra_ca.map(str::as_bytes)),
+            None,
         );
         store
             .get(&format!("https://{address}/b/k"), Vec::new())

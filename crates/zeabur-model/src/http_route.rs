@@ -109,6 +109,20 @@ impl HttpRoute {
         self.errors.is_empty()
     }
 
+    /// Whether every forwarding backend is a local Service accepted by name.
+    pub fn routes_only_to(&self, mut accepts: impl FnMut(&str) -> bool) -> bool {
+        self.spec
+            .rules
+            .iter()
+            .flatten()
+            .flat_map(|rule| rule.backend_refs.iter().flatten())
+            .filter(|backend| forwards(backend))
+            .all(|backend| {
+                is_local_service(backend, self.metadata.namespace.as_deref())
+                    && backend.name.as_deref().is_some_and(&mut accepts)
+            })
+    }
+
     /// Whether the spec read: where the route sends and which hostnames it answers to. A plan that
     /// could change either needs it; the status only says what a controller made of the spec.
     #[must_use]
@@ -325,6 +339,48 @@ pub struct HttpRouteRulesMatches {
     /// `path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<HttpRouteRulesMatchesPath>,
+    /// `headers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<Vec<HttpRouteRulesMatchesNamed>>,
+    /// `queryParams`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_params: Option<Vec<HttpRouteRulesMatchesNamed>>,
+    /// `method`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+}
+
+impl HttpRouteRulesMatches {
+    /// The path, `/` when the match names none; `None` when it is a pattern.
+    #[must_use]
+    pub fn path(&self) -> Option<&str> {
+        let Some(path) = &self.path else {
+            return Some("/");
+        };
+        match path.r#type {
+            None | Some(PathMatchType::Exact | PathMatchType::PathPrefix) => {
+                Some(path.value.as_deref().unwrap_or("/"))
+            }
+            Some(PathMatchType::RegularExpression | PathMatchType::Unknown) => None,
+        }
+    }
+
+    /// Whether each request for the path matches, whatever its method, headers and query.
+    #[must_use]
+    pub fn takes_every_request(&self) -> bool {
+        self.headers.iter().flatten().next().is_none()
+            && self.query_params.iter().flatten().next().is_none()
+            && self.method.is_none()
+    }
+}
+
+/// A header or a query parameter that a match asks for (`HTTPHeaderMatch`,
+/// `HTTPQueryParamMatch`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteRulesMatchesNamed {
+    /// `name`.
+    pub name: String,
 }
 
 /// `path` of a match (`HTTPPathMatch`).
@@ -496,6 +552,17 @@ pub fn forwards(backend: &HttpRouteRulesBackendRefs) -> bool {
     backend.weight != Some(0)
 }
 
+/// Whether `backend` is a Service of `namespace`, the route's own.
+#[must_use]
+pub fn is_local_service(backend: &HttpRouteRulesBackendRefs, namespace: Option<&str>) -> bool {
+    backend.kind.as_deref().is_none_or(|kind| kind == "Service")
+        && backend.group.as_deref().is_none_or(str::is_empty)
+        && backend
+            .namespace
+            .as_deref()
+            .is_none_or(|n| Some(n) == namespace)
+}
+
 /// The parent's conditions about the route as it is now.
 ///
 /// A condition whose `observedGeneration` is not `metadata.generation` "is out of date with respect
@@ -543,6 +610,9 @@ pub trait HttpRouteExt {
     /// (<https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#backendref>).
     fn local_services(&self) -> impl Iterator<Item = &str>;
 
+    /// [`Self::local_services`], each with the port of its backend.
+    fn local_service_ports(&self) -> impl Iterator<Item = (&str, Option<i32>)>;
+
     /// [`Self::local_services`], each with the field path naming its backend
     /// (`spec.rules[0].backendRefs[1]`).
     fn local_service_refs(&self) -> impl Iterator<Item = (String, &str)>;
@@ -576,6 +646,21 @@ pub trait HttpRouteExt {
     }
 }
 
+/// Whether this backend sends requests to the project's maintenance port.
+#[must_use]
+pub fn maintenance_backend(
+    backend: &HttpRouteRulesBackendRefs,
+    namespace: Option<&str>,
+    server: Option<&crate::adapters::error_pages::PageServer>,
+) -> bool {
+    server.is_some_and(|s| {
+        is_local_service(backend, namespace)
+            && forwards(backend)
+            && backend.name.as_deref() == Some(s.name.as_str())
+            && backend.port == Some(s.maintenance)
+    })
+}
+
 /// The backends that are Services of `namespace`, with their field paths.
 fn local_backends(route: &HttpRoute) -> impl Iterator<Item = (String, &HttpRouteRulesBackendRefs)> {
     let namespace = route.metadata.namespace.as_deref();
@@ -593,14 +678,7 @@ fn local_backends(route: &HttpRoute) -> impl Iterator<Item = (String, &HttpRoute
                 .enumerate()
                 .map(move |(index, backend)| (rule, index, backend))
         })
-        .filter(move |(_, _, backend)| {
-            backend.kind.as_deref().is_none_or(|kind| kind == "Service")
-                && backend.group.as_deref().is_none_or(str::is_empty)
-                && backend
-                    .namespace
-                    .as_deref()
-                    .is_none_or(|n| Some(n) == namespace)
-        })
+        .filter(move |(_, _, backend)| is_local_service(backend, namespace))
         .map(|(rule, index, backend)| (format!("spec.rules[{rule}].backendRefs[{index}]"), backend))
 }
 
@@ -611,6 +689,12 @@ impl HttpRouteExt for HttpRoute {
 
     fn local_services(&self) -> impl Iterator<Item = &str> {
         self.local_service_refs().map(|(_, name)| name)
+    }
+
+    fn local_service_ports(&self) -> impl Iterator<Item = (&str, Option<i32>)> {
+        local_backends(self)
+            .filter(|(_, backend)| forwards(backend))
+            .filter_map(|(_, backend)| Some((backend.name.as_deref()?, backend.port)))
     }
 
     fn local_service_refs(&self) -> impl Iterator<Item = (String, &str)> {
@@ -1087,6 +1171,7 @@ mod tests {
             route.local_services().collect::<Vec<_>>(),
             ["plain", "same-namespace"]
         );
+        assert!(!route.routes_only_to(|_| true));
         assert!(route.routes_to(|name| name == "plain"));
         assert!(!route.routes_to(|name| name == "other-namespace"));
     }

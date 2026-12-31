@@ -1,4 +1,4 @@
-import { reading, type Schemas } from "@/api/client"
+import { isStatus, toProblem, type Schemas } from "@/api/client"
 import { useQuery } from "@tanstack/react-query"
 import { Link, type LinkProps } from "@tanstack/react-router"
 import { useMemo, useState } from "react"
@@ -17,6 +17,9 @@ import StackIcon from "~icons/ph/stack"
 import { databasesQuery, objectStorageQuery, projectQuery, withoutOwnedJobs } from "@/api/queries"
 import { useAddChoices } from "@/components/add/menu"
 import { GateTip } from "@/components/gate"
+import { ServiceMenus, useServiceMenu, useServiceMenus } from "@/components/service-menu"
+import { Button } from "@zeabur-oss/design-system/components/button"
+import DotsIcon from "~icons/ph/dots-three"
 import { ServiceIcon } from "@/components/service-icon"
 import { DockToggle } from "@/components/shell/dock-slot"
 import { GroupButton } from "@/components/shell/service-groups"
@@ -24,7 +27,7 @@ import { ContextMenu } from "@/components/shell/user-menu"
 import { ProjectGlyph } from "@/components/shell/project-glyph"
 import { SearchRow } from "@/components/shell/search-row"
 import { ProjectSwitcher } from "@/components/shell/switchers"
-import { StatusDot, StatusPill, useStatusWord } from "@/components/status"
+import { StatusDot, useStatusWord } from "@/components/status"
 import { useI18n, useT, type Translate } from "@/i18n"
 import { kindName } from "@/i18n/kind-name"
 import { formatAgo } from "@/lib/format"
@@ -41,7 +44,7 @@ import {
 import { useOutside, useProjectSummary } from "@/lib/project-name"
 import { remembered } from "@/lib/stores"
 import { withoutDatabases } from "@/model/database-parts"
-import { databaseRef, dbWord, type Database } from "@/model/databases"
+import { databaseRef, dbWord, type DatabaseSummary } from "@/model/databases"
 import { storeRef } from "@/model/object-storage"
 import { projectTitle } from "@/model/project"
 import {
@@ -106,6 +109,7 @@ export function ProjectSidebar({ project }: { project: string }) {
   const data = useMemo(() => view.data && withoutDatabases(view.data), [view.data])
   const summary = useProjectSummary(project)
   const isProject = useIsProject(project)
+  const missing = isStatus(view.error, 404) && toProblem(view.error).type !== "about:blank"
   const advancedOpen = advancedSection.useValue()
   const advancedHolds = place.entry === "objects"
 
@@ -132,50 +136,44 @@ export function ProjectSidebar({ project }: { project: string }) {
       </SidebarItem>
       <div className="flex shrink-0 flex-col gap-1 px-2">
         <div className="flex min-w-0 items-center gap-2">
-          {summary?.icon ? <ProjectGlyph icon={summary.icon} className="size-5" /> : null}
-          <Link
-            to="/projects/$project"
-            params={{ project }}
-            activeOptions={{ exact: true, includeSearch: false }}
-            className="min-w-0 flex-1 truncate type-name outline-none"
-            translate="no"
-            title={summary?.displayName ? project : undefined}
-          >
-            {projectTitle(summary, project)}
-          </Link>
+          <ProjectName project={project} summary={summary} missing={missing} />
           <ProjectSwitcher current={project} />
         </div>
         <AboutProject project={project} />
       </div>
       <SearchRow />
       <SidebarContent>
-        <SidebarGroup>
-          {pages.filter(({ entry }) => isProject || entry !== "settings").map(pageRow)}
-        </SidebarGroup>
-        <SidebarSection
-          title={t("column.label")}
-          action={<ServicesActions project={project} data={data} />}
-        >
-          <CreateServiceRow project={project} />
-          <ServicesBody project={project} data={data} pending={view.isPending} />
-        </SidebarSection>
-        <SidebarSection
-          title={t("column.advanced")}
-          open={advancedOpen || advancedHolds}
-          // Held open by the page shown, a click is not a choice to remember.
-          onOpenChange={(open) => {
-            if (!advancedHolds) advancedSection.set(open)
-          }}
-        >
-          {pageRow({
-            entry: "objects",
-            to: "/projects/$project/objects",
-            icon: CubeIcon,
-          })}
-          {data && data.resources.length > 0 ? (
-            <OtherObjects project={project} data={data} />
-          ) : null}
-        </SidebarSection>
+        {!missing ? (
+          <>
+            <SidebarGroup>
+              {pages.filter(({ entry }) => isProject || entry !== "settings").map(pageRow)}
+            </SidebarGroup>
+            <SidebarSection
+              title={t("column.label")}
+              action={<ServicesActions project={project} data={data} />}
+            >
+              <CreateServiceRow project={project} />
+              <ServicesBody project={project} data={data} pending={view.isPending} />
+            </SidebarSection>
+            <SidebarSection
+              title={t("column.advanced")}
+              open={advancedOpen || advancedHolds}
+              // Held open by the page shown, a click is not a choice to remember.
+              onOpenChange={(open) => {
+                if (!advancedHolds) advancedSection.set(open)
+              }}
+            >
+              {pageRow({
+                entry: "objects",
+                to: "/projects/$project/objects",
+                icon: CubeIcon,
+              })}
+              {data && data.resources.length > 0 ? (
+                <OtherObjects project={project} data={data} />
+              ) : null}
+            </SidebarSection>
+          </>
+        ) : null}
       </SidebarContent>
       <SidebarFooter>
         <DockToggle />
@@ -213,6 +211,8 @@ function ServicesBody({
   data?: Project
   pending: boolean
 }) {
+  // Read here and not in `Services`: one more reader of a failed read asks again.
+  const databases = useQuery(databasesQuery(project)).data
   if (pending)
     return (
       <div className="flex flex-col gap-1.5">
@@ -223,7 +223,7 @@ function ServicesBody({
     )
   return (
     <>
-      <Services project={project} data={data} />
+      <Services project={project} data={data} databases={databases} />
       <ObjectStores project={project} />
     </>
   )
@@ -263,18 +263,36 @@ const attention = (health: Health) => health === "fail" || health === "warn"
 const health = ({ root, database }: Listed) =>
   database ? database.status.health : rootHealth(root)
 
-// The databases are read on their own: a person may list them when the project document is
-// refused.
-function Services({ project, data }: { project: string; data?: Project }) {
+const listedOf = (data?: Project) =>
+  data
+    ? {
+        roots: projectRoots(data.services, data.owners ?? []),
+        services: withoutOwnedJobs(data).services,
+      }
+    : { roots: [], services: [] }
+
+function Services({
+  project,
+  data,
+  databases,
+}: {
+  project: string
+  data?: Project
+  databases?: Schemas.DatabaseList
+}) {
   const t = useT()
-  const databases = reading(useQuery(databasesQuery(project)))
-  const roots = data ? projectRoots(data.services, data.owners ?? []) : []
-  const groups = groupListed(roots, databases.state === "known" ? databases.data.items : [])
-  if (groups.length > 0) return <ServiceGroups project={project} groups={groups} />
-  if (!data || databases.state === "loading") return null
+  const { roots, services } = listedOf(data)
+  const groups = groupListed(roots, databases?.items)
+  if (groups.length > 0)
+    return (
+      <ServiceMenus key={project} project={project} services={services}>
+        <ServiceGroups project={project} groups={groups} />
+      </ServiceMenus>
+    )
+  if (!data) return null
   return (
     <p className="px-2 py-1 text-xs text-tertiary">
-      {t(databases.state === "failed" ? "clusterUsage.servicesUnreadable" : "project.noServices")}
+      {t(databases?.errors.length ? "clusterUsage.servicesUnreadable" : "project.noServices")}
     </p>
   )
 }
@@ -286,7 +304,7 @@ function ServiceGroups({ project, groups }: { project: string; groups: ListedGro
   const isRoot = (ref: Ref) => place.root !== undefined && sameRef(place.root, ref)
   const isCurrent = (service: Service) =>
     (!place.entry && place.service === serviceId(service)) || isRoot(workloadRef(service))
-  const isDatabase = (database: Database) =>
+  const isDatabase = (database: DatabaseSummary) =>
     place.database === `${databaseKind(database)}/${database.name}` || isRoot(databaseRef(database))
   const holds = ({ root, database }: Listed) =>
     database
@@ -337,38 +355,85 @@ function ServiceGroups({ project, groups }: { project: string; groups: ListedGro
           <span>{t("project.ungrouped")}</span>
         )
         return (
-          <SidebarMenu
-            key={group.key}
-            icon={<FolderSimpleIcon aria-hidden="true" />}
-            label={label}
-            badge={
-              <span className="flex shrink-0 items-center gap-1.5 type-nano text-tertiary">
-                {group.items.length}
-                {trouble.length > 0 ? (
-                  <span className="flex items-center gap-1">
-                    <StatusDot health={failing > 0 ? "fail" : "warn"} />
-                    {trouble.length}
-                    <span className="sr-only">
-                      {failing > 0
-                        ? t("overview.failingCount", failing)
-                        : t("overview.degradedCount", trouble.length)}
+          <GroupMenu key={group.key} group={group}>
+            <SidebarMenu
+              icon={<FolderSimpleIcon aria-hidden="true" />}
+              label={label}
+              badge={
+                <span className="flex shrink-0 items-center gap-1.5 type-nano text-tertiary">
+                  {group.items.length}
+                  {trouble.length > 0 ? (
+                    <span className="flex items-center gap-1">
+                      <StatusDot health={failing > 0 ? "fail" : "warn"} />
+                      {trouble.length}
+                      <span className="sr-only">
+                        {failing > 0
+                          ? t("overview.failingCount", failing)
+                          : t("overview.degradedCount", trouble.length)}
+                      </span>
                     </span>
-                  </span>
-                ) : null}
-              </span>
-            }
-            active={active}
-            // Held open by the page shown, a click is not a choice to remember.
-            open={active || (chosen[group.key] ?? group.items.length <= OPEN_GROUP)}
-            onOpenChange={(open) => {
-              if (!active) setChosen((previous) => ({ ...previous, [group.key]: open }))
-            }}
-          >
-            {group.items.map((item) => node(item, true))}
-          </SidebarMenu>
+                  ) : null}
+                </span>
+              }
+              active={active}
+              // Held open by the page shown, a click is not a choice to remember.
+              open={active || (chosen[group.key] ?? group.items.length <= OPEN_GROUP)}
+              onOpenChange={(open) => {
+                if (!active) setChosen((previous) => ({ ...previous, [group.key]: open }))
+              }}
+            >
+              {group.items.map((item) => node(item, true))}
+            </SidebarMenu>
+          </GroupMenu>
         )
       })}
     </>
+  )
+}
+
+function GroupMenu({ group, children }: { group: ListedGroup; children: React.ReactNode }) {
+  const t = useT()
+  const services = group.items.flatMap(({ root }) =>
+    !root ? [] : root.owner ? root.entries.map((e) => e.service) : [root.lead],
+  )
+  const target = { services, group: group.key }
+  const menu = useServiceMenu(target)
+  const { items } = useServiceMenus()
+  if (!services.length || !items(target).length) return <>{children}</>
+  const { onPointerDown, onKeyDown, onContextMenu, onClickCapture, ...rest } = menu.handlers
+  const header = (event: React.SyntheticEvent) =>
+    event.target instanceof Element &&
+    event.target.closest("button") ===
+      event.currentTarget.querySelector(":scope > div > [data-slot=sidebar-menu] > button")
+  return (
+    <div
+      className="relative"
+      {...rest}
+      onClickCapture={(event) => {
+        if (header(event)) onClickCapture(event)
+      }}
+      onPointerDown={(event) => {
+        if (header(event)) onPointerDown(event)
+      }}
+      onKeyDown={(event) => {
+        if (header(event)) onKeyDown(event)
+      }}
+      onContextMenu={(event) => {
+        if (header(event)) onContextMenu(event)
+      }}
+    >
+      <div className="[&>div>button]:pr-9">{children}</div>
+      <Button
+        className="absolute top-1 right-1"
+        variant="ghost"
+        size="icon-xs"
+        aria-haspopup="menu"
+        aria-label={t("notify.more", group.name ?? t("project.ungrouped"))}
+        onClick={menu.button}
+      >
+        <DotsIcon aria-hidden="true" />
+      </Button>
+    </div>
   )
 }
 
@@ -423,12 +488,14 @@ function OwnerRoot({
   const t = useT()
   const place = usePlace()
   const only = entries.length === 1 ? entries[0] : undefined
+  const serviceMenu = useServiceMenu({ services: only ? [only.service] : [] })
   if (only)
     return (
       <SidebarItem
         tone={child ? "child" : "default"}
         render={
           <Link
+            {...serviceMenu.handlers}
             {...serviceLink(project, only.service, {
               tab: place.entry ? undefined : place.tab,
             })}
@@ -496,12 +563,14 @@ function RunRow({
   const t = useT()
   const { locale } = useI18n()
   const place = usePlace()
+  const menu = useServiceMenu({ services: [entry.service] })
   const created = ownerCreatedAt(run)
   return (
     <SidebarItem
       tone="child"
       render={
         <Link
+          {...menu.handlers}
           {...serviceLink(project, entry.service, {
             tab: place.entry ? undefined : place.tab,
           })}
@@ -535,12 +604,14 @@ function ServiceRow({
 }) {
   const place = usePlace()
   const word = useStatusWord()
+  const menu = useServiceMenu({ services: [service] })
   const status = statusOf(service)
   return (
     <SidebarItem
       tone={child ? "child" : "default"}
       render={
         <Link
+          {...menu.handlers}
           {...serviceLink(project, service, {
             tab: place.entry ? undefined : place.tab,
           })}
@@ -623,22 +694,11 @@ function StoreItem({
 
 function OtherObjects({ project, data }: { project: string; data: Project }) {
   const t = useT()
-  const unused = data.resources.filter((r) => r.attribution.ownership === "orphan").length
   return (
     <SidebarMenu
       icon={<StackIcon aria-hidden="true" />}
       label={t("column.other")}
-      badge={
-        <span className="flex shrink-0 items-center gap-1.5 type-nano text-tertiary">
-          {data.resources.length}
-          {unused > 0 ? (
-            <span title={t("resource.unusedCount", unused)} className="flex">
-              <StatusDot health="warn" />
-              <span className="sr-only">{t("resource.unusedCount", unused)}</span>
-            </span>
-          ) : null}
-        </span>
-      }
+      badge={<span className="shrink-0 type-nano text-tertiary">{data.resources.length}</span>}
     >
       {data.resources.map((r) => (
         <SidebarItem
@@ -653,15 +713,7 @@ function OtherObjects({ project, data }: { project: string; data: Project }) {
               activeOptions={{ exact: false }}
             />
           }
-          trailing={
-            r.attribution.ownership === "orphan" ? (
-              <StatusPill health="warn" size="sm" dot={false}>
-                {t("resource.unused")}
-              </StatusPill>
-            ) : (
-              <span>{kindName(t, r.kind)}</span>
-            )
-          }
+          trailing={<span>{kindName(t, r.kind)}</span>}
         >
           <span translate="no">{r.name}</span>
         </SidebarItem>
@@ -673,4 +725,36 @@ function OtherObjects({ project, data }: { project: string; data: Project }) {
 function objectKeyOf(kind: string, name: string): string | undefined {
   const address = addressOf(kind, name)
   return address ? objectKey(address) : undefined
+}
+
+function ProjectName({
+  project,
+  summary,
+  missing,
+}: {
+  project: string
+  summary: ReturnType<typeof useProjectSummary>
+  missing: boolean
+}) {
+  return (
+    <>
+      {summary?.icon ? <ProjectGlyph icon={summary.icon} className="size-5" /> : null}
+      {missing ? (
+        <span className="min-w-0 flex-1 truncate type-name" translate="no">
+          {project}
+        </span>
+      ) : (
+        <Link
+          to="/projects/$project"
+          params={{ project }}
+          activeOptions={{ exact: true, includeSearch: false }}
+          className="min-w-0 flex-1 truncate type-name outline-none"
+          translate="no"
+          title={summary?.displayName ? project : undefined}
+        >
+          {projectTitle(summary, project)}
+        </Link>
+      )}
+    </>
+  )
 }

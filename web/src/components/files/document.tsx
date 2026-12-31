@@ -9,7 +9,7 @@ import TrashIcon from "~icons/ph/trash"
 import { toProblem, type Problem as ProblemBody } from "@/api/client"
 import { queryClient } from "@/api/queries"
 import { Contents } from "@/components/files/contents"
-import { toLineFeeds, withLineEndsOf } from "@/components/files/entries"
+import { fromEditor, isDos, toEditor } from "@/components/files/entries"
 import type { DocumentProps } from "@/components/files/source"
 import { Tool } from "@/components/files/toolbar"
 import { LeaveDialog } from "@/components/leave-dialog"
@@ -24,20 +24,36 @@ const Code = lazy(() => import("@/components/files/code").then((m) => ({ default
 
 /** What was typed, beside the text it was typed over; nothing while the file is as it was read. */
 export function useDraft() {
-  const [draft, setDraft] = useState<{ original: string; text: string }>()
+  const [draft, setDraft] = useState<{
+    original: string
+    text: string
+    dos: boolean
+    replaced?: string
+  }>()
+  const behind = (version: string | undefined) =>
+    draft?.replaced !== undefined && version === draft.replaced
   return {
     original: draft?.original,
     text: draft?.text,
+    /** What was typed, as the file holds it. */
+    file: draft && fromEditor(draft.text, draft.dos),
+    /** Whether `version` is still the one that the last save replaced: another save has to wait
+     * for the next read. */
+    behind,
+    /** Whether `file`, read at `version`, is not what was typed over. */
+    stale: (file: string | undefined, version: string | undefined) =>
+      draft !== undefined && file !== undefined && !behind(version) && file !== draft.original,
     type: (original: string, text: string) =>
       setDraft((was) => {
         const over = was?.original ?? original
-        return text === toLineFeeds(over) ? undefined : { original: over, text }
+        const dos = was?.dos ?? isDos(over)
+        return text === toEditor(over, dos) ? undefined : { ...was, original: over, text, dos }
       }),
     drop: () => setDraft(undefined),
-    /** `text` is now the file's; what was typed since then stays. */
-    saved: (text: string, file: string) =>
+    /** `text` is now the file's, in place of version `replaced`; what was typed since then stays. */
+    saved: (text: string, file: string, replaced?: string) =>
       setDraft((was) =>
-        was && was.text !== text ? { original: file, text: was.text } : undefined,
+        was && was.text !== text ? { ...was, original: file, replaced } : undefined,
       ),
   }
 }
@@ -73,7 +89,13 @@ export function DocumentShell({
   tools: HTMLElement | null
   actions: ReactNode
   draft: Draft
-  save: { label: string; busy: boolean; run: (original: string, text: string) => void }
+  save: {
+    button?: ReactNode
+    label: string
+    busy: boolean
+    disabled?: boolean
+    run: () => void
+  }
   /** Said above the text. */
   notice?: ReactNode
   children: ReactNode
@@ -95,9 +117,11 @@ export function DocumentShell({
                 <Button variant="ghost" size="sm" disabled={save.busy} onClick={draft.drop}>
                   {t("plan.cancel")}
                 </Button>
-                <Button size="sm" disabled={save.busy} onClick={() => save.run(original, text)}>
-                  {save.label}
-                </Button>
+                {save.button ?? (
+                  <Button size="sm" disabled={save.busy || save.disabled} onClick={save.run}>
+                    {save.label}
+                  </Button>
+                )}
               </>
             ) : (
               actions
@@ -144,7 +168,7 @@ export function DocumentText({
       <Code
         key={String(readOnly)}
         label={t("files.contents", nameOf(path))}
-        text={draft.text ?? toLineFeeds(text)}
+        text={draft.text ?? toEditor(text)}
         readOnly={readOnly}
         onChange={(typed) => draft.type(text, typed)}
       />
@@ -152,20 +176,14 @@ export function DocumentText({
   )
 }
 
-/** A file saved in place, unless it is no longer the one that was opened. */
-export function PlainDocument({ source, path, tools, onDelete }: DocumentProps) {
+function useDocumentSave(source: DocumentProps["source"], path: string, draft: Draft) {
   const t = useT()
   const name = nameOf(path)
-  const body = useQuery(source.read(path))
-  const draft = useDraft()
   const [busy, setBusy] = useState(false)
   const [problem, setProblem] = useState<ProblemBody | "changed">()
-  const entry = { path, name, folder: false, opens: true }
-  const href = body.isError ? undefined : source.download(entry)
-  // A link may lead to a file of another mount.
-  const real = body.data?.path ?? path
-  const allows = source.allows({ path: real, folder: false })
-  const run = async (original: string, text: string) => {
+  const run = async () => {
+    const { original, text, file: saved } = draft
+    if (original === undefined || text === undefined || saved === undefined) return
     setBusy(true)
     setProblem(undefined)
     try {
@@ -174,7 +192,6 @@ export function PlainDocument({ source, path, tools, onDelete }: DocumentProps) 
         setProblem("changed")
         return
       }
-      const saved = withLineEndsOf(original, text)
       const file = new File([saved], name, { type: now.type })
       await source.write(now.path, file, { replace: true })
       await source.refresh()
@@ -186,25 +203,51 @@ export function PlainDocument({ source, path, tools, onDelete }: DocumentProps) 
       setBusy(false)
     }
   }
+  const notice =
+    !problem || draft.text === undefined ? undefined : problem === "changed" ? (
+      <p role="alert" className="text-sm text-warn-strong">
+        {t("files.changedMeanwhile")}
+      </p>
+    ) : (
+      <Problem problem={problem} />
+    )
+  return { busy, run, notice }
+}
+
+/** A file saved in place, unless it is no longer the one that was opened. */
+export function PlainDocument({
+  source,
+  path,
+  tools,
+  onDelete,
+  saveButton,
+}: DocumentProps & { saveButton?: (draft: Draft, busy: boolean, run?: () => void) => ReactNode }) {
+  const t = useT()
+  const name = nameOf(path)
+  const body = useQuery(source.read(path))
+  const draft = useDraft()
+  const { busy, run, notice } = useDocumentSave(source, path, draft)
+  const entry = { path, name, folder: false, opens: true }
+  const href = body.isError ? undefined : source.download(entry)
+  // A link may lead to a file of another mount.
+  const real = body.data?.path ?? path
+  const { original, text } = draft
+  const allows = source.allows({ path: real, folder: false })
   return (
     <DocumentShell
       path={path}
       tools={tools}
       draft={draft}
       save={{
+        button:
+          original !== undefined && text !== undefined && path === real
+            ? saveButton?.(draft, busy, allows.has("edit") ? () => void run() : undefined)
+            : undefined,
         label: t("files.save"),
         busy,
-        run: (original, text) => void run(original, text),
+        run: () => void run(),
       }}
-      notice={
-        !problem || draft.text === undefined ? undefined : problem === "changed" ? (
-          <p role="alert" className="text-sm text-warn-strong">
-            {t("files.changedMeanwhile")}
-          </p>
-        ) : (
-          <Problem problem={problem} />
-        )
-      }
+      notice={notice}
       actions={
         <>
           {href ? <DownloadTool href={href} name={name} /> : null}
@@ -231,7 +274,12 @@ export function PlainDocument({ source, path, tools, onDelete }: DocumentProps) 
         }
       >
         {(text) => (
-          <DocumentText path={path} text={text} readOnly={!allows.has("edit")} draft={draft} />
+          <DocumentText
+            path={path}
+            text={text}
+            readOnly={!allows.has("edit") && !(saveButton && path === real)}
+            draft={draft}
+          />
         )}
       </Contents>
     </DocumentShell>

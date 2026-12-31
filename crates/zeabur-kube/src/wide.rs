@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 
+use k8s_openapi::api::apps::v1::StatefulSetOrdinals;
 use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{DynamicObject, ListParams};
@@ -26,6 +27,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use zeabur_model::adapters::provenance::detect_tool;
+use zeabur_model::pod_template_path;
 use zeabur_model::tolerations::toleration_lists;
 
 use crate::objects::{ResourceRef, absent_or_not_installed};
@@ -171,6 +173,24 @@ struct RawPodSpec {
     volumes: Vec<RawVolume>,
 }
 
+/// What the disks of a workload's replicas are named from. Only a `StatefulSet` has the templates.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawWorkloadSpec {
+    #[serde(default)]
+    replicas: Option<u64>,
+    #[serde(default)]
+    volume_claim_templates: Vec<RawClaimTemplate>,
+    #[serde(default)]
+    ordinals: Option<StatefulSetOrdinals>,
+}
+
+#[derive(Deserialize)]
+struct RawClaimTemplate {
+    #[serde(default)]
+    metadata: ObjectMeta,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RawVolume {
@@ -188,6 +208,8 @@ struct RawClaim {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RawContainer {
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     resources: RawResources,
     #[serde(default)]
@@ -249,6 +271,7 @@ impl ClusterPod {
 impl From<RawPod> for ClusterPod {
     fn from(raw: RawPod) -> Self {
         let container = |c: RawContainer| ContainerResources {
+            name: c.name,
             requests: c.resources.requests,
             limits: c.resources.limits,
             sidecar: c.restart_policy.as_deref() == Some("Always"),
@@ -292,7 +315,7 @@ impl From<RawPod> for ClusterPod {
             pod_resources: raw.spec.resources.map(|r| ContainerResources {
                 requests: r.requests,
                 limits: r.limits,
-                sidecar: false,
+                ..ContainerResources::default()
             }),
         }
     }
@@ -342,12 +365,35 @@ pub(crate) fn cluster_workload(
                 .unwrap_or_default()
         })
         .collect();
+    let pod = pod_template_path(&resource.api_version(), &resource.kind)
+        .and_then(|path| fields.pointer(&format!("/{}/spec", path.join("/"))))
+        .and_then(|spec| RawPodSpec::deserialize(spec).ok())
+        .unwrap_or_default();
+    let spec = fields
+        .get("spec")
+        .and_then(|spec| RawWorkloadSpec::deserialize(spec).ok())
+        .unwrap_or_default();
     ClusterWorkload {
         tool: detect_tool(&metadata),
         namespace: metadata.namespace.unwrap_or_default(),
         name: metadata.name.unwrap_or_default(),
         owner,
         tolerations,
+        claims: pod
+            .volumes
+            .into_iter()
+            .filter_map(|v| Some(v.persistent_volume_claim?.claim_name))
+            .collect(),
+        claim_templates: spec
+            .volume_claim_templates
+            .into_iter()
+            .filter_map(|claim| claim.metadata.name)
+            .collect(),
+        first_ordinal: spec
+            .ordinals
+            .and_then(|o| o.start?.try_into().ok())
+            .unwrap_or_default(),
+        replicas: spec.replicas.unwrap_or_default(),
     }
 }
 

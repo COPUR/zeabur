@@ -11,9 +11,9 @@ import {
   type Service,
 } from "@/model/service"
 import { claimMounts, claimBehind, databaseFill, volumeFill } from "@/model/volume-use"
-import { diskOf, onlyServer, placeOf, sharesServer, type Disk } from "@/model/disk"
+import { diskOf, onlyServer, placeOf, sharesServer, uidOf, type Disk } from "@/model/disk"
 import { classNamed, type ProjectStorage } from "@/model/storage"
-import type { Database } from "@/model/databases"
+import type { DatabaseSummary } from "@/model/databases"
 
 type VolumeUsage = Schemas.VolumeUsage
 
@@ -26,7 +26,10 @@ export type DiskService = Pick<
 /** What a list says of a disk; a disk of a project read whole has more. */
 export type ListedDisk = { key: string; disk: Disk } & (
   | { kind: "service"; users: DiskService[]; mount: Pick<Schemas.Mount, "mountPath"> }
-  | { kind: "database"; database: Pick<Database, "name" | "engine" | "provider" | "unmanaged"> }
+  | {
+      kind: "database"
+      database: Pick<DatabaseSummary, "name" | "engine" | "provider" | "unmanaged">
+    }
   | LooseDisk
 )
 
@@ -35,13 +38,15 @@ interface LooseDisk {
   kind: "other"
   /** Whether a Pod mounts it now; absent when that could not be read. */
   mounted?: boolean
+  /** Since when no Pod uses it, when the cluster records that. */
+  unusedSince?: string
   /** It can be deleted. Said only of a disk of a project read whole. */
   removable?: boolean
 }
 
 export type ProjectDisk = { key: string; disk: Disk } & (
   | { kind: "service"; users: Service[]; container: string; mount: Schemas.Mount }
-  | { kind: "database"; database: Database }
+  | { kind: "database"; database: DatabaseSummary }
   | LooseDisk
 )
 
@@ -51,7 +56,7 @@ export interface ProjectDisksSource {
   /** The claims of the whole project, database workloads included. */
   whole: Pick<Project, "services" | "resources">
   storage?: ProjectStorage
-  databases: readonly Database[]
+  databases: readonly DatabaseSummary[]
   usage: readonly VolumeUsage[]
   /** Whether every workload, database and claim that could hold or use a disk was read. */
   complete: boolean
@@ -122,7 +127,7 @@ export function ownedDisk(
 
 const databaseDisk = (
   { storage, usage }: ProjectDisksSource,
-  database: Database,
+  database: DatabaseSummary,
   claims: string[],
 ): ProjectDisk => ({
   key: claims.join(),
@@ -143,9 +148,11 @@ function looseDisk(
     key: name,
     kind: "other",
     mounted,
+    unusedSince: stored[0]?.unusedSince ?? undefined,
     removable: complete && nobodyHolds(stored[0], claim),
     disk: {
       claims: [name],
+      uid: uidOf(stored),
       storageClass,
       unlimited: sharesServer(stored, storageClass),
       size: sizeOf(stored[0], claim),

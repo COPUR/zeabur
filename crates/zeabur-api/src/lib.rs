@@ -55,6 +55,7 @@ pub mod git;
 mod github;
 mod handlers;
 mod head;
+pub mod history;
 pub mod identity;
 pub mod images;
 pub mod local;
@@ -143,6 +144,7 @@ promised a stable `/api/v1`.",
         cluster::admin_asks::ClusterRole,
         pods::exec::ClientFrame,
         pods::exec::ServerFrame,
+        pods::files::upload::UploadFrame,
         rules::DatabaseName,
         rules::DrainPodSelector,
         rules::PodTemplates,
@@ -179,6 +181,10 @@ macro_rules! handlers {
             cluster::crowdsec::allow,
             cluster::components::plan,
             cluster::components::apply,
+            cluster::ai_builder::get,
+            cluster::ai_builder::project,
+            cluster::ai_builder::plan,
+            cluster::ai_builder::apply,
             cluster::backups::get,
             cluster::backups::head,
             cluster::backup_projects::get,
@@ -224,6 +230,8 @@ macro_rules! handlers {
             cluster::reservation::plan,
             cluster::reservation::apply,
             cluster::node_services::list,
+            cluster::build_permissions::plan,
+            cluster::build_permissions::apply,
             cluster::store_fences::plan,
             cluster::store_fences::apply,
             cluster::nodes,
@@ -240,6 +248,7 @@ macro_rules! handlers {
             gaps::cluster,
             problems::cluster,
             projects::list,
+            projects::names,
             projects::get,
             projects::placement::get,
             projects::namespace::get,
@@ -262,7 +271,7 @@ macro_rules! handlers {
             pods::files::list,
             pods::files::delete,
             pods::files::download,
-            pods::files::upload,
+            pods::files::upload::upload,
             pods::files::preview,
             pods::files::make_folder,
             pods::files::search,
@@ -274,6 +283,7 @@ macro_rules! handlers {
             tools::terminal,
             services::releases::releases,
             services::trace::trace,
+            services::response::get,
             timeline::service,
             services::rollout::rollout,
             services::runs::runs,
@@ -292,13 +302,16 @@ macro_rules! handlers {
             alerts::project,
             vulnerabilities::service,
             projects::databases::get,
-            projects::object_storage::get,
             projects::bucket_files::list,
             projects::bucket_files::count,
             projects::bucket_files::delete,
             projects::bucket_files::download,
             projects::bucket_files::preview,
             projects::bucket_files::upload,
+            projects::bucket_files::start_upload,
+            projects::bucket_files::upload_part,
+            projects::bucket_files::complete_upload,
+            projects::bucket_files::abort_upload,
             projects::bucket_files::make_folder,
             projects::bucket_files::move_object,
             projects::bucket_files::copy_object,
@@ -314,19 +327,22 @@ macro_rules! handlers {
             projects::database_changes::update,
             projects::database_changes::automatic_updates,
             projects::database_changes::per_thread_caches,
-            projects::database_readers::get,
             projects::database_restores::restore,
+            projects::database_restores::again,
             projects::object_storage_changes::create_bucket,
             projects::object_storage_changes::delete_bucket,
             projects::object_storage_changes::storage,
             projects::object_storage_changes::update,
             projects::volume_restores::get,
+            projects::volume_restores::list,
             projects::volume_restores::draft,
             projects::volume_restores::users,
             projects::builds::get,
             projects::builds::run_phases,
             projects::build_options::options,
-            projects::source_upload::upload,
+            projects::source_upload::start,
+            projects::source_upload::chunk,
+            projects::source_upload::complete,
             projects::deploy_keys::host_keys,
             git::repository,
             git::inspect,
@@ -336,15 +352,14 @@ macro_rules! handlers {
             projects::image_service::yaml,
             projects::deploy_keys::public,
             projects::network_policy::presets,
-            projects::project_isolation::isolate,
-            projects::project_isolation::allow,
-            projects::project_isolation::disallow,
+            projects::project_isolation::reach,
             projects::private_address::get,
             projects::namespace_access::get,
             projects::usage::get,
             projects::usage::volumes,
             projects::recommendations::get,
             projects::scaling::get,
+            projects::attacks::get,
             projects::servers::get,
             projects::uptime::get,
             projects::uptime::history::get,
@@ -364,9 +379,11 @@ macro_rules! handlers {
             settings::sign_in::get_setting,
             settings::sign_in::set,
             account::get,
+            account::admin,
             account::client_address,
             members::handlers::list,
             members::handlers::head,
+            members::apps::list,
             members::plan::plan,
             members::plan::apply,
             members::handlers::revoke_invitation,
@@ -412,7 +429,19 @@ where
         .map(PathItemExt::to_method_filter)
         .reduce(axum::routing::MethodFilter::or);
     match filter {
-        Some(filter) => router.route(&P::path(), axum::routing::on(filter, handler)),
+        Some(filter) => {
+            let path = P::path();
+            let mut method = axum::routing::on(filter, handler);
+            // A 1 MiB file can appear in both the change and the reviewed patch, with JSON
+            // escaping.
+            if matches!(
+                path.as_str(),
+                "/api/v1/projects/{project}/plan" | "/api/v1/projects/{project}/apply"
+            ) {
+                method = method.layer(axum::extract::DefaultBodyLimit::max(20 << 20));
+            }
+            router.route(&path, method)
+        }
         None => router,
     }
 }
@@ -488,7 +517,7 @@ fn clashes(
 /// What [`router_with`] builds the API with.
 ///
 /// [`Options::default`] is what [`router`] uses: the system clock and resolver, a plan key made at
-/// start, no Zeabur Proxy and no terminal namespace, with registries read at any address.
+/// start, no direct store access and no terminal namespace. No private hosts are declared.
 pub struct Options {
     /// Zeabur's settings (see [`settings`]).
     pub settings: Settings,
@@ -502,18 +531,18 @@ pub struct Options {
     pub resolver: Arc<dyn resolve::Resolve>,
     /// Where the issuer lets people manage how they sign in.
     pub sign_in: Arc<dyn account::SignInPage>,
-    /// Zeabur Proxy, for log and usage history, when it is installed.
-    pub zeabur_proxy: Option<Arc<dyn services::proxy::ZeaburProxy>>,
     /// Reads the default stores at their Services' addresses: Zeabur runs in the cluster. `None`
     /// reads them through kube-apiserver's service proxy.
-    pub store_http: Option<Arc<dyn services::direct::ServiceHttp>>,
+    pub store_http: Option<history::StoreHttp>,
     /// Reads images' configurations; `None` connects to registries at `reach`, trusting
     /// `settings.trusted_ca`.
     pub images: Option<Arc<images::Inspector>>,
     /// Which addresses registries, buckets and GitHub may be reached at.
     pub reach: zeabur_http::Reach,
-    /// Zeabur's own service account in the terminal namespace (see [`tools`]).
-    pub terminals: Option<Arc<dyn zeabur_kube::Cluster>>,
+    /// Asks services' sites; `None` connects at `reach`, trusting `settings.trusted_ca`.
+    pub sites: Option<Arc<dyn services::response::Sites>>,
+    /// The server's ServiceAccount. Absent in local mode.
+    pub service_account: Option<Arc<dyn zeabur_kube::Cluster>>,
     /// Receives each feature a successful write used, for the experience program; `None` when
     /// the program is off, so nothing is classified.
     pub used: Option<used::Used>,
@@ -522,14 +551,19 @@ pub struct Options {
     pub changes: Option<measure::Changes>,
     /// Reads Zeabur Catalog's API; `None` reads it over HTTPS at `settings.catalog_url`.
     pub catalog: Option<Arc<dyn cluster::catalog::Fetch>>,
-    /// Where every object store's S3 gateway is reached instead of its Service; for tests and the
-    /// demo.
-    pub s3_endpoint: Option<String>,
-    /// How object stores' S3 gateways are connected to: [`cluster::s3::Route::PortForward`] where
-    /// the API runs on the person's computer.
-    pub gateway_route: cluster::s3::Route,
     /// The person's own terminal, where the API runs on their computer (see [`own_terminal`]).
     pub own_terminal: Option<own_terminal::OwnTerminal>,
+}
+
+impl Options {
+    /// For the CLI and Desktop running on the person's computer.
+    #[must_use]
+    pub fn local() -> Self {
+        Self {
+            reach: zeabur_http::Reach::Any,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Options {
@@ -541,16 +575,14 @@ impl Default for Options {
             terminal_idle: pods::exec::IDLE,
             resolver: Arc::new(resolve::System),
             sign_in: Arc::new(account::Fixed(None)),
-            zeabur_proxy: None,
             store_http: None,
             images: None,
-            reach: zeabur_http::Reach::Any,
-            terminals: None,
+            reach: zeabur_http::Reach::Public(Arc::default()),
+            sites: None,
+            service_account: None,
             used: None,
             changes: None,
             catalog: None,
-            s3_endpoint: None,
-            gateway_route: cluster::s3::Route::Direct,
             own_terminal: None,
         }
     }
@@ -578,22 +610,20 @@ pub fn router_with(access: Arc<dyn ClusterAccess>, options: Options) -> Router {
         terminal_idle,
         resolver,
         sign_in,
-        zeabur_proxy,
         store_http,
         images,
         reach,
-        terminals,
+        sites,
+        service_account,
         used,
         changes,
         catalog,
-        s3_endpoint,
-        gateway_route,
         own_terminal,
     } = options;
     let tls = zeabur_http::tls(settings.trusted_ca.as_deref());
     let images = images.unwrap_or_else(|| {
         Arc::new(images::Inspector::connected(
-            reach,
+            reach.clone(),
             &tls,
             settings.trusted_ca.clone(),
         ))
@@ -601,20 +631,26 @@ pub fn router_with(access: Arc<dyn ClusterAccess>, options: Options) -> Router {
     let github = tls
         .as_ref()
         .ok()
-        .map(|tls| zeabur_http::Https::new(reach, tls));
+        .map(|tls| zeabur_http::Https::new(reach.clone(), tls));
+    let sites = sites.or_else(|| {
+        let tls = tls.as_ref().ok()?;
+        Some(Arc::new(zeabur_http::Sites::new(reach.clone(), tls)))
+    });
     let catalog = catalog.map_or_else(
         || {
             tls.as_ref()
                 .map(|tls| {
-                    let fetch: Arc<dyn cluster::catalog::Fetch> =
-                        Arc::new(cluster::catalog::Https(zeabur_http::Https::new(reach, tls)));
+                    let fetch: Arc<dyn cluster::catalog::Fetch> = Arc::new(
+                        cluster::catalog::Https(zeabur_http::Https::new(reach.clone(), tls)),
+                    );
                     fetch
                 })
                 .map_err(Clone::clone)
         },
         Ok,
     );
-    let cache = terminals.clone().zip(settings.namespace.clone());
+    let own = access::OwnAccess::new(service_account);
+    let cache = settings.namespace.clone().map(|ns| (Arc::clone(&own), ns));
     let catalog = Arc::new(cluster::catalog::Catalog::new(
         settings.catalog_url.clone(),
         catalog,
@@ -622,6 +658,7 @@ pub fn router_with(access: Arc<dyn ClusterAccess>, options: Options) -> Router {
         settings.template_fetch,
     ));
     let trusted_ca = settings.trusted_ca.clone();
+    let settings = Arc::new(settings);
     let state = AppState {
         project_reads: Arc::default(),
         access,
@@ -630,30 +667,28 @@ pub fn router_with(access: Arc<dyn ClusterAccess>, options: Options) -> Router {
         plan_key,
         clock,
         terminal_idle,
-        settings: Arc::new(settings),
+        history: history::Reader::new(Arc::clone(&settings), store_http, Arc::clone(&own)),
+        settings,
         resolver,
         tools: Arc::new(tools::Sessions::default()),
         sign_in,
-        zeabur_proxy,
-        store_http,
-        pusher: Arc::new(projects::oci_push::Pusher::new(reach, &tls, trusted_ca)),
-        store: Arc::new(cluster::object_store::Fetcher::new(images.reach(), &tls)),
-        gateways: Arc::new(cluster::s3::Gateways::new(
-            images.reach(),
+        pusher: Arc::new(zeabur_registry::push::Pusher::new(
+            reach.clone(),
             &tls,
-            s3_endpoint,
-            gateway_route,
+            trusted_ca.clone(),
         )),
+        store: Arc::new(cluster::object_store::Fetcher::new(reach, &tls, trusted_ca)),
         images,
         github,
+        sites,
         releases: Arc::new(cluster::upgrade::Releases::default()),
-        terminals,
+        own,
         used,
         changes,
         own_terminal,
     };
     // The in-cluster server reads the catalog now, so the first request does not wait for it.
-    if state.terminals.is_some() && state.settings.namespace.is_some() {
+    if state.own.client.is_some() && state.settings.namespace.is_some() {
         let state = state.clone();
         tokio::spawn(async move { cluster::catalog::current(&state).await });
     }

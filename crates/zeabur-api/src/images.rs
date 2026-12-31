@@ -1,5 +1,8 @@
 //! What an image says about itself: `POST /projects/{p}/images/inspect` reads its configuration
-//! from the registry, so the form that deploys it can offer the port it listens on.
+//! from the registry.
+//!
+//! So the form that deploys it can offer the port it listens on, and a service's settings can name
+//! the image's own command.
 //!
 //! Only a person who may create Deployments in the project, as a `SelfSubjectAccessReview`
 //! answers, makes Zeabur read a registry. Public images are read anonymously. A private one is
@@ -29,7 +32,8 @@ use utoipa::ToSchema;
 use zeabur_core::problem::{Denied, Kind, Problem};
 use zeabur_kube::k8s_openapi::api::core::v1::Node;
 use zeabur_kube::{Cluster, ClusterExt as _};
-use zeabur_registry::reference::{Reference, registry_name};
+use zeabur_model::image::{Reference, registry_name};
+use zeabur_plan::ImagePull;
 use zeabur_registry::{Credential, Inspected, Transport, Unreadable};
 
 use crate::error::{ApiError, Problems, read_problem};
@@ -51,18 +55,17 @@ pub struct Inspector {
     /// Registries reached over plain HTTP: loopback, where every address may be reached.
     insecure: Vec<String>,
     kept: Mutex<HashMap<String, (Instant, Inspected)>>,
-    /// Which addresses the server may connect to.
-    reach: zeabur_http::Reach,
-    /// How a read that brings its own CA connects.
     extra: Extra,
 }
 
-/// How a read that brings the build registry's CA connects.
 enum Extra {
     /// Through the given transport, as any other read.
     Given,
     /// Over HTTPS to the registry's host, trusting the platform's roots, `trusted_ca` and the CA.
-    Https { trusted_ca: Option<Vec<u8>> },
+    Https {
+        reach: zeabur_http::Reach,
+        trusted_ca: Option<Vec<u8>>,
+    },
 }
 
 impl std::fmt::Debug for Inspector {
@@ -81,15 +84,8 @@ impl Inspector {
             transport,
             insecure,
             kept: Mutex::new(HashMap::new()),
-            reach: zeabur_http::Reach::Any,
             extra: Extra::Given,
         }
-    }
-
-    /// Which addresses the server may connect to.
-    #[must_use]
-    pub const fn reach(&self) -> zeabur_http::Reach {
-        self.reach
     }
 
     /// Through [`zeabur_http::Https`] reaching `reach`, trusting what `tls` trusts (see
@@ -101,7 +97,7 @@ impl Inspector {
         trusted_ca: Option<Vec<u8>>,
     ) -> Self {
         let transport: Arc<dyn Transport> = match tls {
-            Ok(tls) => Arc::new(zeabur_http::Https::new(reach, tls)),
+            Ok(tls) => Arc::new(zeabur_http::Https::new(reach.clone(), tls)),
             Err(error) => Arc::new(Broken(error.clone())),
         };
         let mut insecure: Vec<String> = Vec::new();
@@ -109,8 +105,7 @@ impl Inspector {
             insecure.extend(["localhost".to_owned(), "127.0.0.1".to_owned()]);
         }
         Self {
-            reach,
-            extra: Extra::Https { trusted_ca },
+            extra: Extra::Https { reach, trusted_ca },
             ..Self::new(transport, insecure)
         }
     }
@@ -128,14 +123,14 @@ impl Inspector {
 
     /// The transport for a read of `reference` that also trusts the PEM `ca`, at its host only.
     fn trusting(&self, reference: &Reference, ca: &[u8]) -> Option<Pinned> {
-        let Extra::Https { trusted_ca } = &self.extra else {
+        let Extra::Https { reach, trusted_ca } = &self.extra else {
             return None;
         };
         let bundle = [trusted_ca.as_deref().unwrap_or_default(), b"\n", ca].concat();
         match zeabur_http::tls(Some(&bundle)) {
             Ok(tls) => Some(Pinned {
                 host: reference.api_host().to_ascii_lowercase(),
-                trusting: zeabur_http::Https::new(self.reach, &tls),
+                trusting: zeabur_http::Https::new(reach.clone(), &tls),
                 other: Arc::clone(&self.transport),
             }),
             Err(error) => {
@@ -156,7 +151,7 @@ impl Inspector {
             "{}/{}@{}|{}|{}|{}",
             reference.registry,
             reference.repository,
-            reference.tag,
+            reference.manifest(),
             architectures.join(","),
             credential.map_or_default(Credential::fingerprint),
             ca.map_or_default(|ca| hex::encode(Sha256::digest(ca)))
@@ -209,8 +204,9 @@ impl Transport for Pinned {
     fn get<'a>(
         &'a self,
         get: zeabur_registry::Get,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<zeabur_registry::Answer, String>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<zeabur_registry::Answer, zeabur_http::Failed>> + Send + 'a>,
+    > {
         let to_host = get
             .url
             .parse::<axum::http::Uri>()
@@ -234,26 +230,24 @@ impl Transport for Broken {
     fn get<'a>(
         &'a self,
         _get: zeabur_registry::Get,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<zeabur_registry::Answer, String>> + Send + 'a>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<zeabur_registry::Answer, zeabur_http::Failed>> + Send + 'a>,
+    > {
         let error = format!("Zeabur could not set up TLS: {}", self.0);
-        Box::pin(async move { Err(error) })
+        Box::pin(async move { Err(error.into()) })
     }
 }
 
 /// The image to read.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct InspectRequest {
     /// The image reference, as a container's `image`.
     pub image: String,
-    /// A `kubernetes.io/dockerconfigjson` or `kubernetes.io/dockercfg` Secret of the project,
-    /// read as the person, whose entry for the image's registry is used.
+    /// What the image is read with: a login, or a Secret, read as the person, whose entry for the
+    /// image's registry is used.
     #[serde(default)]
-    pub pull_secret: Option<String>,
-    /// Credentials typed in, used instead of `pullSecret`.
-    #[serde(default)]
-    pub registry: Option<zeabur_plan::RegistryLogin>,
+    pub pull: Option<ImagePull>,
 }
 
 /// A port the image declares (`EXPOSE`).
@@ -279,6 +273,8 @@ pub enum UnreadableReason {
     Credentials,
     /// The registry did not answer, or not in time.
     Unreachable,
+    /// The registry has a private address, and no administrator allows it (`allowedPrivateHosts`).
+    PrivateAddress,
     /// The registry answered something Zeabur cannot read.
     Unexpected,
 }
@@ -301,6 +297,12 @@ pub struct ImageInspection {
     /// as root. Kubernetes' `runAsNonRoot` cannot check a name, only a number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// `config.Entrypoint`, the image's own start program; empty when the image sets none or was
+    /// not read.
+    pub entrypoint: Vec<String>,
+    /// `config.Cmd`, the arguments of `entrypoint`, or the image's own command when it has no
+    /// `entrypoint`; empty when the image sets none or was not read.
+    pub cmd: Vec<String>,
     /// Why nothing was read; absent when it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<UnreadableReason>,
@@ -318,15 +320,17 @@ impl ImageInspection {
             digest: None,
             exposed_ports: Vec::new(),
             user: None,
+            entrypoint: Vec::new(),
+            cmd: Vec::new(),
             unreadable: Some(reason),
             detail,
         }
     }
 }
 
-/// Reads an image's configuration from its registry: the ports it declares and the user it runs
-/// as. Refused with `403` unless the person may create Deployments in the project. A registry
-/// that cannot be read answers `200` with `unreadable`.
+/// Reads an image's configuration from its registry: the ports it declares, the user it runs
+/// as and its own command. Refused with `403` unless the person may create Deployments in the
+/// project. A registry that cannot be read answers `200` with `unreadable`.
 #[utoipa::path(post, path = "/api/v1/projects/{project}/images/inspect", tag = "projects",
     operation_id = "inspectImage",
     params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
@@ -350,36 +354,40 @@ pub(crate) async fn inspect(
         ))
     })?;
     may_deploy(cluster.as_ref(), &project).await?;
-    let credential = match (&request.registry, &request.pull_secret) {
-        (Some(login), _) => {
-            (registry_name(&login.server) == reference.registry).then(|| Credential {
-                username: login.username.clone(),
-                password: SecretString::from(login.password.clone()),
-            })
+    let credential = match &request.pull {
+        Some(ImagePull::Login(login)) => {
+            reference
+                .credential_scope(&login.server)
+                .map(|_| Credential {
+                    username: login.username.clone(),
+                    password: SecretString::from(login.password.clone()),
+                })
         }
-        (None, Some(secret)) => match cluster.reveal_secret(&project, secret).await {
-            Ok(values) => match from_pull_secret(&values, &reference.registry) {
-                Some(credential) => Some(credential),
-                None => {
+        Some(ImagePull::Secret { name: secret }) => {
+            match cluster.reveal_secret(&project, secret).await {
+                Ok(values) => match from_pull_secret(&values, &reference) {
+                    Some(credential) => Some(credential),
+                    None => {
+                        return Ok(Json(ImageInspection::unreadable(
+                            image,
+                            UnreadableReason::Credentials,
+                            Some(format!(
+                                "the Secret {secret} has no entry for {}/{}",
+                                reference.registry, reference.repository
+                            )),
+                        )));
+                    }
+                },
+                Err(error) => {
                     return Ok(Json(ImageInspection::unreadable(
                         image,
                         UnreadableReason::Credentials,
-                        Some(format!(
-                            "the Secret {secret} has no entry for {}",
-                            reference.registry
-                        )),
+                        Some(error.to_string()),
                     )));
                 }
-            },
-            Err(error) => {
-                return Ok(Json(ImageInspection::unreadable(
-                    image,
-                    UnreadableReason::Credentials,
-                    Some(error.to_string()),
-                )));
             }
-        },
-        (None, None) => None,
+        }
+        None => None,
     };
     let architectures = cluster
         .list::<Node>(None)
@@ -411,6 +419,8 @@ pub(crate) async fn inspect(
                 .map(|(port, protocol)| ExposedPort { port, protocol })
                 .collect(),
             user: Some(read.user),
+            entrypoint: read.entrypoint,
+            cmd: read.cmd,
             unreadable: None,
             detail: None,
         },
@@ -420,6 +430,7 @@ pub(crate) async fn inspect(
                 Unreadable::Unauthorized => (UnreadableReason::Unauthorized, None),
                 Unreadable::NoPlatform(offered) => (UnreadableReason::NoPlatform, Some(offered)),
                 Unreadable::Unreachable(why) => (UnreadableReason::Unreachable, Some(why)),
+                Unreadable::Private(why) => (UnreadableReason::PrivateAddress, Some(why)),
                 Unreadable::Unexpected(why) => (UnreadableReason::Unexpected, Some(why)),
             };
             tracing::debug!(image = %image, ?reason, detail = ?detail, "image configuration unreadable");
@@ -509,9 +520,12 @@ fn architectures(nodes: &[Node]) -> Vec<String> {
     sorted.into_iter().map(|(a, _)| a).collect()
 }
 
-/// The entry for `registry` in a `.dockerconfigjson` (`{"auths": {…}}`) or `.dockercfg` (the
-/// same map without `auths`).
-fn from_pull_secret(values: &BTreeMap<String, Vec<u8>>, registry: &str) -> Option<Credential> {
+/// The most specific entry for `reference` in a `.dockerconfigjson` (`{"auths": {…}}`) or
+/// `.dockercfg` (the same map without `auths`).
+fn from_pull_secret(
+    values: &BTreeMap<String, Vec<u8>>,
+    reference: &Reference,
+) -> Option<Credential> {
     use base64::Engine as _;
 
     #[derive(Deserialize)]
@@ -522,17 +536,18 @@ fn from_pull_secret(values: &BTreeMap<String, Vec<u8>>, registry: &str) -> Optio
     }
     #[derive(Deserialize)]
     struct Config {
-        auths: HashMap<String, Entry>,
+        auths: BTreeMap<String, Entry>,
     }
 
-    let entries: HashMap<String, Entry> = if let Some(json) = values.get(".dockerconfigjson") {
+    let entries: BTreeMap<String, Entry> = if let Some(json) = values.get(".dockerconfigjson") {
         serde_json::from_slice::<Config>(json).ok()?.auths
     } else {
         serde_json::from_slice(values.get(".dockercfg")?).ok()?
     };
     let entry = entries
         .into_iter()
-        .find(|(server, _)| registry_name(server) == registry)?
+        .filter_map(|(server, entry)| Some((reference.credential_scope(&server)?, entry)))
+        .max_by_key(|(scope, _)| *scope)?
         .1;
     let (username, password) = match (entry.username, entry.password) {
         (Some(username), Some(password)) if !username.is_empty() => (username, password),
@@ -565,21 +580,27 @@ mod tests {
             ".dockerconfigjson".to_owned(),
             serde_json::to_vec(&config).unwrap(),
         )]);
-        let hub = from_pull_secret(&values, "docker.io").unwrap();
+        let hub = from_pull_secret(&values, &Reference::parse("nginx").unwrap()).unwrap();
         assert_eq!(
             (hub.username.as_str(), hub.password.expose_secret()),
             ("hub", "pw")
         );
-        let ghcr = from_pull_secret(&values, "ghcr.io").unwrap();
+        let ghcr =
+            from_pull_secret(&values, &Reference::parse("ghcr.io/acme/api").unwrap()).unwrap();
         assert_eq!(ghcr.password.expose_secret(), "token");
-        assert!(from_pull_secret(&values, "quay.io").is_none());
+        assert!(from_pull_secret(&values, &Reference::parse("quay.io/org/app").unwrap()).is_none());
         let old = BTreeMap::from([(
             ".dockercfg".to_owned(),
             serde_json::json!({"quay.io": {"auth": "dTpw"}})
                 .to_string()
                 .into_bytes(),
         )]);
-        assert_eq!(from_pull_secret(&old, "quay.io").unwrap().username, "u");
+        assert_eq!(
+            from_pull_secret(&old, &Reference::parse("quay.io/org/app").unwrap())
+                .unwrap()
+                .username,
+            "u"
+        );
     }
 
     #[tokio::test]

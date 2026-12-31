@@ -1,7 +1,8 @@
 import { useMutation, useQuery, type UseQueryResult } from "@tanstack/react-query"
+import type { ReactNode } from "react"
 import CaretLeftIcon from "~icons/ph/caret-left"
 
-import type { Schemas } from "@/api/client"
+import { isStatus, type Schemas } from "@/api/client"
 import {
   applyMemberChange,
   memberPlanQuery,
@@ -15,7 +16,7 @@ import { LoadingRows } from "@/components/page"
 import { SealedFooter } from "@/components/plan/sealed-footer"
 import { Problem } from "@/components/problem"
 import { YamlDiff } from "@/components/yaml"
-import { projectsQuery } from "@/api/queries"
+import { projectNamesQuery } from "@/api/queries"
 import { useT } from "@/i18n"
 import { writeCounts } from "@/model/members"
 import { projectMention } from "@/model/project"
@@ -26,6 +27,8 @@ type Applied = Schemas.MemberApplied & { link?: Schemas.SetupLinkView }
 export interface PlanWords {
   consequence?: string
   lines: string[]
+  /** The values the change sets, after the lines. */
+  values?: ReactNode
   action: string
   destructive?: boolean
   /** Back to the form; Cancel when there is none. */
@@ -54,7 +57,10 @@ export function useMemberPlan(
   const apply = useMutation({
     mutationFn: ({ wanted, writes }: { wanted: MemberChange; writes: Schemas.ClusterWrite[] }) =>
       applyMemberChange(wanted, writes),
-    onError: refreshMembers,
+    onError: (error) => {
+      refreshMembers()
+      if (isStatus(error, 409)) void plan.refetch()
+    },
   })
   if (!change) return undefined
   const run = ({ link, writes }: Schemas.MemberPlan) =>
@@ -71,7 +77,7 @@ export function useMemberPlan(
     body: (
       <div className="flex flex-col gap-3 text-sm">
         <PlanBody plan={plan} {...words} />
-        {apply.isError ? <Problem error={apply.error} /> : null}
+        {apply.isError && !plan.isError ? <Problem error={apply.error} /> : null}
       </div>
     ),
     footer: (
@@ -90,7 +96,8 @@ function PlanBody({
   plan,
   consequence,
   lines,
-}: { plan: Plan } & Pick<PlanWords, "consequence" | "lines">) {
+  values,
+}: { plan: Plan } & Pick<PlanWords, "consequence" | "lines" | "values">) {
   const t = useT()
   if (plan.isPending || plan.isFetching) return <LoadingRows label={t("plan.planning")} rows={3} />
   if (plan.isError) return <Problem error={plan.error} />
@@ -107,6 +114,7 @@ function PlanBody({
               {line}
             </p>
           ))}
+          {values}
           <Writes writes={shown} />
         </>
       )}
@@ -180,7 +188,7 @@ export function MemberPlan({
 /** A project as a plan's sentence names it: "Shop (shop)", or "blog" when it has no other name. */
 export function useProjectMention(): (project: string) => string {
   const t = useT()
-  const projects = useQuery(projectsQuery)
+  const projects = useQuery(projectNamesQuery)
   return (project) => {
     const { title, namespace } = projectMention(
       projects.data?.items.find((item) => item.name === project),

@@ -1,5 +1,6 @@
+import { losesDisks, replaceEffects } from "@/model/replace-effects"
 import type { Schemas } from "@/api/client"
-import type { Locale, Translate } from "@/i18n"
+import type { Translate } from "@/i18n"
 import {
   bounded,
   countRows,
@@ -13,8 +14,8 @@ import {
 } from "@/components/plan/groups"
 import { actionOfChange, rolling, sentenceOf } from "@/components/plan/ops"
 import { kindName } from "@/i18n/kind-name"
+import { replaced } from "@/model/draft-review"
 import { editCount, partOf } from "@/model/draft"
-import { problemText } from "@/model/problem"
 import { replicasBefore, undoOf, type PodsOf } from "@/model/undo"
 
 type Change = Schemas.Change
@@ -25,27 +26,13 @@ type Plan = Pick<Schemas.PlanResponse, "objects" | "impact" | "warnings"> & {
   risk?: Schemas.Risk
 }
 
-const workloadKinds = new Set(["Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"])
-
-/** A workload the plan creates starts its replicas; it replaces none. */
-const created = (o: Plan["objects"][number]) =>
-  o.write.type === "create" || (o.write.type === "apply" && o.before == null)
-
-export function replaced(plan: Plan): WorkloadRef[] {
-  return plan.objects
-    .filter(
-      (o) =>
-        workloadKinds.has(o.target.kind) &&
-        !created(o) &&
-        o.changes.some((c) => c.path === "spec.template" || c.path.startsWith("spec.template.")),
-    )
-    .map((o) => ({
-      kind: o.target.kind as WorkloadRef["kind"],
-      name: o.target.name,
-    }))
-}
-
 const same = (a: WorkloadRef, b: WorkloadRef) => a.kind === b.kind && a.name === b.name
+
+/** What a container starts now; nothing for its image's own command. */
+export type StartOf = (
+  workload: WorkloadRef,
+  container?: string | null,
+) => Schemas.StartCommand | undefined
 
 /** Whether the workload's strategy stops the old replicas before new ones start. */
 function stopsFirst(plan: Plan, workload: WorkloadRef): boolean {
@@ -87,13 +74,22 @@ interface Fact {
   tone?: "ok" | "warn"
 }
 
+export interface CommandChange {
+  before?: Schemas.StartCommand
+  after?: Schemas.StartCommand
+}
+
 export interface Description {
+  /** A change has no sentence. */
+  incomplete?: boolean
   consequence?: string
   /** For several changes of high risk: what they put at risk, together. */
   risk?: string
   lines: string[]
   /** The full names behind a line's "and N more", by line. */
   more: Record<string, string[]>
+  /** The commands before and after a line's change, by line. */
+  commands: Record<string, CommandChange>
   action: string
   /** The workloads whose replicas the lines or the facts already speak of. */
   said: WorkloadRef[]
@@ -108,11 +104,13 @@ export interface Description {
 }
 
 export interface SummaryRow {
+  warn?: boolean
   title: string
   hint?: string
 }
 
 export interface Summary {
+  intro?: (plan: Schemas.PlanResponse) => string
   lines: string[]
   action: string
   /** What happens, in rows that take the place of the plan's own list. */
@@ -152,8 +150,8 @@ export function describe(
   plan: Plan,
   podsOf: PodsOf,
   mountsOf: MountsOf = () => [],
+  startOf: StartOf = () => undefined,
 ): Description {
-  if (saysItsYaml(ask)) return describeWritten(t, ask, plan)
   const more: Record<string, string[]> = {}
   const named: Named = (names, sentence) => {
     const { text, rest } = bounded(t, names)
@@ -161,24 +159,29 @@ export function describe(
     if (rest.length > 0) more[line] = names
     return line
   }
+  const consequence = consequenceOf(t, plan.risk, ask)
+  const risk = riskOf(t, plan, ask, named)
+  if (saysItsYaml(ask)) return { ...describeWritten(t, ask, plan), consequence, risk, more }
   const groups = groupsOf(t, ask, plan, podsOf, mountsOf)
   const { edits, outcomes } = groups
-  const spoken = spokenByChanges(ask, plan, !!edits)
+  const spoken = [...spokenByChanges(ask, plan, !!edits), ...warnedOf(plan)]
   const rolled = rolledUnsaid(plan, spoken)
   const reach = reached(t, ask, plan, named)
+  const sentences = sentencesOf(t, ask, plan, !!outcomes, !!edits)
   const lines = [
-    ...sentencesOf(t, ask, plan, !!outcomes, !!edits),
+    ...sentences.filter(Boolean),
     ...terminalLines(t, plan),
     ...rollbackLines(t, ask, plan),
     ...rolled.map((workload) => rolling(t, workload, plan)),
     ...reach.lines,
   ]
-  const risk = riskOf(t, plan.risk, ask, named)
   return {
-    consequence: consequenceOf(t, plan.risk, ask),
+    incomplete: sentences.some((line) => !line),
+    consequence,
     risk,
     lines: [...new Set(lines)].filter((line) => !risk?.includes(line)),
     more,
+    commands: commandsOf(t, ask, plan, startOf),
     action: actionOf(t, ask, plan.risk),
     said: [...spoken, ...rolled, ...scaled(ask, plan), ...reach.workloads],
     cost: costOf(t, ask, plan, mountsOf),
@@ -213,6 +216,29 @@ function spokenByChanges(ask: Asked, plan: Plan, grouped: boolean): WorkloadRef[
   )
   if (grouped && ask.service && !stopsFirst(plan, ask.service)) spoken.push(ask.service)
   return spoken
+}
+
+/** The workloads that a warning says can stay down. */
+const warnedOf = (plan: Plan): WorkloadRef[] =>
+  plan.warnings.flatMap((w) => (w.type === "commandUnproven" ? [w.workload] : []))
+
+function commandsOf(
+  t: Translate,
+  ask: Asked,
+  plan: Plan,
+  startOf: StartOf,
+): Record<string, CommandChange> {
+  const commands = ask.changes.flatMap((change): [string, CommandChange][] => {
+    const line = () => sentenceOf(t, change, plan)
+    if (change.op === "startCommand") {
+      const before = startOf(change.workload, change.container)
+      return [[line(), { before, after: change.set ?? undefined }]]
+    }
+    if (change.op !== "editTask" || !change.command) return []
+    const before = startOf({ kind: "CronJob", name: change.cronJob })
+    return [[line(), { before, after: change.command }]]
+  })
+  return Object.fromEntries(commands)
 }
 
 /** The workloads that roll and are not spoken of yet. Where all replicas stop first, the preview
@@ -274,10 +300,12 @@ function reloaderSentence(
   { workloads, confirmed }: Extract<Schemas.PlanWarning, { type: "reloaderRestarts" }>,
   named: Named,
 ): string {
-  const key = confirmed ? "confirm.reloaderRestarts" : "confirm.reloaderMayRestart"
   return named(
     workloads.map((w) => w.name),
-    (names) => t(key, names, workloads.length),
+    (names) =>
+      confirmed
+        ? t("confirm.reloaderRestarts", names, workloads.length)
+        : t("warn.reloaderMayRestart", names),
   )
 }
 
@@ -329,7 +357,6 @@ function sentencesOf(
   return ask.changes
     .filter((change) => !(edits && grouped.has(partOf(change))))
     .map((change) => sentenceOf(t, change, plan))
-    .filter(Boolean)
 }
 
 /** Whether the changes create objects a person wrote as YAML. */
@@ -338,7 +365,7 @@ function writtenCreates(changes: readonly Change[]): boolean {
 }
 
 /** Objects written as YAML, in the order the plan creates them. */
-function describeWritten(t: Translate, ask: Asked, plan: Plan): Description {
+function describeWritten(t: Translate, ask: Asked, plan: Plan) {
   const objects = plan.objects.map((o) => `${kindName(t, o.target.kind)} ${o.target.name}`)
   const [one] = plan.objects
   const lines =
@@ -347,8 +374,11 @@ function describeWritten(t: Translate, ask: Asked, plan: Plan): Description {
       : [t("create.createsMany", objects.length, t("common.list", objects))]
   return {
     lines,
-    more: {},
-    action: actionOf(t, ask),
+    commands: {},
+    action:
+      one?.after && plan.objects.length === 1
+        ? actionOf(t, { changes: [{ op: "create", object: one.after }] }, plan.risk)
+        : actionOf(t, ask, plan.risk),
     said: [],
     cost: plan.objects.length > 1 ? t("create.noTransaction") : undefined,
     listsRemovals: false,
@@ -382,7 +412,7 @@ const risks: Record<
 /** What several high-risk changes put at risk, one sentence per reason. */
 function riskOf(
   t: Translate,
-  risk: Schemas.Risk | undefined,
+  { risk, preview }: Plan,
   ask: Asked,
   named: Named,
 ): string | undefined {
@@ -390,8 +420,13 @@ function riskOf(
   const sentences = (risk?.reasons ?? []).flatMap(({ reason, workloads = [] }) => {
     const names = workloads.map((w) => w.name)
     switch (reason) {
-      case "interrupts":
-        return named(names, (list) => t("risk.interrupts", list, names.length))
+      case "interrupts": {
+        const affected =
+          preview?.rollouts.filter((r) => workloads.some((w) => same(w, r.workload))) ?? []
+        return affected.length === workloads.length
+          ? replaceEffects(t, affected, named).map((row) => row.title)
+          : named(names, (list) => t("restartAll.gap", list))
+      }
       case "scaleToZero":
         return named(names, (list) => t("risk.scaleToZero", list, names.length))
       default:
@@ -409,7 +444,7 @@ function costOf(t: Translate, ask: Asked, plan: Plan, mountsOf: MountsOf): strin
   )
   const keeping = touched.filter((w) => mountsOf(w).length > 0)
   const [one] = keeping
-  if (one && (plan.preview?.dataLoss.length ?? 0) === 0)
+  if (one && !losesDisks(plan.preview?.dataLoss ?? []))
     parts.push(
       touched.length === 1
         ? t("plan.cost.dataStaysOne", one.name, t("common.list", mountsOf(one)))
@@ -559,30 +594,6 @@ function manyAction(t: Translate, changes: readonly Change[]): string | undefine
   return undefined
 }
 
-export interface Failure {
-  title: string
-  description?: string
-  review: boolean
-}
-
-/** Reads only the problem's typed members and keyed sentences, never its English wording. */
-export function failureOf(t: Translate, locale: Locale, problem: Schemas.Problem): Failure {
-  // Refused because Helm, Argo CD or Flux would undo it (a 409): reviewing again cannot help.
-  const tool = problem.managedBy
-  if (tool)
-    return {
-      title: t("toast.managed", tool),
-      description: tool === "Helm" ? t("toast.managedHelm") : t("toast.managedGit", tool),
-      review: false,
-    }
-  const text = problemText(t, locale, problem)
-  return {
-    title: text.headline,
-    description: t("common.sentences", [text.why, text.fix]),
-    review: problem.kind === "changed",
-  }
-}
-
 /** What becomes of a deleted claim's data. Its PersistentVolume and StorageClass are cluster-wide,
  * so a developer often cannot read the reclaim policy: then it says what usually happens, deleted
  * (the default of a dynamically provisioned volume), and when an admin can still recover it. */
@@ -596,6 +607,7 @@ export function claimDataSaid(
         text: t("warn.claimDataRetained", warning.claim, warning.volume ?? ""),
         kept: true,
       }
+    case "Recycle":
     case "Delete":
       return {
         text: t("warn.claimDataDeleted", warning.claim, warning.volume ?? ""),

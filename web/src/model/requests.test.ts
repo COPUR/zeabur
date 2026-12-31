@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test"
 
-import { requestSeries, requestState, stoppedAt, type ServiceRequests } from "@/model/requests"
+import {
+  allFailed,
+  requestSeries,
+  requestState,
+  stoppedAt,
+  type ServiceRequests,
+} from "@/model/requests"
 import { service } from "@/test/fixtures"
 
 const END = "2026-10-14T08:00:00Z"
@@ -15,7 +21,7 @@ const point = (
 
 const answer = (over: Partial<ServiceRequests> = {}): ServiceRequests => ({
   id: "projects/shop/services/deployment/web/requests",
-  source: { service: "observability/vmsingle:8428", via: "zeabur-proxy" },
+  source: { service: "observability/vmsingle:8428", via: "project-member" },
   range: "6h",
   step: 120,
   end: END,
@@ -24,6 +30,21 @@ const answer = (over: Partial<ServiceRequests> = {}): ServiceRequests => ({
   points: { items: [] },
   errors: [],
   ...over,
+})
+
+test("disabled history does not suggest installing request metrics", () => {
+  expect(
+    requestState(
+      answer({ historyUnavailable: "disabled-by-admin", lastCounted: undefined }),
+      false,
+      web,
+    ),
+  ).toBe("disabled")
+})
+
+test("a refused request chart differs from a store that did not answer", () => {
+  expect(requestState(answer({ historyUnavailable: "denied" }), false, web)).toBe("denied")
+  expect(requestState(answer({ historyUnavailable: "unavailable" }), false, web)).toBe("unreadable")
 })
 
 describe("requestSeries", () => {
@@ -82,4 +103,10 @@ test("counting has stopped only once it is later than a minute usually shows up"
   expect(stoppedAt(answer())).toBeUndefined()
   const lastCounted = "2026-10-14T07:20:00Z"
   expect(stoppedAt(answer({ lastCounted }))).toBe(lastCounted)
+})
+
+test("only a site that failed every request had none that succeeded", () => {
+  expect(allFailed({ requests: 1061, serverErrors: 1061 })).toBe(true)
+  expect(allFailed({ requests: 100_000, serverErrors: 99_999 })).toBe(false)
+  expect(allFailed({ requests: 0, serverErrors: 0 })).toBe(false)
 })

@@ -3,7 +3,7 @@
 import WarningCircleIcon from "~icons/ph/warning-circle"
 
 import { toProblem, type Schemas } from "@/api/client"
-import { fallback, type After } from "@/components/plan/shell"
+import { fallback, type After, type OnApplied } from "@/components/plan/shell"
 import type { PlanAsk, PlanHooks } from "@/components/plan/planner"
 import type { Reviewed } from "@/components/plan/replan"
 import { Problem } from "@/components/problem"
@@ -36,7 +36,7 @@ export interface Stopped {
   plan: Reviewed
   ending: Unfinished
   /** What the page that asked does once the rest is applied. */
-  onApplied?: () => void
+  onApplied?: OnApplied
   hooks?: PlanHooks
 }
 
@@ -69,7 +69,19 @@ export function StoppedDialog({ stopped, onClose }: { stopped: Stopped; onClose:
         <DialogBody>
           <div className="flex flex-col gap-3">
             {unknown ? <Said>{t("effects.unknown")}</Said> : <Problem problem={problem} />}
-            <NotSent targets={notSent} />
+            {problem.failed && !problem.unknown && ask.changes.every((c) => c.op === "restart") ? (
+              <Said>
+                {t(
+                  "serviceMenu.failed",
+                  t(
+                    "common.list",
+                    [problem.failed.object, ...notSent].map((o) => o.name),
+                  ),
+                )}
+              </Said>
+            ) : (
+              <NotSent targets={notSent} />
+            )}
           </div>
         </DialogBody>
         <DialogFooter>

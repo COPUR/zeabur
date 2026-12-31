@@ -1,5 +1,7 @@
 // The events of one object, or the few that matter on an overview, newest first, repeats folded
 // ("×14").
+import { useQuery } from "@tanstack/react-query"
+import { eventsAboutQuery } from "@/api/queries"
 import { Ago } from "@/components/bits"
 import { StatusDot } from "@/components/status"
 import { Term } from "@zeabur-oss/design-system/components/term"
@@ -7,7 +9,6 @@ import { useT } from "@/i18n"
 import { cn } from "@/lib/utils"
 import { eventWord } from "@/model/events"
 import { isWarning, newestFirst, type Event } from "@/model/service"
-import { severity } from "@/model/severity"
 
 export function EventList({
   events,
@@ -50,7 +51,7 @@ export function EventList({
           compact ? "py-2" : "py-3",
         )}
       >
-        <StatusDot health={warning ? severity.warningEvent : "idle"} className="mt-1.5" />
+        <StatusDot health={warning ? "warn" : "idle"} className="mt-1.5" />
         <div className="flex min-w-0 flex-col gap-0.5">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-sm">
             <span className="font-semibold">
@@ -86,4 +87,11 @@ export function EventList({
       {shown.map((event) => row(event))}
     </ol>
   )
+}
+
+const noEvents: Event[] = []
+
+/** The events about `objects`, as `asRegarding` names them. */
+export function useEventsAbout(project: string, objects: readonly string[]): Event[] {
+  return useQuery(eventsAboutQuery(project, objects)).data ?? noEvents
 }

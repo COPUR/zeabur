@@ -48,14 +48,14 @@ sudo /var/lib/rancher/rke2/bin/kubectl \
 | Disks, PVs, and storage systems | Stay in place. They still need the storage driver, provisioner, or Longhorn |
 | Native CRs and secrets for databases and object storage | Stay in place. They still need their operators |
 | Builds, Git credentials, and auto-deploy settings | Stay in place. Future builds and automatic deployments still need Zeabur Builder, Keel if used, and the registry |
-| Backup schedules, backup credentials, and stored backups | Stay in place. They still need the database operators, K8up or Velero, and the backup destinations |
+| Backup schedules, backup credentials, and stored backups | Stay in place. They still need the database operators, K8up or Velero, and the backup storage locations |
 | Reloader, monitoring, alerting, and notification settings | Stay in place and continue to run under their existing controllers |
 | Project `zeabur.com/project` labels and display information | Stay in place and don't affect workload execution |
 | Member RoleBindings and ClusterRoleBindings | `helm uninstall` leaves them in place; delete them yourself |
-| `zeabur-s3-destinations` | The chart marks this namespace to keep. Registered destinations and keys stay in it |
+| `zeabur-s3-destinations` | The chart marks this namespace to keep. Registered storage locations and keys stay in it |
 | Zeabur Identity | The chart's Identity stops. Its accounts and signing keys stay in the `zeabur-identity` namespace. An Identity you run yourself (`identity.enabled=false`) keeps running |
 
-Backup keys have already been copied to the namespaces where the backups run. Backups don't read the S3 destination list at runtime. Deleting the list doesn't revoke those keys or delete remote backups.
+Backup keys have already been copied to the namespaces where the backups run. Backups don't read the storage location list at runtime. Deleting the list doesn't revoke those keys or delete remote backups.
 
 Maintenance pages and custom error pages have their own workloads, Kubernetes Services, and configuration in the project. Removing Zeabur OSS doesn't automatically route domains in maintenance mode back to the application. To restore traffic, follow [Maintenance mode](../configure/maintenance.mdx) first.
 
@@ -83,7 +83,7 @@ Here, `get secrets` lists only names and summaries. Don't add `-o yaml`. After c
 helm uninstall zeabur --namespace zeabur --wait
 ```
 
-This removes the chart-managed Deployment, Kubernetes Service, Ingress or HTTPRoute, ServiceAccount, generated change key, and optional Proxy. It also removes member roles and namespace admission policies. Member bindings that Zeabur OSS created at runtime aren't part of the chart and stay in place. See [Member permissions and admission policies](#member-permissions-and-admission-policies) for deletion instructions.
+This removes the chart-managed Deployment, Kubernetes Service, Ingress or HTTPRoute, ServiceAccount, and generated change key. It also removes member roles and namespace admission policies. Member bindings that Zeabur OSS created at runtime aren't part of the chart and stay in place. See [Member permissions and admission policies](#member-permissions-and-admission-policies) for deletion instructions.
 
 OAuth client secrets you created in advance, externally supplied change keys, and CA config files aren't part of the chart and stay in place. Uninstalling the chart also leaves the `zeabur-settings` config file created through the interface. Check whether these objects are still needed, then delete them individually. You don't need to delete the entire namespace to remove the interface.
 
@@ -100,11 +100,11 @@ kubectl get storageclasses
 
 Applications and volumes are still in place, and public URLs and database connections work as they did before removal. The Zeabur OSS URL no longer serves the interface. Use kubectl, Helm, or your existing GitOps tools to change settings from now on.
 
-Check that database and backup operators are still running, then check backup results after the next scheduled run. Uninstalling the Zeabur OSS chart also uninstalls its Proxy. VictoriaLogs stays in place, but the Zeabur OSS entry point for historical logs is gone.
+Check that database and backup operators are still running, then check backup results after the next scheduled run. VictoriaLogs stays in place, but the Zeabur OSS entry point for historical logs is gone.
 
 ## Member permissions and admission policies
 
-Uninstalling the chart removes `zeabur-member`, the aggregated ClusterRoles for projects, their rule sets, and the `zeabur-project-namespace` ValidatingAdmissionPolicy and its binding.
+Uninstalling the chart removes `zeabur-member`, the aggregated ClusterRoles for projects, their rule sets, and the `zeabur-project-namespace` and `zeabur-project-middlewares` ValidatingAdmissionPolicies and their bindings.
 
 The chart also removes the `zeabur-system-hosts` policy and its bindings, so nothing stops a project from using Zeabur OSS's or Zeabur Identity's domain afterward. See [Zeabur OSS and Zeabur Identity domains](../reference/security.mdx#domains-for-zeabur-oss-and-zeabur-identity).
 
@@ -126,11 +126,11 @@ kubectl delete rolebindings,clusterrolebindings --all-namespaces \
   -l app.kubernetes.io/managed-by=zeabur,zeabur.com/api-token
 ```
 
-## Clean up temporary tools and registered destinations
+## Clean up temporary tools and registered storage locations
 
 ### Terminal objects
 
-Removing the chart deletes the `zeabur-terminals` namespace and the tools replicas in it. Server terminal replicas stay. After closing terminals, list the ones that remain:
+Removing the chart deletes the `zeabur-terminals` namespace and the tools replicas in it. Server terminal replicas stay. After closing terminals, use `kubectl get pods -n kube-system` to find pods you started yourself with a copied `kubectl debug` command. To list the remaining server terminal pods that Zeabur OSS started, run:
 
 ```sh
 kubectl get pods --namespace kube-system -l zeabur.com/server-terminal
@@ -152,9 +152,9 @@ Server terminal replicas stop on their own when they reach their maximum runtime
 
 Deleting a server terminal replica doesn't undo changes made to the host through that terminal.
 
-### S3 destinations
+### Storage locations
 
-`zeabur-s3-destinations` keeps registered destinations and keys. Leave it in place if you want to keep managing backups. Once you're sure you no longer need the list or the original credentials, inspect the objects, then delete this dedicated namespace:
+`zeabur-s3-destinations` keeps registered storage locations and keys. Leave it in place if you want to keep managing backups. Once you're sure you no longer need the list or the original credentials, inspect the objects, then delete this dedicated namespace:
 
 ```sh
 kubectl get configmaps,secrets --namespace zeabur-s3-destinations
@@ -210,7 +210,7 @@ If you want to keep services running, stop after the earlier steps. Run the foll
 sudo zeatend uninstall
 ```
 
-It lists what it removes and what stays, and asks before it starts. It removes K3s, RKE2 or KubeSolo with their data, and the files Zeatend wrote. All workloads on the cluster stop. Zeatend also takes over a server that Zeabur OSS 0.2 set up, so use the same command there. On a cluster you set up yourself, use the distribution's own uninstall script, such as `k3s-uninstall.sh`.
+It lists what it removes and what stays, and asks before it starts. It removes K3s or RKE2 with its data, and the files Zeatend wrote. All workloads on the cluster stop. Zeatend also takes over a server that Zeabur OSS 0.2 set up, so use the same command there. If the server runs KubeSolo, use [Zeatend 0.2.1](https://github.com/zeabur-oss/zeatend/releases/tag/v0.2.1). On a cluster you set up yourself, use the distribution's own uninstall script, such as `k3s-uninstall.sh`.
 
 `zeatend uninstall` keeps local-path data in `/var/lib/zeabur/storage` and replica data in `/var/lib/longhorn` unless you add `--delete-volumes`. Reattaching the original data directories to services also requires the corresponding PVs, disks, and storage system information. Confirm that you have backups you can restore before deciding what to do with these directories.
 

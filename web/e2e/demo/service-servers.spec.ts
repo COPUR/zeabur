@@ -30,6 +30,7 @@ test("one tick keeps a service on a reserved server, and the draft says what fol
   await reserveOne(page)
   const drawer = await openDrawer(page, web)
   await expect(drawer.getByRole("checkbox", { name: "vps-3" })).not.toBeChecked()
+  await expect(drawer.getByText(/cores? and .* of memory free/).first()).toBeVisible()
   await drawer.getByRole("checkbox", { name: "All servers" }).click()
   await expect(drawer.getByText("Choose at least one server")).toBeVisible()
   await drawer.getByRole("checkbox", { name: "vps-3" }).click()
@@ -38,7 +39,10 @@ test("one tick keeps a service on a reserved server, and the draft says what fol
   await expect(drawer.getByText("kubernetes.io/hostname")).toBeVisible()
   await drawer.getByRole("button", { name: "Add to changes" }).click()
   await expect(page.getByText("Runs only on vps-3")).toBeVisible()
-  await page.getByRole("button", { name: "Review changes" }).click()
+  await page
+    .locator("[data-slot=draft-bar]")
+    .getByRole("button", { name: "Details", exact: true })
+    .click()
   await expect(page.getByRole("dialog").getByText("web will run only on vps-3.")).toBeVisible()
 })
 
@@ -48,7 +52,7 @@ test("by label, the list shows which servers match", async ({ page }) => {
   await drawer.getByRole("button", { name: "disk=ssd" }).click()
   await expect(drawer.getByRole("checkbox", { name: "vps-3" })).toBeChecked()
   await expect(drawer.getByRole("checkbox", { name: "vps-1" })).not.toBeChecked()
-  await expect(drawer.getByText("Labels do not match").first()).toBeVisible()
+  await expect(drawer.getByText("Labels don't match").first()).toBeVisible()
 })
 
 test("a service whose data is on one server stays there", async ({ page }) => {
@@ -62,12 +66,26 @@ test("a service whose data is on one server stays there", async ({ page }) => {
   await expect(drawer.getByRole("button", { name: "Add to changes" })).toHaveCount(0)
 })
 
+test("a service whose data is on a server that is gone matches no server", async ({ page }) => {
+  await page.route("**/servers/statefulsets.apps/db", async (route) => {
+    const response = await route.fetch()
+    const now = (await response.json()) as Schemas.ServiceServers
+    const servers = now.servers.filter(({ name }) => name !== now.dataOn)
+    await route.fulfill({ response, json: { ...now, servers } })
+  })
+  const drawer = await openDrawer(page, "/projects/shop/services/StatefulSet/db?tab=settings")
+  await expect(drawer.getByText("No server matches now")).toBeVisible()
+  await expect(drawer.getByText("Its data is only on vps-3's disk")).toBeVisible()
+})
+
 test("a person who cannot view servers reads why there is no choice", async ({ page }) => {
   await page.route("**/servers/deployments.apps/web", (route) =>
     route.fulfill({ status: 403, json: { type: "/problems/forbidden", status: 403 } }),
   )
   await page.goto(web)
-  await expect(page.getByText("You need permission to view servers to change this")).toBeVisible()
+  await expect(
+    page.getByText("You don't have permission to view servers, so you can't change this."),
+  ).toBeVisible()
   await expect(page.getByRole("button", { name: "Edit Where it runs" })).toHaveCount(0)
 })
 

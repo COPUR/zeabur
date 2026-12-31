@@ -1,9 +1,9 @@
 // Restoring a volume from its backups: into a new volume the service can switch to, or over the
-// current one while the service is stopped.
+// one a StatefulSet made for itself while it is stopped.
 import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
-import { isUnread, type Schemas } from "@/api/client"
+import { reading, type Schemas } from "@/api/client"
 import { volumeRestoresQuery } from "@/api/queries"
 import { rules } from "@/api/rules"
 import * as zeabur from "@/api/zeabur"
@@ -12,16 +12,18 @@ import { usePlanner } from "@/components/plan/planner"
 import { UnreadKinds, UnreadList } from "@/components/refused"
 import { Problem } from "@/components/problem"
 import { RestoreForm } from "@/components/restore-form"
-import { HideButton, RestoreRow, RestoreRows, useShownRestores } from "@/components/restore-rows"
+import { HideButton, RestoreRow, useShownRestores } from "@/components/restore-rows"
+import { RestoreSource } from "@/components/restore-source"
 import { useDiskInUse } from "@/components/volume-users"
 import { type Translate, useI18n, useT } from "@/i18n"
 import { formatDayTime } from "@/lib/format"
 import { plainAmount } from "@/lib/quantity"
-import { unreadError } from "@/lib/status"
+import { isRefused, unreadError } from "@/lib/status"
 import { restoredName } from "@/model/database-restore"
 import type { RestoreChoice, RestoreForm as Form } from "@/model/restore-form"
 import { fits } from "@/model/rules"
 import { swapToVolume } from "@/model/volume-backups"
+import { placeOf, storedBackups, type StoredBackups } from "@/model/volume-restores"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Drawer } from "@zeabur-oss/design-system/components/drawer"
 
@@ -48,8 +50,8 @@ export function RestoreVolumeButton({
   const t = useT()
   const [open, setOpen] = useState(false)
   const gate = useGate(project, "restoreVolumes")
-  const data = useQuery(volumeRestoresQuery(project, claim)).data
-  if (!data?.schedule || data.snapshots.length === 0) return null
+  const read = useQuery(volumeRestoresQuery(project, claim)).data
+  if (!read || storedBackups(read).restorable.length === 0) return null
   return (
     <>
       <GateTip gate={gate}>
@@ -63,7 +65,7 @@ export function RestoreVolumeButton({
           service={service}
           claim={claim}
           mount={mount}
-          snapshots={data.snapshots}
+          read={read}
           onClose={() => setOpen(false)}
         />
       ) : null}
@@ -71,19 +73,39 @@ export function RestoreVolumeButton({
   )
 }
 
+/** Why some or all stored backups of a volume can't be restored now. */
+export function NotRestorable({ stored }: { stored: StoredBackups | undefined }) {
+  const t = useT()
+  if (!stored) return null
+  const reasons = [
+    ...stored.earlier.map((e) => t("restore.volume.earlier", e.snapshots.length, e.place)),
+    ...(stored.keysGone === undefined ? [] : [t("restore.volume.keysGone", stored.keysGone)]),
+  ]
+  return reasons.map((reason) => (
+    <span key={reason} className="type-meta wrap-anywhere text-secondary">
+      {reason}
+    </span>
+  ))
+}
+
 /** The restore form of a volume, once its stored backups are read; for a list, which does not
  * read them for each row. */
 export function RestoreVolumeDrawer({
+  read,
+  error,
   onClose,
   ...props
-}: VolumeProps & { mount?: Schemas.Mount; onClose: () => void }) {
+}: VolumeProps & {
+  mount?: Schemas.Mount
+  read?: Schemas.VolumeRestores
+  error: unknown
+  onClose: () => void
+}) {
   const t = useT()
-  const read = useQuery(volumeRestoresQuery(props.project, props.claim))
-  const snapshots = read.data?.schedule ? read.data.snapshots : []
-  if (snapshots.length > 0)
-    return <VolumeRestore {...props} snapshots={snapshots} onClose={onClose} />
-  if (read.isPending) return null
-  const unread = unreadError(read.data)
+  if (read && storedBackups(read).restorable.length > 0)
+    return <VolumeRestore {...props} read={read} onClose={onClose} />
+  if (!read && !error) return null
+  const unread = unreadError(read)
   return (
     <Drawer
       open
@@ -91,70 +113,58 @@ export function RestoreVolumeDrawer({
       title={t("restore.title", props.service?.name ?? props.claim)}
       closeLabel={t("common.close")}
     >
-      {isUnread(read) ? (
-        <Problem error={read.error} />
+      {error ? (
+        <Problem error={error} />
       ) : unread ? (
         <UnreadList error={unread} />
       ) : (
-        <p className="type-body text-secondary">{t("volumeRestore.noSnapshot")}</p>
+        <div className="flex flex-col gap-2">
+          <p className="type-body text-secondary">{t("volumeRestore.noSnapshot")}</p>
+          <NotRestorable stored={read && storedBackups(read)} />
+        </div>
       )}
     </Drawer>
   )
 }
 
-/** Which of the two places a kind of service can restore into. A StatefulSet's volumes come from its
- * claim templates, so a new one cannot take their place; only a service with replicas can stop. */
-function placesOf(t: Translate, service: Service | undefined) {
-  if (!service) return { noCurrent: t("restore.volume.noService"), understood: "" }
-  return {
-    noNew: service.kind === "StatefulSet" ? t("restore.volume.fixed") : undefined,
-    noCurrent:
-      service.kind === "StatefulSet" || service.kind === "Deployment"
-        ? undefined
-        : t("restore.volume.cannotStop"),
-    understood: t("restore.understood", service.name),
-  }
-}
-
-function stepsOf(t: Translate, service: string | undefined) {
+/** `own`: the service can only use its own disk, so it never switches to the new one. */
+function stepsOf(t: Translate, claim: string, service: string | undefined, own: boolean) {
   return (when: string, into: Form["into"], name: string) => {
-    if (!service) return [t("restore.volume.create", name, when), t("restore.volume.checkNew")]
-    return into === "current"
-      ? [
-          t("restore.volume.stop", service),
-          t("restore.volume.clear", when),
-          t("restore.volume.checkStart", service),
-        ]
-      : [
-          t("restore.volume.create", name, when),
-          t("restore.volume.unchanged", service),
-          t("restore.volume.check"),
-        ]
+    const created = t("restore.volume.create", name, when)
+    if (!service) return [created, t("restore.volume.sourceKept", claim)]
+    if (into === "current")
+      return [
+        t("restore.volume.stop", service),
+        t("restore.volume.clear", when),
+        t("restore.volume.thenStart", service),
+      ]
+    return own
+      ? [created, t("restore.volume.stopFirst", service)]
+      : [created, t("restore.volume.unchanged", service), t("restore.volume.thenSwitch", service)]
   }
 }
 
-function VolumeRestore({
-  project,
-  service,
-  claim,
-  mount,
-  snapshots,
-  onClose,
-}: VolumeProps & {
-  mount?: Schemas.Mount
-  snapshots: Schemas.VolumeSnapshot[]
-  onClose: () => void
-}) {
+/** The choice of a service that only uses its `own` disk: a new one, or that one once it is free. */
+function usePlaces(project: string, claim: string, own: Service | undefined) {
   const t = useT()
-  const places = placesOf(t, service)
-  const { held, dialog } = useDiskInUse(project, claim, !places.noCurrent)
-  // Stopping the service here must not lose how many replicas it had.
-  const [replicas] = useState(service?.replicas?.desired)
-  const plan = async ({ backup, into }: RestoreChoice) => {
+  const { held, users, dialog } = useDiskInUse(project, claim, !!own)
+  const places = own && {
+    newHint: t("restore.volume.newHint", own.name),
+    currentHint:
+      users.length > 0
+        ? t("restore.volume.currentRunning", t("common.list", users))
+        : t("restore.volume.currentHint"),
+    understood: t("restore.understood", own.name),
+    held,
+  }
+  return { places, dialog }
+}
+
+function usePlan(project: string, claim: string) {
+  const t = useT()
+  return async ({ backup, into }: RestoreChoice) => {
     const target: Schemas.RestoreTarget =
-      into.type === "new" || !service
-        ? { type: "newClaim", name: into.type === "new" ? into.name : claim }
-        : { type: "claim", replicas }
+      into.type === "new" ? { type: "newClaim", name: into.name } : { type: "claim" }
     const { changes } = await zeabur.planVolumeRestore(project, claim, {
       snapshot: backup?.id ?? "",
       into: target,
@@ -168,25 +178,67 @@ function VolumeRestore({
       notes: [t("volumeRestore.asUser"), t("volumeRestore.warnRepo")],
     }
   }
+}
+
+const sizeHint = (t: Translate, mount: Schemas.Mount | undefined) =>
+  mount?.size && mount.storageClass
+    ? t("volumeRestore.sameAs", plainAmount(t, mount.size, "bytes"), mount.storageClass)
+    : undefined
+
+function VolumeRestore({
+  project,
+  service,
+  claim,
+  mount,
+  read,
+  start,
+  into,
+  onClose,
+}: VolumeProps & {
+  mount?: Schemas.Mount
+  read: Schemas.VolumeRestores
+  /** The backup chosen first, by its ID. */
+  start?: string
+  into?: Form["into"]
+  onClose: () => void
+}) {
+  const t = useT()
+  const { restorable, earlier } = storedBackups(read)
+  const own = read.overClaim ? service : undefined
+  const { places, dialog } = usePlaces(project, claim, own)
+  const plan = usePlan(project, claim)
   return (
     <>
       <RestoreForm
+        key={read.overClaim ? "stopped" : "new"}
         project={project}
         name={service?.name ?? claim}
-        moments={snapshots.map((s) => ({ id: s.id, at: s.takenAt }))}
-        places={{ ...places, held }}
+        moments={restorable.map(momentOf)}
+        place={restorable[0] && placeOf(restorable[0].repository)}
+        earlier={earlier.map(({ place, snapshots }) => ({
+          place,
+          moments: snapshots.map(momentOf),
+        }))}
+        start={start}
+        into={own ? into : undefined}
+        places={places}
+        note={(backup) =>
+          restorable.find((s) => s.id === backup)?.beforeClaim
+            ? t("restore.volume.beforeClaim", claim)
+            : undefined
+        }
+        source={() => (read.schedule ? null : <StoppedSource read={read} />)}
         newName={{
           label: t("volumeRestore.name"),
           initial: restoredName(claim, new Date(), VOLUME_NAME.maxLength),
-          hint:
-            mount?.size && mount.storageClass
-              ? t("volumeRestore.sameAs", plainAmount(t, mount.size, "bytes"), mount.storageClass)
-              : undefined,
+          hint: sizeHint(t, mount),
           problem: (name) =>
             fits(name, VOLUME_NAME) && name !== claim ? undefined : t("volumeRestore.badName"),
         }}
-        steps={stepsOf(t, service?.name)}
-        missing={(into) => t(into === "current" ? "restore.volume.lost" : "restore.volume.missing")}
+        steps={stepsOf(t, claim, service?.name, read.overClaim != null)}
+        missing={(place) =>
+          t(place === "current" ? "restore.volume.lost" : "restore.volume.missing")
+        }
         plan={plan}
         onClose={onClose}
       />
@@ -195,62 +247,139 @@ function VolumeRestore({
   )
 }
 
-/** The restores of a volume that have something left to do, and the way back after a switch. */
+const momentOf = (s: Schemas.VolumeSnapshot) => ({ id: s.id, at: s.takenAt })
+
+/** Where the backups of a disk without a schedule are, and the Secret they are read with. */
+function StoppedSource({ read }: { read: Schemas.VolumeRestores }) {
+  const t = useT()
+  const [newest] = storedBackups(read).restorable
+  return (
+    <RestoreSource
+      place={newest && placeOf(newest.repository)}
+      secret={read.keys?.secret}
+      note={t("restore.volume.stoppedKeys")}
+    />
+  )
+}
+
+/** The rows of the restores of a volume that have something left to do, and the way back after a switch. */
 export function VolumeRestores({ project, service, claim }: VolumeProps) {
-  const data = useQuery(volumeRestoresQuery(project, claim)).data
+  const read = reading(useQuery(volumeRestoresQuery(project, claim)))
+  if (read.state === "loading") return null
+  if (read.state === "failed")
+    return (
+      <li className="p-4">
+        <Problem error={read.error} />
+      </li>
+    )
+  return <VolumeRestoreRows project={project} service={service} claim={claim} data={read.data} />
+}
+
+export function VolumeRestoreRows({
+  project,
+  service,
+  claim,
+  data,
+}: VolumeProps & { data?: Schemas.VolumeRestores }) {
   const restores = (data?.restores ?? []).filter((r) => r.into).slice(0, SHOWN)
   const { shown, hide } = useShownRestores(restores, (r) => `${project}/${r.name}`)
   const original = data?.restoredFrom
   const moved = useShownRestores(original ? [original] : [], () => `${project}/${claim}/moved`)
-  if (!data || data.error) return null
+  if (!data) return null
   return (
     <>
-      <UnreadKinds errors={data.errors} />
-      <RestoreRows>
-        {moved.shown.map((from) => (
-          <MovedRow
-            key={from}
-            project={project}
-            service={service}
-            claim={claim}
-            original={from}
-            onHide={() => moved.hide(from)}
-          />
-        ))}
-        {shown.map((r) => (
-          <VolumeRow
-            key={r.name}
-            project={project}
-            service={service}
-            claim={claim}
-            restore={r}
-            takenAt={data.snapshots.find((s) => s.id === r.snapshot)?.takenAt}
-            onHide={() => hide(r)}
-          />
-        ))}
-      </RestoreRows>
+      {data.error && data.error.code !== 404 ? (
+        <li className="p-4">
+          <UnreadList error={data.error} />
+        </li>
+      ) : null}
+      {data.errors?.length ? (
+        <li className="p-4">
+          <UnreadKinds errors={data.errors} />
+        </li>
+      ) : null}
+      {moved.shown.map((from) => (
+        <MovedRow
+          key={from}
+          project={project}
+          service={service}
+          claim={claim}
+          original={from}
+          onHide={() => moved.hide(from)}
+        />
+      ))}
+      {shown.map((r) => (
+        <VolumeRow
+          key={r.name}
+          project={project}
+          service={service}
+          claim={claim}
+          restore={r}
+          read={data}
+          onHide={() => hide(r)}
+        />
+      ))}
     </>
   )
 }
 
 const workloadOf = (service: Service) => ({ kind: service.kind, name: service.name })
 
-type RowProps = VolumeProps & { restore: Restore; takenAt?: string; onHide: () => void }
+type RowProps = VolumeProps & {
+  restore: Restore
+  read: Schemas.VolumeRestores
+  onHide: () => void
+}
 
 function VolumeRow(props: RowProps) {
   const { restore, claim } = props
-  if (restore.outcome === "running" || restore.outcome === "unknown")
-    return <RunningRow {...props} />
-  if (restore.outcome !== "succeeded") return <FailedRow {...props} />
+  const t = useT()
+  if (restore.outcome === "running") return <RunningRow {...props} />
+  if (restore.outcome === "failed" || restore.outcome === "partiallyFailed")
+    return <FailedRow {...props} />
+  if (restore.outcome === "unknown")
+    return (
+      <RestoreRow
+        tone="warn"
+        title={t("restore.volume.unknown", restore.into ?? restore.name)}
+        sub={[restore.message, missingResult(t, restore)]}
+      >
+        <HideButton onHide={props.onHide} />
+        {restore.finishedAt ? <RestoreAgain {...props} retry /> : null}
+      </RestoreRow>
+    )
   return restore.into === claim ? <DoneOverRow {...props} /> : <DoneNewRow {...props} />
 }
 
-function useDataFrom(takenAt: string | undefined) {
-  const { t, locale } = useI18n()
-  return takenAt && t("restore.dataFrom", formatDayTime(takenAt, locale))
+function deniedLog(t: Translate, resource: string | undefined) {
+  if (resource === "jobs" || resource === "pods") return t("restore.volume.listDenied", resource)
+  return t("restore.volume.logDenied")
 }
 
-function RunningRow({ service, claim, restore, takenAt }: RowProps) {
+const lostLog = {
+  NotFound: "restore.volume.logGone",
+  LogLimit: "restore.volume.logLimit",
+  LogLimitBytes: "restore.volume.logIncomplete",
+} as const
+
+/** Why the result is not known, and what helps. */
+function missingResult(t: Translate, { logError, finishedAt }: Restore) {
+  if (!logError) return t(finishedAt ? "restore.volume.logIncomplete" : "restore.volume.noStatus")
+  if (isRefused(logError)) return deniedLog(t, logError.denied?.resource)
+  const lost = Object.entries(lostLog).find(([reason]) => reason === logError.reason)?.[1]
+  if (lost) return t(lost)
+  return [t("restore.volume.logUnread"), logError.message].join(t("common.gap"))
+}
+
+/** The time the restored files are from, while the backup is still listed. */
+function useFilesFrom({ read, restore }: RowProps) {
+  const { t, locale } = useI18n()
+  const takenAt = read.snapshots.find((s) => s.id === restore.snapshot)?.takenAt
+  return takenAt && t("restore.volume.filesFrom", formatDayTime(takenAt, locale))
+}
+
+function RunningRow(props: RowProps) {
+  const { service, claim, restore } = props
   const t = useT()
   const into = restore.into ?? restore.name
   const stopped = into === claim && service?.replicas?.desired === 0
@@ -259,7 +388,7 @@ function RunningRow({ service, claim, restore, takenAt }: RowProps) {
       tone="progress"
       title={t(into === claim ? "restore.volume.restoring" : "restore.volume.creating", into)}
       sub={[
-        useDataFrom(takenAt),
+        useFilesFrom(props),
         stopped && t("restore.volume.startAfter", service.name),
         t("restore.mayLeave"),
       ]}
@@ -267,35 +396,41 @@ function RunningRow({ service, claim, restore, takenAt }: RowProps) {
   )
 }
 
-function FailedRow({ project, service, claim, restore, onHide }: RowProps) {
+function FailedRow(props: RowProps) {
+  const { restore, onHide } = props
   const t = useT()
-  const into = restore.into ?? restore.name
   return (
-    <RestoreRow tone="fail" title={t("restore.volume.failed", into)} sub={[restore.message]}>
+    <RestoreRow
+      tone="fail"
+      title={t("restore.volume.failed", restore.into ?? restore.name)}
+      sub={[restore.message]}
+    >
       <HideButton onHide={onHide} />
-      {into === claim && service ? (
-        <StartAgain project={project} service={service} restore={restore} />
-      ) : null}
+      <RestoreAgain {...props} retry />
     </RestoreRow>
   )
 }
 
-function DoneNewRow({ project, service, claim, restore, takenAt, onHide }: RowProps) {
+function newDiskHint(overClaim: Schemas.VolumeRestores["overClaim"]) {
+  if (overClaim === false) return "restore.volume.stopFirst"
+  return overClaim ? "restore.volume.onlyOwn" : "restore.volume.switch"
+}
+
+function DoneNewRow(props: RowProps) {
+  const { project, service, claim, restore, read, onHide } = props
   const t = useT()
   const into = restore.into ?? restore.name
+  const next = newDiskHint(read.overClaim)
   return (
     <RestoreRow
       tone="ok"
       title={t("restore.volume.done", into)}
-      sub={[
-        useDataFrom(takenAt),
-        service && t("restore.volume.stillOriginal", service.name),
-        t("volumeRestore.check"),
-      ]}
+      sub={[useFilesFrom(props), service && t(next, service.name)]}
     >
       <HideButton onHide={onHide} />
-      {/* A StatefulSet always mounts the volumes its claim templates made. */}
-      {!service || service.kind === "StatefulSet" ? null : (
+      {!service || read.overClaim === false ? null : read.overClaim ? (
+        <RestoreAgain {...props} />
+      ) : (
         <Swap
           project={project}
           service={service}
@@ -309,21 +444,54 @@ function DoneNewRow({ project, service, claim, restore, takenAt, onHide }: RowPr
   )
 }
 
-function DoneOverRow({ project, service, restore, takenAt, onHide }: RowProps) {
+function RestoreAgain({
+  project,
+  service,
+  claim,
+  restore,
+  read,
+  retry,
+}: RowProps & { retry?: boolean }) {
   const t = useT()
-  if (!service) return null
-  const stopped = !service.replicas?.desired
+  const [open, setOpen] = useState(false)
+  const gate = useGate(project, "restoreVolumes")
+  if (!storedBackups(read).restorable.some((s) => s.id === restore.snapshot)) return null
+  return (
+    <>
+      <GateTip gate={gate}>
+        <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
+          {t(retry ? "restore.volume.retry" : "restore.volume.over")}
+        </Button>
+      </GateTip>
+      {open ? (
+        <VolumeRestore
+          project={project}
+          service={service}
+          claim={claim}
+          read={read}
+          start={restore.snapshot}
+          into={retry && restore.into !== claim ? "new" : "current"}
+          onClose={() => setOpen(false)}
+        />
+      ) : null}
+    </>
+  )
+}
+
+function DoneOverRow(props: RowProps) {
+  const { project, service, restore, onHide } = props
+  const t = useT()
+  const filesFrom = useFilesFrom(props)
+  const stopped = service?.replicas?.desired === 0
   return (
     <RestoreRow
       tone="ok"
-      title={t("restore.volume.doneOver")}
-      sub={[
-        useDataFrom(takenAt),
-        stopped && t("restore.volume.stillStopped", service.name),
-        t("volumeRestore.check"),
-      ]}
+      title={
+        service ? t("restore.volume.doneOver", service.name) : t("restore.volume.done", props.claim)
+      }
+      sub={[filesFrom, stopped && t("restore.volume.stopped", service.name)]}
     >
-      {stopped ? (
+      {stopped && service ? (
         <StartAgain project={project} service={service} restore={restore} />
       ) : (
         <HideButton onHide={onHide} />
@@ -354,7 +522,7 @@ function MovedRow({
         service={service}
         from={claim}
         to={original}
-        label={t("restore.moveBack")}
+        label={t("restore.volume.moveBack")}
       />
     </RestoreRow>
   )

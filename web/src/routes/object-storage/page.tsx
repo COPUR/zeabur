@@ -12,24 +12,30 @@ import TextAlignLeftIcon from "~icons/ph/text-align-left"
 
 import { isUnread } from "@/api/client"
 import { objectStorageQuery } from "@/api/queries"
-import { ObjectStorageState } from "@/components/object-storage"
 import { Column, MissingIn } from "@/components/page"
 import { Problem } from "@/components/problem"
 import { UnreadKinds } from "@/components/refused"
+import { useNameEdit } from "@/components/rename"
+import { BarState } from "@/components/status"
 import { useT } from "@/i18n"
+import { needsAttention } from "@/model/service"
 import type { Icon } from "@/lib/icon"
+import { dbWord } from "@/model/databases"
 import {
-  deleteObjectStorage,
+  deletion,
+  endpointOf,
+  storeAddress,
   storeEventObjects,
   storeRef,
   type ObjectStorage,
 } from "@/model/object-storage"
-import { useEventsAbout } from "@/routes/project/data"
+import { useEventsAbout } from "@/components/events"
 import { StoreConnection } from "@/routes/object-storage/connection"
 import { BucketFilesTab, type BucketAt } from "@/routes/object-storage/files"
 import { StoreOverview } from "@/routes/object-storage/overview"
 import { ObjectStorageSettings, storeRenaming } from "@/routes/object-storage/settings"
-import { objectStorageTabs, type ObjectStorageTab } from "@/routes/search"
+import { objectStorageTabs, type ObjectStorageTab } from "@/lib/page-places"
+import { BarAddress, BarAside, StoreSince } from "@/components/store/bar"
 import {
   StoreMenu,
   StoreShell,
@@ -37,8 +43,8 @@ import {
   useStorePage,
   type ShellTab,
   YamlItem,
-} from "@/routes/store/shell"
-import { MemberLogs } from "@/routes/service/views"
+} from "@/components/store/shell"
+import { MemberLogs } from "@/components/logs/member-logs"
 
 const route = getRouteApi("/projects/$project/object-storage/$name")
 
@@ -100,6 +106,7 @@ function Body({
   const openFiles = (at: BucketAt) => void navigate({ search: { tab: "files", ...at }, hash: "" })
   const page = useStorePage(project, search.tab, objectStorageTabs)
   const { tab, gates, unreadable, deleter, setTab, setPod, setPrevious } = page
+  const edit = useNameEdit(project, storeRenaming(store))
   const kind = useStoreKind(`${t("s3.engine")}${store.version ? ` ${store.version}` : ""}`, store)
   const about = storeEventObjects(store)
   const events = useEventsAbout(project, about)
@@ -113,15 +120,21 @@ function Body({
   const planDelete = () =>
     deleter.plan({
       title: t("title.delete", "Seaweed", store.name),
-      changes: deleteObjectStorage(store),
+      changes: [deletion(storeAddress(store), store.origin.uid)],
     })
   return (
     <StoreShell
-      project={project}
       icon={<HardDrivesIcon aria-hidden="true" className="size-5" />}
-      renaming={storeRenaming(store)}
-      state={<ObjectStorageState store={store} size="md" />}
-      kind={kind}
+      edit={edit}
+      state={<BarState health={store.status.health} word={t(dbWord(store.status))} />}
+      since={<StoreSince store={store} />}
+      failing={needsAttention(store.status)}
+      address={
+        <>
+          {store.httpsOnly ? null : <BarAddress text={endpointOf(store.gateway)} mono />}
+          <BarAside>{kind}</BarAside>
+        </>
+      }
       tab={tab}
       tabs={[
         entry("overview", () => (
@@ -170,6 +183,7 @@ function Body({
         <StoreMenu
           project={project}
           updatedAt={updatedAt}
+          edit={edit}
           copy={`seaweeds/${store.name}`}
           deleteGate={gates("changeObjectStorage")}
           deleteLabel={t("s3.delete")}

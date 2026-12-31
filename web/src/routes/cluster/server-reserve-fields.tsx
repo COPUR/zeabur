@@ -1,6 +1,6 @@
 // The fields of the form that says who can use a server.
 import type { Schemas } from "@/api/client"
-import { FoldedRows, Sheet } from "@/components/section"
+import { FoldedNames, FoldedRows, Sheet } from "@/components/section"
 import { useT, type Translate } from "@/i18n"
 import { kindName } from "@/i18n/kind-name"
 import {
@@ -10,9 +10,13 @@ import {
   listed,
   tick,
   allowAll,
-  unticked,
+  buildsWait,
+  otherArchitectures,
+  stayingHere,
   workloadKey,
+  workloadName,
   type ReservationForm,
+  type Who,
 } from "@/model/reservation"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Checkbox } from "@zeabur-oss/design-system/components/checkbox"
@@ -32,51 +36,104 @@ interface FormProps {
   onChange: (form: ReservationForm) => void
 }
 
-export function ReserveFields({
-  now: { services, others, limited },
-  form,
+export function WhoField({
+  who,
+  builds,
   onChange,
-}: FormProps & { now: Schemas.Reservation }) {
+}: {
+  who: Who
+  /** The server can be kept for builds. */
+  builds: boolean
+  onChange: (who: Who) => void
+}) {
   const t = useT()
   return (
-    <>
-      <RadioGroup
-        aria-label={t("reserve.who")}
-        value={form.who}
-        onValueChange={(who) => onChange({ ...form, who: who === "chosen" ? "chosen" : "all" })}
-      >
-        <RadioOption value="all" label={t("reserve.all")} description={t("reserve.all.hint")} />
+    <RadioGroup
+      aria-label={t("reserve.who")}
+      value={who}
+      onValueChange={(value: Who) => onChange(value)}
+    >
+      <RadioOption value="all" label={t("reserve.all")} description={t("reserve.all.hint")} />
+      <RadioOption
+        value="chosen"
+        label={t("reserve.chosen")}
+        description={t("reserve.chosen.hint")}
+      />
+      {builds ? (
         <RadioOption
-          value="chosen"
-          label={t("reserve.chosen")}
-          description={t("reserve.chosen.hint")}
+          value="builds"
+          label={t("reserve.builds")}
+          description={t("reserve.builds.hint")}
         />
-      </RadioGroup>
-      {others.length > 0 ? (
-        <div className="flex flex-col gap-1 type-meta text-secondary">
-          <p className="text-pretty">{t(limited ? "reserve.limited.hint" : "reserve.others")}</p>
-          <p className="type-mono wrap-anywhere" translate="no">
-            {others.map(taintText).join(", ")}
-          </p>
-        </div>
       ) : null}
-      {form.who === "chosen" ? (
-        <>
-          <Services services={services} form={form} onChange={onChange} />
-          <Unticked
-            count={unticked(services, form).length}
-            now={form.now}
-            onChange={(now) => onChange({ ...form, now })}
-          />
-        </>
+    </RadioGroup>
+  )
+}
+
+/** Every build waits, and what makes them run again. */
+export function BuildsWaiting({
+  builds,
+  offered,
+}: {
+  builds: Schemas.Reservation["builds"]
+  /** The server can be kept for builds. */
+  offered: boolean
+}) {
+  const t = useT()
+  if (!buildsWait(builds)) return null
+  return (
+    <p className="text-pretty">
+      {t(offered ? "reserve.builds.waiting" : "reserve.builds.waiting.one")}
+    </p>
+  )
+}
+
+/** The services that run on a server for builds, and what its images don't run on. */
+export function ForBuilds({
+  node,
+  servers,
+  services,
+}: {
+  node: Schemas.NodeView
+  servers: Schemas.NodeView[]
+  services: Schemas.Reservation["services"] | undefined
+}) {
+  const t = useT()
+  const others = otherArchitectures(node, servers)
+  const here = stayingHere(services ?? [])
+  return (
+    <>
+      {others.length > 0 ? (
+        <p className="text-pretty">{t("reserve.builds.architecture", node.architecture, others)}</p>
+      ) : null}
+      {here.length > 0 ? (
+        <section aria-label={t("reserve.builds.here")} className="flex min-w-0 flex-col gap-1">
+          <h3 className="text-sm font-medium text-main">{t("reserve.builds.here")}</h3>
+          <p className="text-pretty text-secondary">{t("reserve.builds.here.why")}</p>
+          <FoldedNames names={here.map(workloadName)} />
+        </section>
       ) : null}
     </>
   )
 }
 
+/** What other tools set on the server. */
+export function Others({ now: { others, limited } }: { now: Schemas.Reservation }) {
+  const t = useT()
+  if (others.length === 0) return null
+  return (
+    <div className="flex flex-col gap-1 type-meta text-secondary">
+      <p className="text-pretty">{t(limited ? "reserve.limited.hint" : "reserve.others")}</p>
+      <p className="type-mono wrap-anywhere" translate="no">
+        {others.map(taintText).join(", ")}
+      </p>
+    </div>
+  )
+}
+
 const ROWS_SHOWN = 8
 
-function Services({ services, form, onChange }: FormProps & { services: Service[] }) {
+export function Services({ services, form, onChange }: FormProps & { services: Service[] }) {
   const t = useT()
   const rows = listed(services, form)
   const more = addable(services, form)
@@ -222,33 +279,6 @@ function AddService({
         </ComboboxList>
       </ComboboxContent>
     </Combobox>
-  )
-}
-
-/** What happens to the replicas already here of the services not ticked. */
-function Unticked({
-  count,
-  now,
-  onChange,
-}: {
-  count: number
-  now: boolean
-  onChange: (now: boolean) => void
-}) {
-  const t = useT()
-  if (count === 0) return null
-  return (
-    <section aria-label={t("reserve.unticked", count)} className="flex flex-col gap-3">
-      <h3 className="text-sm font-medium text-main">{t("reserve.unticked", count)}</h3>
-      <RadioGroup
-        aria-label={t("reserve.unticked", count)}
-        value={now ? "now" : "stay"}
-        onValueChange={(value) => onChange(value === "now")}
-      >
-        <RadioOption value="stay" label={t("reserve.stay")} description={t("reserve.stay.hint")} />
-        <RadioOption value="now" label={t("reserve.now")} description={t("reserve.now.hint")} />
-      </RadioGroup>
-    </section>
   )
 }
 

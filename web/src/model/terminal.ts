@@ -1,8 +1,27 @@
 // Protocol: crates/zeabur-api/src/pods/exec.rs.
 import * as z from "zod/mini"
 
-import type { Problem, Schemas } from "@/api/client"
+import { isStatus, type Problem, type Schemas } from "@/api/client"
+import { socketUrl } from "@/api/socket"
 import { getOpenClusterToolsTerminalUrl, getOpenToolsTerminalUrl } from "@/api/zeabur"
+
+const offForAdmin = { title: "tools.offAdmin", text: "tools.turnOn" } as const
+const offForMember = { title: "tools.off", text: "tools.askAdmin" } as const
+
+/** Only a confirmed refusal closes the launcher. Starting checks again. `offered`: the terminal is
+ * listed, also when an administrator turned it off, so that whoever looks for it learns why. */
+export function toolsLauncher(
+  tools: Pick<Schemas.ToolsStatus, "available" | "unavailable"> | undefined,
+  error: unknown,
+  admin = false,
+) {
+  if (isStatus(error, 403))
+    return { ready: false, offered: false, notice: { title: "tools.denied" } } as const
+  if (tools?.unavailable === "disabled-by-admin")
+    return { ready: false, offered: true, notice: admin ? offForAdmin : offForMember } as const
+  const ready = !!error || tools?.available === true || tools?.unavailable === "unavailable"
+  return { ready, offered: ready }
+}
 
 export type ServerFrame = Schemas.ServerFrame
 export type ClientFrame = Schemas.ClientFrame
@@ -70,11 +89,11 @@ export function terminalUrl(
   container: string | undefined,
   command: string[] = [],
 ): string {
-  const scheme = location.protocol === "https:" ? "wss:" : "ws:"
   const params = new URLSearchParams(container ? { container } : {})
   for (const arg of command) params.append("command", arg)
   const query = params.size > 0 ? `?${params}` : ""
-  return `${scheme}//${location.host}/api/v1/projects/${encodeURIComponent(project)}/pods/${encodeURIComponent(pod)}/exec${query}`
+  const path = `/api/v1/projects/${encodeURIComponent(project)}/pods/${encodeURIComponent(pod)}/exec`
+  return socketUrl(location, path + query)
 }
 
 /** A tools pod's terminal: the project's, or the whole cluster's without a project. */
@@ -85,10 +104,9 @@ export function toolsTerminalUrl(
   /** Opens this server's own shell instead of the pod's. */
   server?: string,
 ): string {
-  const scheme = location.protocol === "https:" ? "wss:" : "ws:"
   const path =
     project === undefined
       ? getOpenClusterToolsTerminalUrl(name, { node: server })
       : getOpenToolsTerminalUrl(project, name)
-  return `${scheme}//${location.host}${path}`
+  return socketUrl(location, path)
 }

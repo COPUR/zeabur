@@ -8,22 +8,20 @@ export type BuildStep = Schemas.BuildStep
 export type BuildPhase = Schemas.BuildPhase
 export type PhaseState = Schemas.PhaseState
 
-/**
- * An image's repository as a registry names it: no tag or digest, Docker Hub's host and
- * `library/` spelt out, lower case.
- */
-export function repositoryOf(image: string): string {
-  let name = image.trim().toLowerCase()
+/** The registry and repository, without the tag or digest. */
+export function registryPath(image: string) {
+  let name = image.trim()
   const at = name.indexOf("@")
   if (at >= 0) name = name.slice(0, at)
   const slash = name.lastIndexOf("/")
   const colon = name.lastIndexOf(":")
   if (colon > slash) name = name.slice(0, colon)
   const [first = "", ...rest] = name.split("/")
-  const host =
-    rest.length > 0 && (first.includes(".") || first.includes(":") || first === "localhost")
-  if (host) return first === "index.docker.io" ? `docker.io/${rest.join("/")}` : name
-  return rest.length === 0 ? `docker.io/library/${name}` : `docker.io/${name}`
+  const host = first.toLowerCase()
+  if (rest.length && (host.includes(".") || host.includes(":") || host === "localhost")) {
+    return { registry: host === "index.docker.io" ? "docker.io" : host, path: rest.join("/") }
+  }
+  return { registry: "docker.io", path: name }
 }
 
 export const digestOf = (image: string) => image.match(/@(sha256:[0-9a-f]{64})$/)?.[1]
@@ -37,21 +35,37 @@ export const tagOf = (image: string) => {
 /** A container and the Build whose repository its image is in. */
 export interface Built {
   container: string
+  init?: boolean
   image: string
   build: Build
 }
 
-/** The service's containers that run a Build's image, by repository; init containers too. */
+/** The server resolves each container, including init containers. */
 export function builtContainers(service: Service, builds: readonly Build[]): Built[] {
   const out: Built[] = []
   for (const container of service.containers) {
     if (!container.image) continue
-    const repository = repositoryOf(container.image)
-    const build = builds.find((b) => b.repository && repositoryOf(b.repository) === repository)
-    if (build) out.push({ container: container.name, image: container.image, build })
+    const name = service.buildSources?.[container.name]?.build
+    const build = builds.find((b) => b.name === name)
+    if (build)
+      out.push({ container: container.name, init: container.init, image: container.image, build })
   }
   return out
 }
+
+/** Only the server decides which Builds can be chosen. */
+export function buildChoices(service: Service) {
+  return service.containers.flatMap(({ name }) => {
+    const source = service.buildSources?.[name]
+    return source && source.candidates.length > 1 ? [{ container: name, ...source }] : []
+  })
+}
+
+/** Whether a Build makes one of the service's images, known or still to choose. */
+export const isBuilt = (service: Service, builds: readonly Build[]) =>
+  builds.length > 0 || buildChoices(service).length > 0
+
+export type BuildChoice = ReturnType<typeof buildChoices>[number]
 
 /** The regular container a source change builds for: the one that runs the Build's image, or the
  * first when there is no Build yet. None when only init containers run the Build's image. */
@@ -78,23 +92,20 @@ export function runsLatest(image: string, build: Build): boolean | undefined {
   return tagOf(image) !== undefined && tagOf(image) === tagOf(latest)
 }
 
+/** The name of the run that `plan` creates. */
+export const createdRun = ({ objects }: Pick<Schemas.PlanResponse, "objects">) =>
+  objects.find(({ target, write }) => target.kind === "BuildRun" && write.type === "create")?.target
+    .name
+
 /** The Build's runs, newest first. */
 export const runsOf = (runs: readonly BuildRun[], build: Build) =>
   runs.filter((run) => run.build === build.name)
 
-const FINISHED = new Set(["Succeeded", "Failed", "Cancelled"])
-
 /** The branch the Build builds: what its default branch resolved to, or the ref it names. */
 export function branchOf(build: Build): string | undefined {
   const named = build.gitRef && build.gitRef !== "HEAD" ? build.gitRef : undefined
-  const name = (build.resolvedRef ?? named)?.replace(/^refs\/(heads|tags)\//, "")
+  const name = (named ?? build.resolvedRef)?.replace(/^refs\/(heads|tags)\//, "")
   return name === "HEAD" ? undefined : name
-}
-
-/** Why the Build cannot build, unless a run is under way. */
-export function buildProblem(build: Build, latest: BuildRun | undefined) {
-  if (latest && (!latest.phase || !FINISHED.has(latest.phase))) return undefined
-  return build.problem ?? undefined
 }
 
 /** Milliseconds from start to finish, or to `now` while it runs. */
@@ -203,42 +214,42 @@ export const foreignPolicy = (service: Service) => {
 export const shortSha = (sha?: string | null) =>
   sha ? sha.replace(/^sha256:/, "").slice(0, 7) : undefined
 
-/** What the build's `Ready=False` condition says, when it says something. */
-export function notReadyMessage(build: Build): string | undefined {
-  return (
-    build.conditions.find((c) => c.type === "Ready" && c.status === "False")?.message ?? undefined
-  )
-}
-
 export interface SourceTrouble {
-  as: "retrying" | "builderMissing" | "sourceFailed" | "notReady"
+  as: "retrying" | "builderMissing" | "notAllowed" | "sourceFailed" | "notReady"
   /** The key the Git host refused. */
   refused?: NonNullable<Build["rejectedCredentials"]>
   message?: string
 }
 
-/** Why a new build cannot start. A run under way or failed speaks for itself. */
-export function sourceTrouble(build: Build, latest?: BuildRun): SourceTrouble | undefined {
+/** The server has already weighed the current run against the Build's conditions. */
+export function sourceTrouble(build: Build): SourceTrouble | undefined {
   const refused = build.rejectedCredentials ?? undefined
-  const problem = buildProblem(build, latest)
+  const problem = build.problem
   if (problem) return { as: troubleKind(problem), refused, message: problem.message ?? undefined }
-  const quiet = latest !== undefined && latest.phase !== "Succeeded"
-  const message = quiet ? undefined : notReadyMessage(build)
-  if (refused) return { as: "sourceFailed", refused, message }
-  return message ? { as: "notReady", message } : undefined
+  return refused ? { as: "sourceFailed", refused } : undefined
 }
 
 function troubleKind(problem: NonNullable<Build["problem"]>): SourceTrouble["as"] {
+  if (problem.reason === NOT_ALLOWED) return "notAllowed"
+  if (problem.condition === "Ready") return "notReady"
   if (!problem.lasting) return "retrying"
   return problem.condition === "BuilderReady" ? "builderMissing" : "sourceFailed"
 }
 
+/** Zeabur Builder has no permission in the project yet. */
+const NOT_ALLOWED = "NamespaceNotAllowed"
+
+/** A Build that waits for a folder it can't take yet. */
+export const uploadBlocked = (build: Build) => build.problem?.reason === NOT_ALLOWED
+
 const REASON_KEYS = {
+  ModelKeyMissing: "builds.reason.stopped.ModelKeyMissing",
   PlanFailed: "builds.reason.PlanFailed",
   SourceFailed: "builds.reason.SourceFailed",
   RegistryCredentialsMissing: "builds.reason.RegistryCredentialsMissing",
   Timeout: "builds.reason.Timeout",
   BuildFailed: "builds.reason.BuildFailed",
+  NamespaceNotAllowed: "builds.reason.NamespaceNotAllowed",
   InfraError: "builds.reason.InfraError",
   BuildkitdNotStarted: "builds.reason.BuildkitdNotStarted",
   QuotaExceeded: "builds.reason.QuotaExceeded",
@@ -253,6 +264,29 @@ type ReasonKey = (typeof REASON_KEYS)[keyof typeof REASON_KEYS] | "builds.reason
 export function reasonKey(reason: string | null | undefined): ReasonKey {
   return REASON_KEYS[reason as keyof typeof REASON_KEYS] ?? "builds.reason.other"
 }
+
+/** Why a plan with AI stopped, as Zeabur Builder's `PlanStop` names it. */
+const PLAN_STOPS = [
+  "ModelKeyMissing",
+  "ModelFailed",
+  "NoAppFound",
+  "SeveralApps",
+  "NeedsBuildVariable",
+  "NeedsPrivateDependency",
+  "UnsupportedPlatform",
+  "BudgetSpent",
+  "BuildKeepsFailing",
+] as const
+
+type PlanStop = (typeof PLAN_STOPS)[number]
+
+/** Why a plan with AI stopped; nothing for a plan that did not, and for a reason Zeabur does not know. */
+export const planStop = (plan: BuildRun["plan"]): PlanStop | undefined =>
+  PLAN_STOPS.find((stop) => stop === plan?.stopped)
+
+/** What the AI provider refused in this plan. */
+export const refusedBy = (plan: BuildRun["plan"]): "key" | "model" | undefined =>
+  plan?.keyRefused ? "key" : plan?.modelUnknown ? "model" : undefined
 
 /** What of the project's builds was not read; nothing when Zeabur Builder is not installed. */
 export function buildErrors(data: Schemas.ProjectBuilds | undefined): Schemas.Status[] {

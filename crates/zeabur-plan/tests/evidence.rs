@@ -10,12 +10,15 @@
 
 #[cfg(test)]
 mod tests {
+    use k8s_openapi::api::apps::v1::Deployment;
+    use k8s_openapi::api::core::v1::Service;
+    use k8s_openapi::api::networking::v1::Ingress;
     use serde_json::{Value, json};
     use zeabur_graph::{Snapshot, evidence};
     use zeabur_model::{WorkloadKind, WorkloadRef};
     use zeabur_plan::{
         Change, DataEdit, DataKind, Input, KeptReason, ObjectName, PlanRequest, ResourceRef,
-        Warning, owned, plan,
+        ResumedObject, Target, Warning, Write, owned, plan, plan_left,
     };
 
     fn snapshot(objects: Vec<Value>) -> Snapshot {
@@ -135,16 +138,74 @@ mod tests {
     }
 
     #[test]
+    fn only_subpath_readers_need_a_restart_for_mounted_files() {
+        let config = json!({"name": "config", "configMap": {"name": "flags"}});
+        let projected = json!({"name": "config", "projected": {"sources": [
+            {"configMap": {"name": "flags"}}]}});
+        let reader = |name: &str, volume: &Value, mount: Value| {
+            deployment(
+                name,
+                &json!({"app": name}),
+                &json!({
+                    "containers": [container(&json!({"volumeMounts": [mount]}))],
+                    "volumes": [volume, {"name": "cache", "emptyDir": {}}]
+                }),
+            )
+        };
+        let snapshot = snapshot(vec![
+            object("ConfigMap", "flags"),
+            reader(
+                "file",
+                &config,
+                json!({"name": "config", "mountPath": "/mode", "subPath": "MODE"}),
+            ),
+            reader(
+                "expr",
+                &projected,
+                json!({"name": "config", "mountPath": "/mode", "subPathExpr": "$(KEY)"}),
+            ),
+            reader(
+                "dir",
+                &config,
+                json!({"name": "config", "mountPath": "/etc/app"}),
+            ),
+            reader(
+                "other",
+                &config,
+                json!({"name": "cache", "mountPath": "/cached", "subPath": "MODE"}),
+            ),
+        ]);
+        let request = PlanRequest {
+            changes: vec![Change::Data {
+                resource_version: None,
+                kind: DataKind::ConfigMap,
+                name: "flags".to_owned(),
+                changes: vec![DataEdit::Set {
+                    key: "MODE".to_owned(),
+                    value: "off".to_owned(),
+                }],
+            }],
+        };
+        let planned = plan(Input::new(&snapshot, "2026-12-19T00:00:00Z"), &request).unwrap();
+        assert_eq!(
+            planned.warnings,
+            [Warning::RestartNeeded {
+                workloads: vec![deployment_ref("expr"), deployment_ref("file")],
+            }]
+        );
+    }
+
+    #[test]
     fn a_config_map_change_names_each_workload_that_reads_it_once() {
         let snapshot = readers();
         let request = PlanRequest {
             changes: vec![Change::Data {
+                resource_version: None,
                 kind: DataKind::ConfigMap,
                 name: "flags".to_owned(),
-                changes: vec![DataEdit {
-                    op: "set".to_owned(),
+                changes: vec![DataEdit::Set {
                     key: "MODE".to_owned(),
-                    value: Some("off".to_owned()),
+                    value: "off".to_owned(),
                 }],
             }],
         };
@@ -266,6 +327,118 @@ mod tests {
                 ("Secret/cache".to_owned(), vec![], vec!["web-0-b"]),
             ]
         );
+    }
+
+    fn mixed_ingress(resource_default: bool) -> Value {
+        let web = json!({"service": {"name": "web", "port": {"number": 80}}});
+        let bucket =
+            json!({"resource": {"apiGroup": "example.com", "kind": "Bucket", "name": "assets"}});
+        let (default, path) = if resource_default {
+            (bucket, web)
+        } else {
+            (web, bucket)
+        };
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+        "metadata": {"name": "public", "namespace": "shop", "uid": "route", "resourceVersion": "7"},
+        "spec": {"defaultBackend": default, "rules": [{"http": {"paths": [
+            {"path": "/", "pathType": "Prefix", "backend": path}
+        ]}}]}})
+    }
+
+    fn routes_elsewhere(warning: &Warning) -> bool {
+        matches!(warning, Warning::Stays { object, reason: KeptReason::RoutesElsewhere, .. }
+            if object.kind == "Ingress" && object.name == "public")
+    }
+
+    #[test]
+    fn deleting_a_service_keeps_an_ingress_with_a_resource_default() {
+        let labels = json!({"app": "web"});
+        let snapshot = snapshot(vec![
+            deployment(
+                "web",
+                &labels,
+                &json!({"containers": [container(&json!({}))]}),
+            ),
+            service("web", &labels),
+            mixed_ingress(true),
+        ]);
+        let found = owned(&snapshot, &evidence(&snapshot), &[], &deployment_ref("web"));
+        assert!(found.offered.iter().any(|(_, name)| name == "web"));
+        assert!(!found.offered.iter().any(|(_, name)| name == "public"));
+        assert!(found.stays.iter().any(routes_elsewhere));
+    }
+
+    #[test]
+    fn continuing_a_deletion_keeps_an_ingress_with_a_resource_path() {
+        let snapshot = snapshot(vec![mixed_ingress(false)]);
+        let deletion = |target, uid: &str, done| ResumedObject {
+            target,
+            uid: Some(uid.to_owned()),
+            deletes: true,
+            done,
+        };
+        let resume = [
+            deletion(Target::of::<Deployment>("web"), "web-uid", true),
+            deletion(Target::of::<Service>("web"), "service-uid", true),
+            deletion(Target::of::<Ingress>("public"), "route", false),
+        ];
+        let request = PlanRequest {
+            changes: vec![Change::Delete {
+                resource: resume[0].resource(),
+                name: "web".to_owned(),
+                resource_version: None,
+                uid: None,
+                owned: true,
+                with: None,
+            }],
+        };
+        let left = plan_left(
+            Input::new(&snapshot, "2026-11-06T00:00:00Z"),
+            &request,
+            &resume,
+        )
+        .unwrap();
+        assert!(left.warnings.iter().any(routes_elsewhere));
+        assert!(!left.objects.iter().any(|o| o.target.kind == "Ingress"));
+    }
+
+    #[test]
+    fn what_is_left_of_a_plan_starts_no_second_run_of_a_task() {
+        let template = json!({"spec": {"template": {"spec": {
+            "restartPolicy": "Never", "containers": [container(&json!({}))]}}}});
+        for policy in ["Allow", "Forbid", "Replace"] {
+            let cron_job = json!({"apiVersion": "batch/v1", "kind": "CronJob",
+                "metadata": {"name": "backup", "namespace": "shop", "uid": "backup-uid"},
+                "spec": {"schedule": "@daily", "concurrencyPolicy": policy,
+                    "jobTemplate": template}});
+            let request = PlanRequest {
+                changes: vec![Change::RunTask {
+                    cron_job: "backup".to_owned(),
+                }],
+            };
+            let before = snapshot(vec![cron_job.clone()]);
+            let first = plan(Input::new(&before, "2026-11-06T00:00:00Z"), &request).unwrap();
+            let target = first.objects[0].target.clone();
+            let running = json!({"apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {"name": target.name, "namespace": "shop", "uid": "run-uid",
+                    "ownerReferences": controlled_by("CronJob", "backup", "backup-uid")},
+                "spec": template["spec"]});
+            let now = snapshot(vec![cron_job, running]);
+            let resume = [ResumedObject {
+                target: target.clone(),
+                uid: Some("run-uid".to_owned()),
+                deletes: false,
+                done: true,
+            }];
+            let left =
+                plan_left(Input::new(&now, "2026-11-06T00:05:00Z"), &request, &resume).unwrap();
+            assert_eq!(left.objects.len(), 1, "{policy}");
+            assert_eq!(left.objects[0].target, target, "{policy}");
+            assert!(
+                matches!(left.objects[0].write, Write::Create { .. }),
+                "{policy}"
+            );
+        }
     }
 
     #[test]

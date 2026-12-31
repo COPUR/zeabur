@@ -1,36 +1,12 @@
-import { parse } from "yaml"
-import * as z from "zod/mini"
-
 import type { Schemas } from "@/api/client"
 import type { ObjectAddress } from "@/api/queries"
-import { repositoryOf } from "@/model/builds"
 import { pullSecretsYaml } from "@/model/pull-secrets"
 
-const template = z.object({
-  template: z.object({
-    spec: z.object({
-      containers: z.array(z.object({ name: z.string(), image: z.string() })).check(z.minLength(1)),
-      imagePullSecrets: z.optional(z.array(z.object({ name: z.string() }))),
-    }),
-  }),
-})
-const scheduled = z.object({ jobTemplate: z.object({ spec: template }) })
-
-export function imageSettings(yaml: string, kind: string) {
-  try {
-    const { spec } = parse(yaml) as { spec: unknown }
-    const job = kind === "CronJob" ? scheduled.parse(spec).jobTemplate.spec : template.parse(spec)
-    const pod = job.template.spec
-    return {
-      containers: pod.containers,
-      secrets: (pod.imagePullSecrets ?? []).map((s) => s.name),
-    }
-  } catch {
-    return undefined
-  }
+/** The images of a service's containers and the Secrets its pods pull them with. */
+export interface Images {
+  containers: readonly { name: string; image: string }[]
+  secrets: readonly string[]
 }
-
-export type Images = NonNullable<ReturnType<typeof imageSettings>>
 
 /** Where the tag (and digest) of a reference starts: its end when it names none. */
 export function tagStart(image: string): number {
@@ -55,7 +31,11 @@ export function joinImage(name: string, version: string): string {
 }
 
 /** The registry's host as a login names it. */
-export const registryOf = (image: string) => repositoryOf(image).split("/")[0] ?? ""
+export function registryOf(image: string) {
+  const host = image.trim().toLowerCase().split("/")[0] ?? ""
+  if (!image.includes("/") || host === "index.docker.io") return "docker.io"
+  return host.includes(".") || host.includes(":") || host === "localhost" ? host : "docker.io"
+}
 
 /** The project's Secrets that hold registry logins. */
 export function registrySecrets(items: readonly Schemas.SecretKeys[]) {
@@ -75,6 +55,11 @@ export const newLogin = (server = ""): Schemas.RegistryLogin => ({
 
 export const loginComplete = (login: PullLogin) =>
   "secret" in login || [login.server, login.username, login.password].every((v) => v.trim() !== "")
+
+export const pullOf = (login: PullLogin): Schemas.ImagePull =>
+  "secret" in login
+    ? { type: "secret", name: login.secret }
+    : { type: "login", ...login, server: login.server.trim() }
 
 function createLogin(
   name: string,

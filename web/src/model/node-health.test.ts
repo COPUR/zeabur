@@ -4,10 +4,10 @@ import type { Schemas } from "@/api/client"
 import {
   diskShare,
   fillHealth,
-  memoryParts,
   memoryPressure,
-  memoryReserved,
   memoryUsed,
+  nodeFill,
+  unreserved,
 } from "@/model/node-health"
 import { databaseFill, missingReason, volumeFill } from "@/model/volume-use"
 
@@ -19,16 +19,7 @@ const disk = (capacity: number, available: number) => ({
   usedBytes: (capacity - available) * GiB,
 })
 
-const MEMORY = { warn: 0.85, fail: 0.95 }
-
 describe("fill", () => {
-  test("is ok below the warning, then warn, then fail", () => {
-    expect(fillHealth(undefined, MEMORY)).toBe("ok")
-    expect(fillHealth(0.84, MEMORY)).toBe("ok")
-    expect(fillHealth(0.85, MEMORY)).toBe("warn")
-    expect(fillHealth(0.95, MEMORY)).toBe("fail")
-  })
-
   test("a disk counts what is no longer free, including what the filesystem keeps back", () => {
     expect(diskShare(disk(40, 5))).toBe(0.875)
     expect(diskShare(null)).toBeUndefined()
@@ -74,6 +65,7 @@ describe("a volume's fill", () => {
 
   test("a StatefulSet's replicas: the fullest claim counts, others' claims do not", () => {
     const items = [
+      volume("data", 10, 0),
       volume("data-db-0", 10, 8),
       volume("data-db-1", 10, 0.5, "fail"),
       volume("data-db-2", 10, 6),
@@ -112,22 +104,8 @@ describe("a volume's fill", () => {
   })
 })
 
-describe("memory split", () => {
-  const node = {
-    memory: {
-      systemBytes: GiB,
-      componentsBytes: 2 * GiB,
-      servicesBytes: 3 * GiB,
-      freeBytes: 2 * GiB,
-    },
-    conditions: [{ type: "MemoryPressure", status: "True" }],
-  } as Schemas.NodeView
-
-  test("is system, components, services and free, in that order", () => {
-    expect(memoryParts(node)).toEqual([GiB, 2 * GiB, 3 * GiB, 2 * GiB])
-    expect(memoryParts({ ...node, memory: undefined })).toBeUndefined()
-  })
-
+describe("memory pressure", () => {
+  const node = { conditions: [{ type: "MemoryPressure", status: "True" }] } as Schemas.NodeView
   test("pressure is the kubelet's condition when it is True", () => {
     expect(memoryPressure(node)).toBe(true)
     expect(
@@ -138,7 +116,6 @@ describe("memory split", () => {
 })
 
 describe("a node with a system reserve (#1854)", () => {
-  const MiB = 2 ** 20
   const node = (requests: number, pressure: "True" | "False"): Schemas.NodeView =>
     ({
       capacity: { memory: `${10_000}Mi` },
@@ -152,25 +129,52 @@ describe("a node with a system reserve (#1854)", () => {
     expect(memoryUsed(node(3600, "False"))).toBeCloseTo(0.606)
   })
 
-  test("what pods reserve is over allocatable, with what is left to reserve", () => {
-    const reserved = memoryReserved(node(3600, "False"))
-    expect(reserved?.share).toBeCloseTo(0.6)
-    expect(reserved?.headroom).toBe(2400 * MiB)
-  })
-
-  test("requests over allocatable leave negative room", () => {
-    const reserved = memoryReserved(node(6600, "False"))
-    expect(reserved?.share).toBeCloseTo(1.1)
-    expect(reserved?.headroom).toBe(-600 * MiB)
-  })
-
   test("the kubelet's pressure stands apart from both shares", () => {
     expect(memoryPressure(node(3600, "False"))).toBe(false)
     expect(memoryPressure(node(3600, "True"))).toBe(true)
     expect(memoryUsed(node(3600, "True"))).toBeCloseTo(0.606)
   })
+})
 
-  test("without pods listed there is nothing reserved to show", () => {
-    expect(memoryReserved({ ...node(0, "False"), requests: undefined })).toBeUndefined()
-  })
+const thresholds = {
+  tight: 0.9,
+  cpu: { warn: 0.8, fail: 0.9 },
+  memory: { warn: 0.85, fail: 0.95 },
+  disk: { warn: 0.85, fail: 0.9 },
+} satisfies Schemas.NodeThresholds
+
+test("a reservation is tight at the server's threshold and never severe", () => {
+  const reserved = (share: number) =>
+    fillHealth(thresholds, "cpu", { basis: "reserved", share, whole: 1, amount: share })
+  expect([0.85, 0.9, 1].map(reserved)).toEqual(["ok", "warn", "warn"])
+})
+
+test("measured usage warns and becomes critical at the server's thresholds", () => {
+  for (const [room, percent, expected] of [
+    ["memory", 82, "ok"],
+    ["memory", 85, "warn"],
+    ["memory", 91, "warn"],
+    ["memory", 95, "fail"],
+    ["disk", 82, "ok"],
+    ["disk", 85, "warn"],
+    ["disk", 89, "warn"],
+    ["disk", 90, "fail"],
+  ] as const) {
+    const node = {
+      capacity: { memory: "100Mi" },
+      usage: { memory: percent + "Mi" },
+      disk: disk(100, 100 - percent),
+    } as Partial<Schemas.NodeView> as Schemas.NodeView
+    const fill = nodeFill(node, room)
+    if (!fill) throw new Error("Expected a measurement")
+    expect(fillHealth(thresholds, room, fill)).toBe(expected)
+  }
+})
+
+test("only a complete pod scan gives the amount left to reserve", () => {
+  const cpu = { whole: 2000, amount: 1825 }
+  expect(unreserved(cpu, "complete")).toBe(175)
+  expect(unreserved({ ...cpu, amount: 2100 }, "complete")).toBe(0)
+  expect(unreserved(cpu, "partial")).toBeUndefined()
+  expect(unreserved(cpu, "unreadable")).toBeUndefined()
 })

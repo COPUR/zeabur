@@ -17,13 +17,14 @@ use zeabur_kube::k8s_openapi::api::core::v1::{
 };
 use zeabur_kube::{Cluster, ClusterExt as _, ClusterPod, ResourceRef};
 use zeabur_model::WorkloadKind;
-use zeabur_model::node_match::usable_on;
+use zeabur_model::node_match::{only_host, usable_on};
 use zeabur_modules::{cloudnative_pg, dragonfly, mariadb_operator, moco};
 use zeabur_plan::json::read_at;
+use zeabur_plan::reservation::is_for_builds;
 use zeabur_plan::servers::{Server, ServerChoice, choice_of, goes_everywhere};
 
 use super::storage::persistent_volume;
-use crate::cluster::capacity::{Amount, bytes, pod_amounts};
+use crate::cluster::capacity::{Amount, pod_amounts};
 use crate::cluster::{WIDE_LIMIT, node_view};
 use crate::error::{ApiError, Problems, get_read, list_of, list_read, read_problem};
 use crate::extract::{Json, Path};
@@ -44,11 +45,13 @@ pub struct ServiceServers {
     pub choice: Option<ServerChoice>,
     /// Its replicas tolerate every taint, so it may use every reserved node whatever the choice.
     pub everywhere: bool,
-    /// The one node that has its data, so it cannot run on another. Absent when the data can move
-    /// or is on several nodes, and when `errors` says that it is not known.
+    /// The one node that has its data, so it cannot run on another. It is not in `servers` when it
+    /// left the cluster. Absent when the data can move or is on several nodes, and when `errors`
+    /// says that it is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_on: Option<String>,
-    /// The nodes, by name.
+    /// The nodes, by name. One that takes only builds is left out, unless the service runs there
+    /// or its choice names it.
     pub servers: Vec<ServiceServer>,
     /// What could not be read: its replicas, or the volumes that tell where its data is.
     pub errors: Vec<Status>,
@@ -69,13 +72,12 @@ pub struct ServiceServer {
     pub ready: bool,
     /// It takes no new pods (`spec.unschedulable`).
     pub cordoned: bool,
-    /// The memory that no pod reserves, in bytes; absent when pods cannot be listed.
+    /// The CPU that no pod reserves, in millicores; absent when pods cannot be listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_cpu: Option<u64>,
+    /// The memory that no pod reserves, in bytes; absent when `freeCpu` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_memory: Option<u64>,
-    /// Whether another replica fits in what no pod reserves; never when that is nothing. Absent
-    /// when `freeMemory` is.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub room: Option<bool>,
     /// A replica runs here now.
     pub here: bool,
 }
@@ -121,7 +123,7 @@ fn server(node: &Node) -> Server {
     }
 }
 
-/// The nodes a service may use, with the free memory of each and where its data is.
+/// The nodes a service may use, with the free CPU and memory of each and where its data is.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/servers/{resource}/{name}", tag = "projects",
     operation_id = "getServiceServers",
     params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace"),
@@ -173,7 +175,6 @@ pub(crate) async fn get(
         .chain(&listed)
         .filter(|p| runs.pod(p))
         .collect();
-    let need = own.iter().map(|p| pod_amounts(p).0.memory).max();
     let claims = if own.is_empty() {
         Claims::Declared(declared_claims(&object, &kind.kind))
     } else {
@@ -197,7 +198,7 @@ pub(crate) async fn get(
         .zip(&known)
         .map(|(node, server)| {
             let view = node_view(node);
-            let free = pods.as_ref().map(|pods| free_memory(&view, pods));
+            let free = pods.as_ref().map(|pods| free(&view, pods));
             ServiceServer {
                 name: view.name,
                 labels: server
@@ -212,14 +213,15 @@ pub(crate) async fn get(
                     .iter()
                     .any(|c| c.type_ == "Ready" && c.status == "True"),
                 cordoned: view.cordoned,
-                free_memory: free,
-                room: free.map(|free| free > 0 && need.is_none_or(|need| need <= free)),
+                free_cpu: free.map(|free| free.cpu),
+                free_memory: free.map(|free| free.memory),
                 here: own
                     .iter()
                     .any(|p| p.node_name.as_deref() == Some(server.name.as_str())),
             }
         })
         .collect();
+    leave_out_build_servers(&mut servers, &known, choice.as_ref());
     servers.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(Json(ServiceServers {
         id: format!("projects/{project}/servers/{resource}/{name}"),
@@ -234,6 +236,25 @@ pub(crate) async fn get(
         servers,
         errors,
     }))
+}
+
+/// Leaves out the nodes that take only builds, except where the service runs or its choice names.
+fn leave_out_build_servers(
+    servers: &mut Vec<ServiceServer>,
+    known: &[Server],
+    choice: Option<&ServerChoice>,
+) {
+    let chosen = |name: &String| match choice {
+        Some(ServerChoice::All { reserved }) => reserved.contains(name),
+        Some(ServerChoice::Servers { servers, .. }) => servers.contains(name),
+        Some(ServerChoice::Labels { .. }) | None => false,
+    };
+    let for_builds: BTreeSet<&str> = known
+        .iter()
+        .filter(|s| is_for_builds(&s.taints))
+        .map(|s| s.name.as_str())
+        .collect();
+    servers.retain(|s| s.here || chosen(&s.name) || !for_builds.contains(s.name.as_str()));
 }
 
 /// The workloads whose pods run a service: itself, and those an operator made for a database.
@@ -284,14 +305,17 @@ impl Runs {
     }
 }
 
-/// The memory of the node of `view` that `pods`, those of the whole cluster, leave free.
-fn free_memory(view: &NodeView, pods: &[ClusterPod]) -> u64 {
+/// What `pods`, those of the whole cluster, leave free of the node of `view`.
+fn free(view: &NodeView, pods: &[ClusterPod]) -> Amount {
     let here = pods
         .iter()
         .filter(|p| p.node_name.as_deref() == Some(view.name.as_str()));
     let reserved: Amount = here.map(|p| pod_amounts(p).0).sum();
-    let all = view.allocatable.0.get("memory").and_then(|q| bytes(q));
-    all.unwrap_or_default().saturating_sub(reserved.memory)
+    let all = Amount::of(&view.allocatable.0);
+    Amount {
+        cpu: all.cpu.saturating_sub(reserved.cpu),
+        memory: all.memory.saturating_sub(reserved.memory),
+    }
 }
 
 /// The pods of `project`; `errors` gets why they could not be read.
@@ -375,7 +399,8 @@ fn declared_claims(object: &serde_json::Value, kind: &str) -> Declared {
     }
 }
 
-/// The only node that every volume of one of the replicas can be used on, when there is one.
+/// The only node that every volume of one of the replicas can be used on, when there is one. When
+/// no node can use them, the host they name.
 ///
 /// # Errors
 ///
@@ -424,10 +449,14 @@ async fn data_on(
             volumes.all(|volume| usable_on(volume, node))
         })
     });
-    let only = with_data.next().filter(|_| nodes.len() > 1);
-    Ok(with_data
-        .next()
-        .is_none()
-        .then(|| only?.metadata.name.clone())
-        .flatten())
+    let Some(first) = with_data.next() else {
+        let hosts: BTreeSet<&str> = volumes.values().filter_map(only_host).collect();
+        let mut hosts = hosts.into_iter();
+        return Ok(hosts
+            .next()
+            .filter(|_| hosts.next().is_none())
+            .map(str::to_owned));
+    };
+    let one = nodes.len() > 1 && with_data.next().is_none();
+    Ok(first.metadata.name.clone().filter(|_| one))
 }

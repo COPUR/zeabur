@@ -6,12 +6,12 @@ import { nodesQuery, recommendationsQuery, usageQuery } from "@/api/queries"
 import { AmountInput } from "@/components/amount-input"
 import { FormField } from "@/components/form-field"
 import { GateTip, useGate } from "@/components/gate"
-import { useHold } from "@/components/plan/draft"
+import { saidEdit, useHold, type SaidEdit } from "@/components/plan/draft"
 import { useEdit } from "@/components/plan/use-edit"
 import { usePlanner } from "@/components/plan/planner"
 import { NameRow } from "@/components/rename"
 import { useI18n, useT, type Translate } from "@/i18n"
-import { memoryOf, millicoresOf, type Dimension } from "@/lib/amount"
+import { exactBytes, memoryOf, millicoresOf, type Dimension } from "@/lib/amount"
 import { formatAgo } from "@/lib/format"
 import { useQuantityFormat } from "@/lib/quantity"
 import {
@@ -21,6 +21,7 @@ import {
   computeOf,
   computeValid,
   dimensionOf,
+  exceededMemoryMax,
   replicasProblem,
   type AmountKey,
   type Compute as ComputeValues,
@@ -28,10 +29,10 @@ import {
 } from "@/model/compute-edit"
 import { lowest, scalingOf } from "@/model/scaling"
 import { suggestionFor } from "@/model/recommendation"
-import type { Service } from "@/model/service"
+import { outOfMemory, type Service } from "@/model/service"
 import { ScalingRow, useScaling } from "@/routes/service/event-scaling"
 import { ServiceServersRow } from "@/routes/service/servers"
-import { busiest, outOfMemory, rowWarnings, type TypedAmounts } from "@/model/usage-warning"
+import { busiest, rowWarnings, type TypedAmounts } from "@/model/usage-warning"
 import { SettingButton, SettingDrawer, SettingRow, useReadOnly } from "@/components/setting-rows"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button } from "@zeabur-oss/design-system/components/button"
@@ -56,26 +57,29 @@ export function ComputeRows({ project, service }: { project: string; service: Se
   const readOnly = useReadOnly()
   const workload = { kind: service.kind, name: service.name }
   const { amount } = useQuantityFormat()
-  const { rule, loading, unread } = useScaling(project, service)
+  const { rule, horizontal, loading, unread, manual } = useScaling(project, service)
+  const maximum = useQuery(usageQuery(project)).data?.maxMemoryLimitBytes ?? undefined
   const now = computeOf(service)
   // Two edits, so that a change of an amount does not hold the number of replicas.
   const replicas = useEdit(rule ? String(lowest(rule)) : now.replicas)
   const containers = useEdit(now.containers)
   const before = { replicas: replicas.before, containers: containers.before }
   const values = { replicas: replicas.value, containers: containers.value }
-  // With hours, the number is part of the rule that keeps them.
-  const fixed = (compute: ComputeValues) => (rule ? { ...compute, replicas: undefined } : compute)
+  const fixed = (compute: ComputeValues) => (manual ? compute : { ...compute, replicas: undefined })
   const changes = readOnly ? [] : computeChanges(workload, fixed(before), fixed(values))
+  const blocked = computeValid(fixed(values), maximum, before)
+    ? undefined
+    : t("form.computeBlocked")
   useHold(
     "compute",
     changes.length > 0
       ? {
           changes,
           said: computeSaid(t, amount, fixed(before), fixed(values)),
-          blocked: computeValid(values) ? undefined : t("form.computeBlocked"),
+          blocked,
           scope: { ops: ["scale", "resources"], workload },
           applied: () => {
-            replicas.applied()
+            if (manual) replicas.applied()
             containers.applied()
           },
         }
@@ -89,6 +93,7 @@ export function ComputeRows({ project, service }: { project: string; service: Se
         <>
           <ReplicasRow
             rule={rule}
+            horizontal={horizontal}
             loading={loading}
             unread={unread}
             replicas={values.replicas}
@@ -108,6 +113,11 @@ export function ComputeRows({ project, service }: { project: string; service: Se
           project={project}
           service={service}
           container={container}
+          exceeded={exceededMemoryMax(
+            container.memoryLimit,
+            before.containers[index]?.memoryLimit,
+            maximum,
+          )}
           name={several ? container.name : undefined}
           onChange={(patch) =>
             containers.set(values.containers.map((c, i) => (i === index ? { ...c, ...patch } : c)))
@@ -120,12 +130,14 @@ export function ComputeRows({ project, service }: { project: string; service: Se
 }
 
 function ReplicasRow({
+  horizontal,
   rule,
   loading,
   unread,
   replicas,
   onChange,
 }: {
+  horizontal: boolean
   rule?: Schemas.ScalingRule
   /** Whether a rule sets the replicas is not known yet, so neither is what an edit changes. */
   loading: boolean
@@ -135,13 +147,17 @@ function ReplicasRow({
   onChange: (replicas: string) => void
 }) {
   const t = useT()
-  const problem = replicasProblem(replicas)
+  const automatic = horizontal && !rule
+  const disabled = loading || unread || automatic
+  const problem = disabled ? undefined : replicasProblem(replicas)
   return (
     <SettingRow
       label={t("form.replicas")}
       hint={
         unread ? (
           t("scaling.unread")
+        ) : automatic ? (
+          t("scaling.automatic")
         ) : rule ? (
           <OtherwiseHint rule={rule} replicas={replicas} />
         ) : undefined
@@ -154,7 +170,7 @@ function ReplicasRow({
         mono
         inputMode="numeric"
         aria-label={t("form.replicas")}
-        disabled={loading || unread}
+        disabled={disabled}
         aria-invalid={problem !== undefined}
         className="w-full sm:w-28"
         value={replicas}
@@ -178,7 +194,7 @@ function computeSaid(
   amount: (raw: string, dimension: Dimension) => string,
   before: ComputeValues,
   after: ComputeValues,
-): string[] {
+): SaidEdit[] {
   const several = after.containers.length > 1
   const amounts = after.containers.flatMap((c, i) =>
     amountKeys.flatMap((key) => {
@@ -188,12 +204,12 @@ function computeSaid(
       const none = t(key.endsWith("Limit") ? "form.unlimited" : "form.notSet")
       const word = (value: string) => (value ? amount(value, dimensionOf(key)) : none)
       const label = t(`form.${key}`)
-      return [t("draft.fromTo", several ? `${c.name} ${label}` : label, word(was), word(now))]
+      return [saidEdit(several ? `${c.name} ${label}` : label, word(was), word(now))]
     }),
   )
   return after.replicas === undefined || after.replicas === before.replicas
     ? amounts
-    : [t("draft.fromTo", t("form.replicas"), before.replicas ?? "", after.replicas), ...amounts]
+    : [saidEdit(t("form.replicas"), before.replicas ?? "", after.replicas), ...amounts]
 }
 
 function ContainerRows({
@@ -201,23 +217,28 @@ function ContainerRows({
   service,
   container,
   name,
+  exceeded,
   onChange,
 }: {
   project: string
   service: Service
   container: Container
   name?: string
+  exceeded?: number
   onChange: (patch: Partial<TypedAmounts>) => void
 }) {
   const t = useT()
   const { locale } = useI18n()
   const task = service.kind === "CronJob"
-  const stopped = outOfMemory(service).get(container.name)
+  const stopped = outOfMemory(
+    service.pods.flatMap((p) => p.containerStatuses ?? []).filter((c) => c.name === container.name),
+  )
   return (
     <>
       <LimitRow
         amounts={container}
         limit="memoryLimit"
+        exceeded={exceeded}
         name={name}
         hint={
           stopped ? (
@@ -254,12 +275,14 @@ function LimitRow({
   amounts,
   limit,
   name,
+  exceeded,
   hint,
   onChange,
 }: {
   amounts: TypedAmounts
   limit: "cpuLimit" | "memoryLimit"
   name?: string
+  exceeded?: number
   hint: ReactNode
   onChange: (patch: Partial<TypedAmounts>) => void
 }) {
@@ -268,18 +291,20 @@ function LimitRow({
   const { amount } = useQuantityFormat()
   const problem = amountProblem(amounts, limit)
   const label = t(`form.${limit}`)
+  const error =
+    exceeded !== undefined ? t("form.memoryMaximum", exactBytes(exceeded).join(" ")) : word(problem)
   return (
     <SettingRow
       label={label}
       container={name}
       hint={hint}
-      error={word(problem)}
+      error={error}
       value={amounts[limit] ? amount(amounts[limit], dimensionOf(limit)) : t("form.unlimited")}
     >
       <AmountInput
         dimension={dimensionOf(limit)}
         aria-label={name ? `${label} ${name}` : label}
-        aria-invalid={problem !== undefined}
+        aria-invalid={error !== undefined}
         className="w-full sm:w-28"
         value={amounts[limit]}
         placeholder={t("form.unlimited")}
@@ -430,17 +455,12 @@ function UsageAdvice({
   onUse: (next: Partial<TypedAmounts>) => void
 }) {
   const t = useT()
-  const { amount } = useQuantityFormat()
   const above = useAboveRequest(project, service, amounts)
   const answer = useQuery(recommendationsQuery(project)).data
   const same = (w: Schemas.WorkloadRef) => w.kind === service.kind && w.name === service.name
   const known = answer && !answer.error ? answer : undefined
   const measured = known?.measured.find((m) => same(m.workload))
   const unmeasured = known?.unmeasured.find((u) => same(u.workload))
-  const suggested = suggestionFor(
-    measured?.containers.find((c) => c.container === amounts.name),
-    amounts,
-  )
   return (
     <>
       {above.map((line) => (
@@ -448,19 +468,12 @@ function UsageAdvice({
           <AlertDescription>{line}</AlertDescription>
         </Alert>
       ))}
-      {suggested ? (
-        <Advice
-          text={t(
-            "form.suggestion",
-            suggested.cpu && amount(suggested.cpu, "cpu"),
-            suggested.memory && amount(suggested.memory, "bytes"),
-          )}
-        >
-          <Button type="button" size="sm" variant="outline" onClick={() => onUse(suggested.next)}>
-            {t("form.useSuggestion")}
-          </Button>
-        </Advice>
-      ) : null}
+      <Suggestion
+        project={project}
+        suggested={measured?.containers.find((c) => c.container === amounts.name)}
+        amounts={amounts}
+        onUse={onUse}
+      />
       {measured?.containers.length === 0 ? (
         <p className="type-meta text-muted-foreground">{t("form.measuring")}</p>
       ) : null}
@@ -477,10 +490,55 @@ function UsageAdvice({
   )
 }
 
-function Advice({ text, children }: { text: string; children: ReactNode }) {
+/** What to reserve, with a button that fills it in, or with the maximum that does not allow it. */
+function Suggestion({
+  project,
+  suggested,
+  amounts,
+  onUse,
+}: {
+  project: string
+  suggested?: Schemas.SuggestedRequests
+  amounts: Container
+  onUse: (next: Partial<TypedAmounts>) => void
+}) {
+  const t = useT()
+  const { amount } = useQuantityFormat()
+  const maximum = useQuery(usageQuery(project)).data?.maxMemoryLimitBytes ?? undefined
+  const suggestion = suggestionFor(suggested, amounts, maximum)
+  if (!suggestion) return null
+  const { cpu, memory, next, raise, exceeds } = suggestion
+  const limits = raise.map((limit) => t(`form.${limit}`))
+  const text = t("form.suggestion", cpu && amount(cpu, "cpu"), memory && amount(memory, "bytes"))
+  if (exceeds !== undefined)
+    return <Advice text={text} blocked={t("form.memoryMaximum", exactBytes(exceeds).join(" "))} />
+  if (limits.length > 0)
+    return <Advice text={text} blocked={t("form.suggestionAbove", t("common.list", limits))} />
+  return (
+    <Advice text={text}>
+      <Button type="button" size="sm" variant="outline" onClick={() => onUse(next)}>
+        {t("form.useSuggestion")}
+      </Button>
+    </Advice>
+  )
+}
+
+function Advice({
+  text,
+  blocked,
+  children,
+}: {
+  text: string
+  /** What has to change before the advice can be followed. */
+  blocked?: string
+  children?: ReactNode
+}) {
   return (
     <div className="flex flex-col items-start gap-2 rounded-lg bg-muted p-3 sm:flex-row sm:items-center sm:justify-between">
-      <p className="type-meta text-muted-foreground">{text}</p>
+      <p className="type-meta text-muted-foreground">
+        {text}
+        {blocked ? <span className="block">{blocked}</span> : null}
+      </p>
       {children}
     </div>
   )
@@ -553,9 +611,7 @@ export function DisplayNameRow({ service }: { service: Service }) {
           changes: [
             { op: "setServiceDisplayName", workload, displayName: value.trim() || undefined },
           ],
-          said: [
-            t("draft.fromTo", t("part.display-name"), before || fallback, value.trim() || fallback),
-          ],
+          said: [saidEdit(t("part.display-name"), before || fallback, value.trim() || fallback)],
           scope: { ops: ["setServiceDisplayName"], workload },
           applied,
         }

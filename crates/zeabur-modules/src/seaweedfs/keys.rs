@@ -22,7 +22,7 @@ use utoipa::ToSchema;
 use zeabur_model::ObjectReference;
 
 use super::crd::{self, ReclaimPolicy};
-use super::{API_VERSION, Located, LocatedIam, name_of};
+use super::{API_VERSION, Located, LocatedIam, name_of, secret_of};
 use crate::filled;
 
 /// An access key of the store, from an `S3Credentials`.
@@ -40,9 +40,13 @@ pub struct AccessKey {
     /// `Pending`, `Ready`, `Failed` or `Terminating`, as the operator says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
-    /// The project's Secret that holds the key; absent when it is in another namespace.
+    /// The project's Secret that holds the key; absent when it is in another namespace, or
+    /// when the operator could not make the key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
+    /// The project of the Secret, when it is another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_namespace: Option<String>,
     /// The Secret's key holding the access key ID.
     pub id_field: String,
     /// The Secret's key holding the secret access key.
@@ -251,6 +255,11 @@ impl Keys<'_> {
             .map(|b| &b.kind)
     }
 
+    fn in_bucket(&self, name: &str) -> bool {
+        self.own(self.buckets)
+            .any(|b| b.kind.spec.access.iter().any(|a| a.user == name))
+    }
+
     /// Whether an `S3Identity` or `S3Policy` of another name has the IAM name `name`: a reference
     /// to it means `name` too.
     fn claimed(&self, name: &str) -> bool {
@@ -285,6 +294,7 @@ impl Keys<'_> {
             && !binding.kind.spec.subjects.is_empty()
             && binds_only(&binding.kind, name)
             && !self.claimed(name)
+            && !self.in_bucket(name)
             && !self.other_bindings(name).any(|b| reaches(b, name));
         if !as_made {
             return None;
@@ -348,14 +358,11 @@ impl Keys<'_> {
             .named(&self.iam.policies, name)
             .filter(|p| only(p.kind.iam_names(), name) && goes(p.kind.spec.reclaim_policy))
             .filter(|_| !self.other_bindings(name).any(gives));
-        let in_bucket = |b: &Located<'_, crd::Bucket>| {
-            b.kind.spec.access.iter().any(|access| access.user == name)
-        };
         let identity = self
             .named(&self.iam.identities, name)
             .filter(|i| only(i.kind.iam_names(), name) && goes(i.kind.spec.reclaim_policy))
             .filter(|_| !self.other_bindings(name).any(|b| reaches(b, name)))
-            .filter(|_| !self.own(self.buckets).any(in_bucket));
+            .filter(|_| !self.in_bucket(name));
         [
             binding.map(|_| "S3PolicyBinding"),
             policy.map(|_| "S3Policy"),
@@ -374,12 +381,17 @@ impl Keys<'_> {
     fn key(&self, credentials: &Located<'_, crd::S3Credentials>) -> AccessKey {
         let reference = credentials.kind.spec.secret_ref.clone().unwrap_or_default();
         let name = name_of(credentials.object);
-        let here = filled(reference.namespace.as_ref()).is_none_or(|n| n == self.namespace);
         let status = credentials.kind.status.as_ref();
+        let failed = status.is_some_and(|s| s.phase.as_deref() == Some("Failed"));
+        let id = access_key_id(&credentials.kind);
         AccessKey {
-            id: access_key_id(&credentials.kind),
+            // The operator wrote no Secret for a key it could not make. One of that name is not
+            // its.
+            secret: secret_of(&name, self.namespace, &credentials.kind.spec)
+                .filter(|_| !failed || id.is_some()),
+            secret_namespace: filled(reference.namespace.as_ref()).filter(|n| n != self.namespace),
+            id,
             phase: status.and_then(|s| s.phase.clone()),
-            secret: here.then(|| filled(reference.name.as_ref()).unwrap_or_else(|| name.clone())),
             id_field: filled(reference.access_key_field.as_ref())
                 .unwrap_or_else(|| "accessKey".to_owned()),
             secret_field: filled(reference.secret_key_field.as_ref())

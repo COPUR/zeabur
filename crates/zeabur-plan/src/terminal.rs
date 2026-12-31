@@ -79,7 +79,7 @@ pub use zeabur_model::kernel::names::{
 };
 
 use crate::change::{Plan, PlannedObject, Target, Warning, Write};
-use crate::json::value_of;
+use crate::json::{add, test, value_of};
 use crate::plan::{ErrorKind, PlanError, error, shown, yaml};
 use crate::rules::diff;
 
@@ -278,12 +278,18 @@ fn reusable(
     pod: &Pod,
     target: &str,
     mounts: &[VolumeMount],
+    image: &str,
     conventions: &Conventions,
 ) -> Option<DebugContainer> {
     let mounted = |c: &DebugContainer| mounts.iter().all(|m| c.mounts.contains(&m.mount_path));
     debug_containers_with(pod, conventions)
         .into_iter()
-        .find(|c| c.usable() && c.target.as_deref() == Some(target) && mounted(c))
+        .find(|c| {
+            c.usable()
+                && (c.state == ContainerState::Running || c.image == image)
+                && c.target.as_deref() == Some(target)
+                && mounted(c)
+        })
 }
 
 /// The ephemeral container `name` for `target` in `pod`.
@@ -378,7 +384,7 @@ pub fn debug_container_with(
         ));
     }
     let mounts = debug_mounts(pod, &target);
-    if let Some(reused) = reusable(pod, &target, &mounts, conventions) {
+    if let Some(reused) = reusable(pod, &target, &mounts, image, conventions) {
         return Ok(Plan {
             objects: Vec::new(),
             impact: Vec::new(),
@@ -398,20 +404,20 @@ pub fn debug_container_with(
         .spec
         .as_ref()
         .and_then(|s| s.ephemeral_containers.as_ref());
-    let mut operations = vec![json!({"op": "test", "path": "/metadata/uid", "value": uid})];
+    let mut operations = vec![test("/metadata/uid", json!(uid))];
     match existing {
         Some(list) => {
-            operations.push(
-                json!({"op": "test", "path": "/spec/ephemeralContainers", "value": value_of(list)}),
-            );
-            operations.push(
-                json!({"op": "add", "path": "/spec/ephemeralContainers/-", "value": value_of(&container)}),
-            );
+            operations.push(test("/spec/ephemeralContainers", json!(value_of(list))));
+            operations.push(add(
+                "/spec/ephemeralContainers/-",
+                json!(value_of(&container)),
+            ));
         }
         None => {
-            operations.push(
-                json!({"op": "add", "path": "/spec/ephemeralContainers", "value": [value_of(&container)]}),
-            );
+            operations.push(add(
+                "/spec/ephemeralContainers",
+                json!([value_of(&container)]),
+            ));
         }
     }
     let mut changed = pod.clone();
@@ -439,6 +445,7 @@ pub fn debug_container_with(
             write: Write::EphemeralContainers { operations },
             change: None,
             warnings: Vec::new(),
+            waits: false,
             raw_before: None,
             fills: Vec::new(),
             after_from_dry_run: false,
@@ -778,9 +785,10 @@ pub fn tools_pod_with(request: &ToolsPod<'_>, conventions: &Conventions) -> Plan
             owners: Vec::new(),
             resource_version: None,
             uid: None,
-            write: Write::Create { body },
+            write: Write::create(body),
             change: None,
             warnings: Vec::new(),
+            waits: false,
             raw_before: None,
             fills: Vec::new(),
             after_from_dry_run: false,
@@ -813,6 +821,7 @@ pub fn tools_pod_reused(namespace: &str, pod: &str) -> Plan {
 
 #[cfg(test)]
 mod tests {
+    use json_patch::PatchOperation;
     use zeabur_model::kernel::names::LABEL_PROJECT;
 
     use super::*;
@@ -841,7 +850,7 @@ mod tests {
     }
 
     /// The JSON Patch operations of `plan`'s one write.
-    fn operations(plan: &Plan) -> &[Value] {
+    fn operations(plan: &Plan) -> &[PatchOperation] {
         let Write::EphemeralContainers { operations } = &plan.objects[0].write else {
             panic!("{:?}", plan.objects[0].write)
         };
@@ -885,7 +894,7 @@ mod tests {
         let plan = debug_container(&pod(), None, "busybox:1.37.0", "2026-10-21T00:00:00Z").unwrap();
         assert_eq!(
             operations(&plan).first(),
-            Some(&json!({"op": "test", "path": "/metadata/uid", "value": "u-1"}))
+            Some(&test("/metadata/uid", json!("u-1")))
         );
         let added = added(&plan);
         assert!(added.name.starts_with(DEBUG_PREFIX));
@@ -943,6 +952,33 @@ mod tests {
     }
 
     #[test]
+    fn a_starting_debug_container_must_match_the_requested_image() {
+        let mut pod = pod();
+        let first = debug_container(&pod, None, "old", "first").unwrap();
+        let container = added(&first);
+        let name = container.name.clone();
+        pod.spec.as_mut().unwrap().ephemeral_containers = Some(vec![container]);
+        for state in [
+            json!({}),
+            json!({"waiting": {"reason": "ImagePullBackOff"}}),
+        ] {
+            pod.status.as_mut().unwrap().ephemeral_container_statuses = statuses(json!([{
+                "name": name, "image": "old", "imageID": "", "ready": false,
+                "restartCount": 0, "state": state
+            }]));
+            let retry = debug_container(&pod, None, "new", "retry").unwrap();
+            assert_eq!(added(&retry).image.as_deref(), Some("new"));
+        }
+        pod.status.as_mut().unwrap().ephemeral_container_statuses = statuses(json!([{
+            "name": name, "image": "old", "imageID": "", "ready": true,
+            "restartCount": 0, "state": {"running": {}}
+        }]));
+        let running = debug_container(&pod, None, "new", "retry").unwrap();
+        assert!(matches!(running.warnings.as_slice(),
+            [Warning::DebugContainerReused { container, .. }] if *container == name));
+    }
+
+    #[test]
     fn a_running_or_starting_debug_container_for_the_target_is_used_again() {
         let mut pod = pod();
         let mounts = json!([{"name": "data", "mountPath": "/data"},
@@ -972,8 +1008,7 @@ mod tests {
              "state": {"terminated": {"reason": "Completed", "exitCode": 0}}}
         ]));
         let plan = debug_container(&pod, None, "b", "t").unwrap();
-        let steps: Vec<Step> =
-            serde_json::from_value(Value::Array(operations(&plan).to_vec())).unwrap();
+        let steps: Vec<Step> = serde_json::from_value(json!(operations(&plan))).unwrap();
         let steps: Vec<_> = steps
             .iter()
             .map(|s| (s.op.as_str(), s.path.as_str()))

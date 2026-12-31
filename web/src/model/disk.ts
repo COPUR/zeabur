@@ -1,6 +1,7 @@
 // What a page says about one disk: how much room it has, where its data is, and which places a new
 // one can go. The server says what is known of a class and a claim; nothing here goes by their
 // names.
+import type { Translate } from "@/i18n"
 import type { Schemas } from "@/api/client"
 import { listItems } from "@/lib/status"
 import { parseQuantity } from "@/lib/amount"
@@ -16,6 +17,15 @@ import {
   type StorageClass,
 } from "@/model/storage"
 import { claimBehind, type VolumeFill } from "@/model/volume-use"
+
+export function deleteHint(t: Translate, policy?: string) {
+  if (policy === "Delete" || policy === "Retain")
+    return t("common.sentences", [
+      t("storage.defaultAfterDelete", policy === "Retain"),
+      t("disk.delete.hint"),
+    ])
+  return t("disk.delete.noPolicy")
+}
 
 type ClaimStorage = Schemas.ClaimStorage
 
@@ -43,6 +53,8 @@ export type DiskPlace =
 export interface Disk {
   /** The claims behind it: one, or one for each replica of a StatefulSet. */
   claims: string[]
+  /** The uid of its one claim: a claim made again under the name is another disk. */
+  uid?: string
   storageClass?: StorageClass
   /** The size it asks for is no limit: it shares the room of its server. */
   unlimited: boolean
@@ -50,6 +62,10 @@ export interface Disk {
   fill?: VolumeFill
   place?: DiskPlace
 }
+
+/** The uid of the disk that `claims` are, when it is one claim. */
+export const uidOf = (claims: readonly ClaimStorage[]): string | undefined =>
+  claims.length === 1 ? (claims[0]?.origin.uid ?? undefined) : undefined
 
 /** Whether the size `claims` ask for is no limit; their class says so while they are not read. */
 export const sharesServer = (
@@ -70,9 +86,13 @@ export function diskOf(
   const known = (listItems(storage?.claims) ?? []).filter((c) =>
     claimBehind(service, mount, c.claim),
   )
+  const claims = known.map((c) => c.claim)
+  const first = claimOf(mount)
+  if (claims.length === 0 && claimBehind(service, mount, first)) claims.push(first)
   const storageClass = classNamed(storage, mount.storageClass)
   return {
-    claims: known.length > 0 ? known.map((c) => c.claim) : [claimOf(mount)],
+    claims,
+    uid: uidOf(known),
     storageClass,
     unlimited: sharesServer(known, storageClass),
     size: mount.size ?? undefined,

@@ -18,7 +18,8 @@
 //! # What is hidden
 //!
 //! [`clean`] also hides a Secret's values: its `data` and `stringData` keep their keys and show
-//! [`HIDDEN`] for every value. [`to_yaml`] writes what it is given, values included, so a caller
+//! [`HIDDEN`] for every value. So does the hash of a secret in an `OAuthClient` of Zeabur Identity.
+//! [`to_yaml`] writes what it is given, values included, so a caller
 //! that copies a Secret into a plan, a log or an error passes it through [`clean`] first.
 //!
 //! # Quoting
@@ -28,6 +29,10 @@
 //! and timestamps such as `2024-01-01` ([`serde_saphyr::SerializerOptions`], `yaml_12` off). So
 //! the text stays the same strings for go-yaml and other YAML 1.1 readers. The quote style can
 //! differ from kubectl's.
+//!
+//! A person's YAML is read with [`read_options`], which give every plain scalar the type that
+//! `kubectl apply` gives it. The web interface reads it the same way (`web/src/lib/yaml.ts`);
+//! `fixtures/yaml.json` holds the cases for both.
 //!
 //! # Order
 //!
@@ -98,6 +103,11 @@ pub fn clean(object: &Value) -> Value {
                 }
             }
         }
+    }
+    if object.get("kind").and_then(Value::as_str) == Some("OAuthClient")
+        && let Some(hash) = out.pointer_mut("/spec/secretHash")
+    {
+        *hash = Value::String(HIDDEN.to_owned());
     }
     out
 }
@@ -219,6 +229,15 @@ pub fn to_yaml(object: &Value) -> Result<String, String> {
         }
     }
     .map_err(|e| e.to_string())
+}
+
+/// How to read the YAML of a Kubernetes object that a person wrote.
+///
+/// As `kubectl` does, `yes` is a boolean and `0755` is octal (`sigs.k8s.io/yaml` v1.6.0). Only
+/// `08` differs: it stays text here and is a number there.
+#[must_use]
+pub fn read_options() -> serde_saphyr::Options {
+    serde_saphyr::options! { legacy_octal_numbers: true }
 }
 
 #[cfg(test)]
