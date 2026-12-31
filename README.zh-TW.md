@@ -1,12 +1,10 @@
+[Türkçe](README.md) · [English](README.en.md) · **繁體中文** · [简体中文](README.zh-CN.md)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/cover-zh-TW-dark.avif">
   <img alt="Zeabur 開源版：沒有 DevOps，也能放心讓 AI 部署。下方是面板上的部署紀錄，每個舊版本都有回滾按鈕。" src="docs/images/cover-zh-TW-light.avif">
 </picture>
 
-<!-- Language names are written in their own script. -->
-<!-- vale ZeaburZhTW.Script = NO -->
-[English](README.md) · **繁體中文** · [简体中文](README.zh-CN.md)
-<!-- vale ZeaburZhTW.Script = YES -->
 
 # Zeabur 開源版
 
@@ -103,4 +101,4 @@ ZEABUR_UI_DIST="$PWD/web/dist" cargo build --release --locked -p zeaburctl
 
 ## 授權
 
-Apache-2.0。提交貢獻時須遵守 [Developer Certificate of Origin](DCO)。第三方內容的授權和聲明，見[英文版 README](README.md#license-and-credits)。
+Apache-2.0。提交貢獻時須遵守 [Developer Certificate of Origin](DCO)。第三方內容的授權和聲明，見[英文版 README](README.en.md#license-and-credits)。
