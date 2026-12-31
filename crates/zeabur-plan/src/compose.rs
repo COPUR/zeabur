@@ -132,7 +132,7 @@ pub struct ComposeService {
     pub volumes: Vec<ComposeVolume>,
     /// The services it starts after, by Kubernetes name.
     pub depends_on: Vec<String>,
-    /// How many replicas (`deploy.replicas` or `scale`), from 1 to 20.
+    /// How many replicas (`deploy.replicas` or `scale`), up to 20. Zero blocks the import.
     pub replicas: u32,
     /// What is left out, and why.
     pub findings: Vec<Finding>,
@@ -270,6 +270,18 @@ pub enum Finding {
     HostPath {
         /// The path on the host.
         source: String,
+        /// Where it was mounted.
+        target: String,
+    },
+    /// Several services match a connection variable. Its value stays as written.
+    AmbiguousConnection {
+        /// The variable name.
+        variable: String,
+        /// The possible targets.
+        services: Vec<String>,
+    },
+    /// A temporary folder that is left out.
+    Tmpfs {
         /// Where it was mounted.
         target: String,
     },
@@ -562,10 +574,11 @@ struct Spec {
     expose: Field<Vec<Field<Scalar>>>,
     depends_on: Field<Dependencies>,
     deploy: Field<Deploy>,
-    scale: Field<u64>,
+    scale: Field<Scalar>,
     env_file: Field<EnvFiles>,
     environment: Field<Environment>,
     volumes: Field<Vec<Field<Volume>>>,
+    tmpfs: Field<Tmpfs>,
 }
 
 #[derive(Deserialize)]
@@ -629,7 +642,7 @@ enum Dependencies {
 #[derive(Deserialize)]
 struct Deploy {
     #[serde(default)]
-    replicas: Field<u64>,
+    replicas: Field<Scalar>,
 }
 
 #[derive(Deserialize)]
@@ -654,6 +667,13 @@ enum EnvFile {
         #[serde(default)]
         required: Field<bool>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Tmpfs {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -929,20 +949,13 @@ fn depends_on(spec: &Spec) -> Vec<String> {
 }
 
 fn replicas(spec: &Spec) -> u32 {
-    let requested = spec
-        .deploy
-        .read()
-        .map(|d| &d.replicas)
-        .filter(|r| r.present())
-        .unwrap_or(&spec.scale);
-    u32::try_from(
-        requested
-            .read()
-            .copied()
-            .unwrap_or(1)
-            .clamp(1, MAX_REPLICAS),
-    )
-    .unwrap_or(1)
+    let count = |field: &Field<Scalar>| field.read()?.text().trim().parse::<u64>().ok();
+    let deployed = spec.deploy.read().and_then(|d| count(&d.replicas));
+    let scale = count(&spec.scale);
+    if scale == Some(0) || deployed == Some(0) {
+        return 0;
+    }
+    u32::try_from(deployed.or(scale).unwrap_or(1).min(MAX_REPLICAS)).unwrap_or(1)
 }
 
 /// `env_file` first, then `environment` over it.
@@ -1047,7 +1060,7 @@ fn volumes(spec: &Spec, findings: &mut Vec<Finding>) -> Vec<ComposeVolume> {
                 findings.push(Finding::DockerSocket { source });
             }
             Mount::Bind => findings.push(Finding::HostPath { source, target }),
-            Mount::Tmpfs => {}
+            Mount::Tmpfs => findings.push(Finding::Tmpfs { target }),
             Mount::Volume => {
                 let base = if source.is_empty() {
                     "data".to_owned()
@@ -1072,6 +1085,17 @@ fn volumes(spec: &Spec, findings: &mut Vec<Finding>) -> Vec<ComposeVolume> {
                 });
             }
         }
+    }
+    let paths = match spec.tmpfs.checked("tmpfs", findings) {
+        Some(Tmpfs::One(path)) => std::slice::from_ref(path),
+        Some(Tmpfs::Many(paths)) => paths.as_slice(),
+        None => &[],
+    };
+    for path in paths {
+        let target = path.split_once(':').map_or(path.as_str(), |(path, _)| path);
+        findings.push(Finding::Tmpfs {
+            target: target.to_owned(),
+        });
     }
     out
 }
@@ -1249,31 +1273,142 @@ fn link_databases(out: &mut [ComposeService], services: &[Spec]) {
         })
         .collect();
     for service in out.iter_mut() {
+        let mut connections = BTreeMap::<String, BTreeSet<String>>::new();
         for variable in &mut service.variables {
-            variable.refers = databases
+            let matches: Vec<_> = databases
                 .iter()
                 .filter(|(db, ..)| *db != service.name)
-                .find_map(|(db, hosts, creds)| {
+                .filter_map(|(db, hosts, creds)| {
                     part_of(variable, hosts, creds).map(|part| Refers {
                         service: db.clone(),
                         part,
                     })
-                });
+                })
+                .collect();
+            variable.refers = match matches.as_slice() {
+                [] => None,
+                [one] => Some(one.clone()),
+                _ => {
+                    service.findings.push(Finding::AmbiguousConnection {
+                        variable: variable.name.clone(),
+                        services: matches.into_iter().map(|r| r.service).collect(),
+                    });
+                    None
+                }
+            };
+            let name = variable.name.to_ascii_uppercase();
+            if let Some(prefix) = [
+                "HOST",
+                "URL",
+                "URI",
+                "ENDPOINT",
+                "ACCESS_KEY_ID",
+                "ACCESS_KEY",
+            ]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .filter(|_| !name.ends_with("SECRET_ACCESS_KEY"))
+            {
+                let linked = connections.entry(prefix.to_owned()).or_default();
+                if let Some(reference) = &variable.refers
+                    && matches!(reference.part, Part::Host | Part::Url | Part::User)
+                {
+                    linked.insert(reference.service.clone());
+                }
+            }
         }
+        link_credentials(service, &databases, &connections);
+    }
+}
+
+fn link_credentials(
+    service: &mut ComposeService,
+    databases: &[(String, Vec<String>, Credentials)],
+    connections: &BTreeMap<String, BTreeSet<String>>,
+) {
+    // Match the credential to its connection before comparing the value.
+    for variable in &mut service.variables {
+        let name = variable.name.to_ascii_uppercase();
+        let Some((prefix, suffix)) = [
+            "PASSWORD",
+            "PASSWD",
+            "PASS",
+            "PWD",
+            "PW",
+            "SECRET_ACCESS_KEY",
+            "SECRET_KEY",
+            "TOKEN",
+            "SECRET",
+            "KEY",
+        ]
+        .into_iter()
+        .find_map(|suffix| name.strip_suffix(suffix).map(|prefix| (prefix, suffix))) else {
+            continue;
+        };
+        if variable.value.is_empty() {
+            continue;
+        }
+        let targets: Vec<_> = databases
+            .iter()
+            .filter(|(db, ..)| *db != service.name)
+            .filter(|(db, ..)| {
+                if let Some(linked) = connections.get(prefix) {
+                    return linked.contains(db);
+                }
+                service.depends_on.contains(db)
+                    && (matches!(prefix, "DB_" | "DATABASE_")
+                        || prefix.trim_end_matches('_').eq_ignore_ascii_case(db))
+            })
+            .collect();
+        let (db, _, creds) = match targets.as_slice() {
+            [] => continue,
+            [only] => *only,
+            _ => {
+                service.findings.push(Finding::AmbiguousConnection {
+                    variable: variable.name.clone(),
+                    services: targets.into_iter().map(|(name, ..)| name.clone()).collect(),
+                });
+                variable.refers = None;
+                continue;
+            }
+        };
+        let password = match suffix {
+            "SECRET_ACCESS_KEY" | "SECRET_KEY" => creds.http,
+            "TOKEN" | "SECRET" | "KEY" => false,
+            _ => true,
+        };
+        let part = if password && creds.password.as_ref() == Some(&variable.value) {
+            Part::Password
+        } else {
+            Part::Mention
+        };
+        variable.refers = Some(Refers {
+            service: db.clone(),
+            part,
+        });
     }
 }
 
 fn part_of(variable: &ComposeVariable, hosts: &[String], creds: &Credentials) -> Option<Part> {
     let value = variable.value.as_str();
     let upper = variable.name.to_ascii_uppercase();
+    let secret = ["PASS", "PWD", "TOKEN", "SECRET"]
+        .iter()
+        .any(|word| upper.contains(word))
+        || upper.ends_with("PW")
+        || upper.ends_with("KEY")
+        || upper
+            .split(['_', '-', '.'])
+            .any(|word| matches!(word, "KEY" | "PW"));
     if let Some((scheme, rest)) = value.split_once("://") {
         let authority = rest.split(['/', '?']).next().unwrap_or(rest);
         let host_port = authority.rsplit('@').next().unwrap_or(authority);
         let host = host_port.split(':').next().unwrap_or(host_port);
         if hosts.iter().any(|h| h == host) {
             return Some(
-                if URL_SCHEMES.contains(&scheme)
-                    || (creds.http && matches!(scheme, "http" | "https"))
+                if !secret
+                    && (URL_SCHEMES.contains(&scheme)
+                        || (creds.http && matches!(scheme, "http" | "https")))
                 {
                     Part::Url
                 } else {
@@ -1282,38 +1417,49 @@ fn part_of(variable: &ComposeVariable, hosts: &[String], creds: &Credentials) ->
             );
         }
     }
-    let host = value.split(':').next().unwrap_or(value);
-    if hosts.iter().any(|h| h == host)
-        && value
-            .split(':')
-            .nth(1)
-            .is_none_or(|p| p.parse::<u16>().is_ok())
-    {
-        return Some(Part::Host);
-    }
+    let (host, valid_port) = value
+        .split_once(':')
+        .map_or((value, true), |(h, p)| (h, p.parse::<u16>().is_ok()));
+    let is_host = valid_port && hosts.iter().any(|h| h == host);
     let same = |wanted: &Option<String>| wanted.as_deref() == Some(value);
-    // The user and the password can have the same value, for example `minioadmin`.
-    // Then the variable name selects the part.
-    let secret = upper.contains("PASS") || upper.contains("SECRET");
-    if same(&creds.user)
-        && !secret
-        && (upper.contains("USER") || (creds.http && upper.contains("ACCESS")))
-    {
+    let user = same(&creds.user);
+    let access_key = creds.http
+        && !upper.contains("SECRET")
+        && (upper.ends_with("ACCESS_KEY_ID") || upper.ends_with("ACCESS_KEY"));
+    if access_key && user {
         return Some(Part::User);
     }
-    if same(&creds.password) {
-        return Some(Part::Password);
+    // The connection decides which database a password belongs to.
+    if secret {
+        return is_host.then_some(Part::Mention);
     }
-    if same(&creds.database)
-        && (upper.contains("DB") || upper.contains("DATABASE") || upper.contains("NAME"))
-    {
-        return Some(Part::Database);
+    let database = same(&creds.database);
+    let db_name = upper.ends_with("DATABASE")
+        || upper.ends_with("_DB")
+        || upper.ends_with("DBNAME")
+        || upper.ends_with("DB_NAME")
+        || upper.ends_with("DATABASE_NAME");
+    let mut named = [
+        (upper.contains("HOST"), is_host, Part::Host),
+        (upper.contains("USER"), user, Part::User),
+        (db_name, database, Part::Database),
+    ]
+    .into_iter()
+    .filter(|(hint, ..)| *hint);
+    if let Some((_, matches, part)) = named.next() {
+        return (matches && named.next().is_none()).then_some(part);
     }
-    None
+    match (is_host, user || same(&creds.password), database) {
+        (true, false, false) => Some(Part::Host),
+        (false, false, true) if upper == "DB" || upper.ends_with("NAME") => Some(Part::Database),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const WAIT: &str = "busybox:1.37.0";
@@ -1457,6 +1603,62 @@ volumes:
     }
 
     #[test]
+    fn compose_uses_the_field_name_when_postgres_values_match() {
+        let converted = convert_yaml(
+            r"
+services:
+  web:
+    image: example/web
+    environment:
+      DB_HOST: postgres
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: postgres
+      OTHER: postgres
+      APP_NAME: postgres
+      DB_USER_PASSWORD: postgres
+  postgres:
+    image: postgres:16
+    environment: {POSTGRES_PASSWORD: postgres}
+",
+            &[],
+        );
+        let web = find(&converted, "web");
+        for (name, part) in [
+            ("DB_HOST", Part::Host),
+            ("DB_USER", Part::User),
+            ("DB_PASSWORD", Part::Password),
+            ("DB_NAME", Part::Database),
+        ] {
+            assert_eq!(refers(web, name), Some(("postgres".into(), part)), "{name}");
+        }
+        assert_eq!(refers(web, "OTHER"), None);
+        assert_eq!(refers(web, "APP_NAME"), None);
+        assert_eq!(
+            refers(web, "DB_USER_PASSWORD"),
+            Some(("postgres".into(), Part::Mention))
+        );
+    }
+
+    #[test]
+    fn a_variable_matching_two_databases_stays_as_written() {
+        let converted = convert_yaml(
+            r"
+services:
+  web:
+    image: example/web
+    environment: {DB_USER: postgres}
+  first:
+    image: postgres:16
+  second:
+    image: postgres:16
+",
+            &[],
+        );
+        assert_eq!(refers(find(&converted, "web"), "DB_USER"), None);
+    }
+
+    #[test]
     fn minio_clients_point_at_its_url_and_keys() {
         let c = convert_yaml(
             r"
@@ -1503,6 +1705,7 @@ services:
     image: ghcr.io/acme/app:1
     environment:
       S3_ACCESS_KEY_ID: minioadmin
+      BACKUP_ACCESS_KEY: minioadmin
       S3_SECRET_ACCESS_KEY: minioadmin
   minio:
     image: minio/minio:RELEASE.2025-01-01T00-00-00Z
@@ -1514,12 +1717,152 @@ services:
         );
         let app = find(&same, "app");
         assert_eq!(
+            refers(app, "BACKUP_ACCESS_KEY"),
+            Some(("minio".into(), Part::User))
+        );
+        assert_eq!(
             refers(app, "S3_ACCESS_KEY_ID"),
             Some(("minio".into(), Part::User))
         );
         assert_eq!(
             refers(app, "S3_SECRET_ACCESS_KEY"),
             Some(("minio".into(), Part::Password))
+        );
+    }
+
+    #[test]
+    fn a_secret_key_follows_its_access_key_to_the_object_store() {
+        for (first, second) in [
+            ("S3_ACCESS_KEY", "S3_SECRET_ACCESS_KEY"),
+            ("S3_ACCESS_KEY", "S3_SECRET_KEY"),
+            ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"),
+            ("ACCESS_KEY", "SECRET_KEY"),
+        ] {
+            let c = convert_yaml(
+                &format!(
+                    r"
+services:
+  app:
+    image: ghcr.io/acme/app:1
+    environment:
+      {first}: acme
+      {second}: s3cret
+  minio:
+    image: minio/minio:RELEASE.2025-01-01T00-00-00Z
+    environment:
+      MINIO_ROOT_USER: acme
+      MINIO_ROOT_PASSWORD: s3cret
+"
+                ),
+                &[],
+            );
+            let app = find(&c, "app");
+            assert_eq!(refers(app, first), Some(("minio".into(), Part::User)));
+            assert_eq!(
+                refers(app, second),
+                Some(("minio".into(), Part::Password)),
+                "{first} and {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_are_not_hosts() {
+        let c = convert_yaml(
+            r"
+services:
+  db:
+    image: postgres
+    environment: {POSTGRES_PASSWORD: local}
+  web:
+    image: web
+    environment:
+      ADMIN_PASSWORD: db
+      API_KEY: db
+      TOKEN: db
+      SECRET: db
+      DB_HOST: db
+      DB_PASSWD: local
+      DB_PWD: local
+      DB_PW: local
+      DB_TOKEN: local
+      DB_SECRET: local
+      DB_KEY: local
+      VALKEY_HOST: cache
+  cache:
+    image: valkey/valkey:8
+",
+            &[],
+        );
+        let web = find(&c, "web");
+        for name in [
+            "ADMIN_PASSWORD",
+            "API_KEY",
+            "TOKEN",
+            "SECRET",
+            "DB_TOKEN",
+            "DB_SECRET",
+            "DB_KEY",
+        ] {
+            assert_eq!(refers(web, name), Some(("db".into(), Part::Mention)));
+        }
+        assert_eq!(
+            refers(web, "VALKEY_HOST"),
+            Some(("cache".into(), Part::Host))
+        );
+        for name in ["DB_PASSWD", "DB_PWD", "DB_PW"] {
+            assert_eq!(refers(web, name), Some(("db".into(), Part::Password)));
+        }
+    }
+
+    #[test]
+    fn database_credentials_follow_the_connection() {
+        let c = convert_yaml(
+            r"
+services:
+  web:
+    image: web
+    environment: {DB_HOST: second, DB_PASSWORD: local, MODE: local, ADMIN_PASSWORD: local}
+  worker:
+    image: worker
+    environment: {DB_PASSWORD: local}
+  batch:
+    image: worker
+    depends_on: [first]
+    environment: {DB_PASSWORD: local}
+  report:
+    image: worker
+    depends_on: [first, second]
+    environment: {DB_PASSWORD: local}
+  first:
+    image: postgres
+    environment: {POSTGRES_PASSWORD: local}
+  second:
+    image: postgres
+    environment: {POSTGRES_PASSWORD: local}
+",
+            &[],
+        );
+        let web = find(&c, "web");
+        assert_eq!(
+            refers(web, "DB_PASSWORD"),
+            Some(("second".into(), Part::Password))
+        );
+        assert_eq!(refers(web, "MODE"), None);
+        assert_eq!(refers(web, "ADMIN_PASSWORD"), None);
+        assert_eq!(refers(find(&c, "worker"), "DB_PASSWORD"), None);
+        assert_eq!(
+            refers(find(&c, "batch"), "DB_PASSWORD"),
+            Some(("first".into(), Part::Password))
+        );
+        let report = find(&c, "report");
+        assert_eq!(refers(report, "DB_PASSWORD"), None);
+        assert_eq!(
+            report.findings,
+            [Finding::AmbiguousConnection {
+                variable: "DB_PASSWORD".into(),
+                services: vec!["first".into(), "second".into()],
+            }]
         );
     }
 
@@ -1561,8 +1904,13 @@ services:
         let agent = find(&c, "agent");
         assert_eq!(agent.image, None);
         assert_eq!(agent.volumes, []);
+        let (tmpfs, others) = agent.findings.split_last().unwrap();
         assert_eq!(
-            agent.findings,
+            serde_json::to_value(tmpfs).unwrap(),
+            json!({"type": "tmpfs", "target": "/tmp"})
+        );
+        assert_eq!(
+            others,
             [
                 Finding::Build {
                     context: "./agent".into()
@@ -1603,6 +1951,39 @@ services:
         let yaml = format!("services:\n  agent:\n    image: example/agent:1\n{fields}");
         let c = convert_yaml(&yaml, &[(".env", env)]);
         find(&c, "agent").findings.clone()
+    }
+
+    #[test]
+    fn a_shared_database_alias_needs_a_choice() {
+        let c = convert_yaml(
+            "services:
+  one: {image: postgres, container_name: db}
+  two: {image: postgres, container_name: db}
+  web: {image: nginx, environment: {DB_HOST: db}}",
+            &[],
+        );
+        let web = find(&c, "web");
+        assert!(refers(web, "DB_HOST").is_none());
+        assert_eq!(
+            web.findings,
+            [Finding::AmbiguousConnection {
+                variable: "DB_HOST".into(),
+                services: vec!["one".into(), "two".into()]
+            }]
+        );
+    }
+
+    #[test]
+    fn temporary_folders_are_listed_with_their_paths() {
+        assert_eq!(
+            serde_json::to_value(agent_findings("    tmpfs: /run", "")).unwrap(),
+            json!([{"type": "tmpfs", "target": "/run"}])
+        );
+        assert_eq!(
+            serde_json::to_value(agent_findings("    tmpfs: [/run, /cache:mode=1777]", ""))
+                .unwrap(),
+            json!([{"type": "tmpfs", "target": "/run"}, {"type": "tmpfs", "target": "/cache"}])
+        );
     }
 
     #[test]

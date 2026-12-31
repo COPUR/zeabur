@@ -3,20 +3,43 @@
 //! The names Zeabur gives the objects, the time as cron, the keys Secret's keys, and the form as
 //! the backups are now. Each engine's objects are in its own module's `writes`.
 
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::jiff::Timestamp;
+use kube::Resource;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use zeabur_model::kernel::s3::is_bucket_name;
+use zeabur_plan::{Change, CopyS3KeysChange, DataEdit, DataKind};
 
 use crate::backups::Schedule;
-use crate::databases::{Database, Engine};
-use crate::percona_mongodb;
+use crate::changes::{Changes, Edit, NoChange, created, write_object};
+use crate::databases::{Database, Engine, labelled};
+use crate::{Read, percona_mongodb};
 
 /// The most days of backups a database keeps.
 pub const MAX_KEEP_DAYS: u32 = 365;
 
 /// The days of backups a database keeps when its backups do not say.
 pub const DEFAULT_KEEP_DAYS: u32 = 7;
+
+/// The change that makes one backup of a database, with this name.
+pub type BackUpNow = fn(&Database, &str) -> Result<Change, NoChange>;
+
+/// The changes to the backups of an operator's databases.
+#[derive(Debug, Clone, Copy)]
+pub struct BackupChanges {
+    /// Backs a database up to a target, from where it backs up to now when Zeabur set that up.
+    pub set_up: fn(&Database, &Target, Option<&Target>, KeysSecret) -> Changes,
+    /// Turns its backups off; the keys Secret and the backups stay.
+    pub stop: fn(&Database) -> Changes,
+    /// Makes one backup of this name now; none for an operator that backs up only on a schedule.
+    pub now: Option<BackUpNow>,
+    /// The kind of a backup's record, where deleting one frees the operator for the next backup.
+    pub record: Option<Read>,
+}
 
 /// The names Zeabur gives what backs a database up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +55,22 @@ pub struct Names {
 }
 
 impl Names {
+    /// The initial MariaDB schedule or one named for a later place.
+    #[must_use]
+    pub fn mariadb_schedule(&self, name: &str) -> bool {
+        name == self.schedule
+            || self
+                .schedule
+                .strip_suffix("scheduled")
+                .and_then(|prefix| name.strip_prefix(prefix))
+                .is_some_and(|suffix| {
+                    suffix.len() == 8
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+    }
+
     /// The names for the database `name`.
     #[must_use]
     pub fn of(name: &str) -> Self {
@@ -281,7 +320,12 @@ pub fn store_name(database: &Database) -> Option<String> {
     match database.engine {
         Engine::Postgresql | Engine::Mysql => Some(names.store),
         Engine::Mongodb => Some("backups".to_owned()),
-        Engine::Mariadb => Some(names.schedule),
+        Engine::Mariadb => database
+            .backups
+            .store
+            .as_ref()
+            .filter(|s| names.mariadb_schedule(&s.name))
+            .map(|s| s.name.clone()),
         Engine::Dragonfly => None,
     }
 }
@@ -291,7 +335,8 @@ pub fn store_name(database: &Database) -> Option<String> {
 pub fn own_schedule(database: &Database) -> Option<&Schedule> {
     let names = Names::of(&database.name);
     let name = match database.engine {
-        Engine::Postgresql | Engine::Mariadb => names.schedule,
+        Engine::Postgresql => names.schedule,
+        Engine::Mariadb => store_name(database)?,
         Engine::Mongodb => format!("{}/scheduled", database.name),
         Engine::Mysql => names.store,
         Engine::Dragonfly => return None,
@@ -302,6 +347,11 @@ pub fn own_schedule(database: &Database) -> Option<&Schedule> {
         .schedules
         .iter()
         .find(|s| s.name.ends_with(&suffix))
+}
+
+/// Whether the schedule Zeabur set up is paused.
+pub(crate) fn paused(database: &Database) -> bool {
+    own_schedule(database).is_some_and(|s| s.paused)
 }
 
 /// The database's backups are the ones Zeabur set up, so the form can change them.
@@ -388,8 +438,7 @@ pub const fn secret_keys(engine: Engine) -> Option<SecretKeys> {
 }
 
 /// Engines whose region only the keys Secret holds.
-#[must_use]
-pub const fn region_in_secret(engine: Engine) -> bool {
+const fn region_in_secret(engine: Engine) -> bool {
     matches!(engine, Engine::Postgresql | Engine::Mysql)
 }
 
@@ -443,25 +492,88 @@ pub fn check_target(target: &Target, keys: KeysSecret) -> Result<(), String> {
 }
 
 /// The region the keys Secret gets, unless a kept Secret keeps its own.
-#[must_use]
-pub fn region_entry(
+pub(crate) fn region_entry(
     database: &Database,
     target: &Target,
     keys: KeysSecret,
-) -> Vec<(String, String)> {
-    let Some(key) = secret_keys(database.engine).and_then(|k| k.region) else {
-        return Vec::new();
-    };
+) -> Option<(String, String)> {
+    let key = secret_keys(database.engine)?.region?;
     let region = target.region.trim();
     if keys.exist && region_in_secret(database.engine) && region.is_empty() {
-        return Vec::new();
+        return None;
     }
     let region = if region.is_empty() {
         "us-east-1"
     } else {
         region
     };
-    vec![(key.to_owned(), region.to_owned())]
+    Some((key.to_owned(), region.to_owned()))
+}
+
+/// The keys Secret's changes: none when it stays, else typed keys, or the keys of a destination.
+/// Where the Secret holds the region, an empty region keeps the one it has.
+pub(crate) fn key_changes(database: &Database, target: &Target, keys: KeysSecret) -> Changes {
+    let Some(names) = secret_keys(database.engine) else {
+        return Ok(Vec::new());
+    };
+    let name = Names::of(&database.name).secret;
+    let region = region_entry(database, target, keys);
+    let typed = [
+        (names.access_key_id, &target.access_key),
+        (names.secret_access_key, &target.secret_key),
+    ]
+    .map(|(key, value)| (key.to_owned(), value.trim().to_owned()))
+    .into_iter()
+    .filter(|_| target.destination.is_none() && !target.keeps_keys(keys.exist));
+    if keys.exist && target.destination.is_none() {
+        let changes: Vec<DataEdit> = typed
+            .chain(region.filter(|_| region_in_secret(database.engine)))
+            .map(|(key, value)| DataEdit::Set { key, value })
+            .collect();
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![Change::Data {
+            resource_version: None,
+            kind: DataKind::Secret,
+            name,
+            changes,
+        }]);
+    }
+    let secret = labelled(
+        Secret {
+            metadata: ObjectMeta {
+                name: Some(name),
+                ..ObjectMeta::default()
+            },
+            type_: Some("Opaque".to_owned()),
+            string_data: Some(typed.chain(region).collect()),
+            ..Secret::default()
+        },
+        &database.name,
+    );
+    Ok(vec![match &target.destination {
+        None => created(&secret, "Secret")?,
+        Some(destination) => Change::CopyS3Keys(CopyS3KeysChange {
+            destination: destination.clone(),
+            object: serde_json::to_value(&secret).map_err(NoChange::unwritten("Secret"))?,
+            access_key_id: names.access_key_id.to_owned(),
+            secret_access_key: names.secret_access_key.to_owned(),
+            generate: BTreeMap::new(),
+        }),
+    }])
+}
+
+/// `after` created with the database's label, or, when the object exists as the form last wrote
+/// it, `before`, edited where the form changes it.
+pub(crate) fn write<K>(database: &Database, after: K, before: Option<&K>) -> Edit
+where
+    K: Resource<DynamicType = ()> + Serialize,
+{
+    if before.is_none() {
+        return write_object(&labelled(after, &database.name), None);
+    }
+    write_object(&after, before)
 }
 
 #[cfg(test)]

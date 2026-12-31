@@ -6,10 +6,12 @@ test("a server's page lists its services, and a service opens its own page", asy
   const services = page.getByRole("region", { name: "Running services" })
   await expect(services.getByText("2 of 3 replicas on this server").first()).toBeAttached()
   await expect(services.getByText("coredns")).toBeHidden()
-  await services.getByRole("button", { name: /outside projects/ }).click()
-  await expect(services.getByText("coredns")).toBeVisible()
-  await services.getByRole("link", { name: "clickhouse" }).click()
-  await expect(page).toHaveURL(/\/projects\/analytics\/services\/StatefulSet\/clickhouse/)
+  await expect(services.getByRole("link", { name: "Cluster components" })).toHaveAttribute(
+    "href",
+    "/cluster/components",
+  )
+  await services.getByRole("link", { name: "dashboard" }).click()
+  await expect(page).toHaveURL(/\/projects\/analytics\/services\/Deployment\/dashboard/)
 })
 
 test.describe("with the kubectl terminal", () => {
@@ -117,7 +119,7 @@ test("a server in maintenance names what is leaving it and what waits for a serv
   await expect(main).toContainText("2 replicas are still leaving this server.")
   await expect(main.getByText("shop/db", { exact: true })).toBeVisible()
   await expect(main).toContainText(message)
-  await expect(main).toContainText("more may wait for a server")
+  await expect(main).toContainText("look for replicas waiting for placement in each project")
   await main.getByRole("link", { name: "View service" }).click()
   await expect(page).toHaveURL(/\/projects\/shop\/services\/StatefulSet\/db/)
 })
@@ -152,7 +154,7 @@ test("a removed server leaves the cluster, whose page has the step left on the m
   expect(left.items.map((node) => node.name)).toEqual(["vps-1", "vps-2"])
 })
 
-test("reserving a server says what stops, and does what the review shows", async ({ page }) => {
+test("reserving a server says what restarts, and does what the review shows", async ({ page }) => {
   await page.goto("/cluster/servers/vps-3")
   const settings = page.getByRole("region", { name: "Settings" })
   await settings.getByRole("button", { name: "Edit: Who can use it" }).click()
@@ -167,7 +169,7 @@ test("reserving a server says what stops, and does what the review shows", async
   await drawer.getByRole("button", { name: "Select all" }).click()
   await expect(alerts).toBeChecked()
   await alerts.click()
-  await drawer.getByRole("radio", { name: /Move out now/ }).click()
+  await expect(drawer).toContainText("keep the replicas that already run here")
 
   const planned = page.waitForResponse("**/nodes/vps-3/reservation/plan")
   await drawer.getByRole("button", { name: "Review changes" }).click()
@@ -178,10 +180,9 @@ test("reserving a server says what stops, and does what the review shows", async
     .getByRole("button", { name: /more$/ })
     .click()
   await expect(entry(/stop for a short time/)).toContainText("shop/db")
-  await expect(entry(/moves out now/)).toContainText("analytics/alerts")
-  await expect(entry(/removed for good/)).toContainText("lab/debug-toolbox")
+  await expect(review).not.toContainText("analytics/alerts")
   await expect(entry(/System parts/)).toContainText("kube-system/metrics-server")
-  await expect(entry(/System parts/)).toContainText("Sites whose domain points to this server")
+  await expect(entry(/System parts/)).toContainText("sites whose domain points to this server")
   await review.getByRole("button", { name: "Back" }).click()
   await expect(drawer.getByRole("checkbox", { name: /^alerts/ })).not.toBeChecked()
   await drawer.getByRole("button", { name: "Review changes" }).click()
@@ -190,60 +191,86 @@ test("reserving a server says what stops, and does what the review shows", async
   await expect(review).toBeHidden()
   expect((await sent).postDataJSON()).toEqual({ writes })
   const answer = await page.request.get("/api/v1/cluster/nodes/vps-3/reservation")
-  const { reserved, now, services } = (await answer.json()) as Reservation
-  expect({ reserved, now }).toEqual({ reserved: true, now: true })
+  const { services } = (await answer.json()) as Reservation
   const allowed = services.filter((s) => s.allowed).map((s) => s.workload.name)
-  expect(allowed).toContain("collector")
+  expect(allowed).toContain("enricher")
   expect(allowed).not.toContain("alerts")
 })
 
-test("a service that starts nowhere else is named before the server is reserved", async ({
+test("a service left out of a reserved server is named, and the server opens again", async ({
   page,
 }) => {
-  await page.goto("/cluster/servers/vps-3")
-  const settings = page.getByRole("region", { name: "Settings" })
-  await settings.getByRole("button", { name: "Edit: Who can use it" }).click()
-  await page.getByRole("radio", { name: /Only chosen services/ }).click()
-  await page.getByRole("button", { name: "Clear all" }).click()
-  await page.getByRole("button", { name: "Review changes" }).click()
-  const review = page.getByRole("dialog", { name: "Changes to vps-3" })
-  const stuck = review.getByText(/can't move to other servers/).locator("..")
-  await expect(stuck).toContainText("shop/db")
-  const apply = review.getByRole("button", { name: "Apply" })
-  await expect(apply).toBeDisabled()
-  await review.getByRole("checkbox", { name: /may not start again/ }).click()
-  await expect(apply).toBeEnabled()
-})
-
-test("a server is reserved and opened to every service again", async ({ page }) => {
   await page.goto("/cluster/servers/vps-2")
   const settings = page.getByRole("region", { name: "Settings" })
   const edit = settings.getByRole("button", { name: "Edit: Who can use it" })
   const review = page.getByRole("dialog", { name: "Changes to vps-2" })
+  const drawer = page.getByRole("dialog", { name: "Who can use vps-2" })
+  const chosen = drawer.getByRole("checkbox", { name: /^web/ }).first()
   await edit.click()
   await page.getByRole("radio", { name: /Only chosen services/ }).click()
+  await page.getByRole("combobox", { name: "Add a service" }).fill("web")
+  await page.getByRole("option", { name: /^web/ }).first().click()
+  await expect(chosen).toBeChecked()
   await page.getByRole("button", { name: "Review changes" }).click()
   await review.getByRole("button", { name: "Apply" }).click()
-  await expect(settings).toContainText("Reserved, with no service chosen yet")
+  await expect(settings).toContainText("Reserved for collector")
 
+  await edit.click()
+  await expect(chosen).toBeChecked()
+  await chosen.click()
+  await page.getByRole("button", { name: "Review changes" }).click()
+  await expect(review).toContainText("1 service can no longer use it")
+  await review.getByRole("button", { name: "Back" }).click()
+  await page.getByRole("button", { name: "Cancel" }).click()
+
+  // Opening it needs no list of services.
+  await page.route("**/nodes/vps-2/reservation", (route) => route.abort())
+  await page.reload()
   await edit.click()
   await page.getByRole("radio", { name: /All services/ }).click()
   await page.getByRole("button", { name: "Review changes" }).click()
-  await expect(review).toContainText("Nothing restarts")
+  await expect(review).toContainText("nothing restarts")
   await review.getByRole("button", { name: "Apply" }).click()
   await expect(settings).toContainText("All services")
+})
+
+test("a database cleared on the server that has its disk is named first", async ({ page }) => {
+  await page.goto("/cluster/servers/vps-3")
+  const settings = page.getByRole("region", { name: "Settings" })
+  const edit = settings.getByRole("button", { name: "Edit: Who can use it" })
+  const review = page.getByRole("dialog", { name: "Changes to vps-3" })
+  await edit.click()
+  await page.getByRole("radio", { name: /Only chosen services/ }).click()
+  const db = page.locator("label").filter({ hasText: /^dbshop/ })
+  await db.click()
+  await page.getByRole("button", { name: "Review changes" }).click()
+  await expect(review).toContainText("1 service can't start again after its next restart")
+  await review.getByRole("button", { name: "Back" }).click()
+  await db.click()
+  await page.getByRole("button", { name: "Review changes" }).click()
+  await review.getByRole("button", { name: "Apply" }).click()
+  await expect(settings).toContainText("Reserved for")
+
+  await edit.click()
+  await expect(page.getByText("Services you don't choose keep")).toBeHidden()
+  await db.click()
+  await page.getByRole("button", { name: "Review changes" }).click()
+  await expect(review).toContainText("1 service stops and can't start again")
+  await expect(review).toContainText("shop/db")
+  await expect(review).not.toContainText("can no longer use it")
+  await expect(review).not.toContainText("System parts")
 })
 
 test("a label of another server is added with one click, and removed", async ({ page }) => {
   await page.goto("/cluster/servers/vps-1")
   const settings = page.getByRole("region", { name: "Settings" })
   const edit = settings.getByRole("button", { name: "Edit: Labels" })
-  const drawer = page.getByRole("dialog", { name: "Labels of vps-1" })
+  const drawer = page.getByRole("dialog", { name: "Labels for vps-1" })
   await edit.click()
   await drawer.getByRole("button", { name: "Add disk=ssd" }).click()
   await drawer.getByRole("button", { name: "Add a label" }).click()
   await drawer.getByRole("textbox", { name: "Name of label 2" }).fill("-rack")
-  await expect(drawer.getByRole("alert")).toContainText("begin and end with a letter or digit")
+  await expect(drawer.getByRole("alert")).toContainText("start and end with a letter or digit")
   await drawer.getByRole("button", { name: "Remove label 2" }).click()
   await drawer.getByRole("button", { name: "Save labels" }).click()
   await expect(settings).toContainText("disk=ssd")
@@ -252,4 +279,93 @@ test("a label of another server is added with one click, and removed", async ({ 
   await drawer.getByRole("button", { name: "Remove label 1" }).click()
   await drawer.getByRole("button", { name: "Save labels" }).click()
   await expect(settings).toContainText("No labels.")
+})
+
+test("a disconnected server shows last measurements and unclassified services when it can't list projects", async ({
+  page,
+}) => {
+  await page.route("**/api/v1/cluster/nodes", async (route) => {
+    if (route.request().method() !== "GET") return route.fallback()
+    const response = await route.fetch()
+    const json = await response.json()
+    const node = json.items.find((n: { name: string }) => n.name === "vps-1")
+    node.conditions = [{ type: "Ready", status: "Unknown" }]
+    node.issues = [{ kind: "notReady", health: "fail" }]
+    await route.fulfill({ response, json })
+  })
+  let pods = true
+  await page.route("**/api/v1/cluster/nodes/vps-1/services", async (route) => {
+    const response = await route.fetch()
+    const json = await response.json()
+    json.errors = (pods ? ["namespaces"] : ["namespaces", "pods"]).map((kind) => ({
+      code: 403,
+      reason: "Forbidden",
+      message: kind,
+      details: { kind },
+    }))
+    if (pods) for (const item of json.items) item.project = false
+    else {
+      json.items = []
+      json.podScan = "unreadable"
+    }
+    await route.fulfill({ response, json })
+  })
+  await page.goto("/cluster/servers/vps-1")
+  const services = page.getByRole("region", { name: "Services assigned to this server" })
+  await expect(
+    page.getByText("Usage shows the last measurements this server reported."),
+  ).toBeVisible()
+  await expect(services.getByText("geoip", { exact: true })).toBeVisible()
+  await expect(services).toContainText("the projects that services belong to")
+  await expect(services).not.toContainText(/No project services|outside projects/)
+  pods = false
+  await page.reload()
+  await expect(services).toContainText("needs more permissions")
+  await expect(services).not.toContainText(/No project services|Only services from projects/)
+})
+
+test("without Zeabur Builder, a server can't be kept for builds", async ({ page }) => {
+  await page.goto("/cluster/servers/vps-3")
+  const answered = page.waitForResponse("**/nodes/vps-3/reservation")
+  await page.getByRole("button", { name: "Edit: Who can use it" }).click()
+  await answered
+  await expect(page.getByRole("radio", { name: /Only chosen services/ })).toBeVisible()
+  await expect(page.getByRole("radio", { name: /Only for builds/ })).toBeHidden()
+})
+
+test.describe("with Zeabur Builder", () => {
+  test.use({ demoEnv: { ZEABUR_DEMO_BUILDER: "1" } })
+
+  test("a server takes only builds until it is opened again", async ({ page }) => {
+    await page.goto("/cluster/servers/vps-3")
+    const settings = page.getByRole("region", { name: "Settings" })
+    const edit = settings.getByRole("button", { name: "Edit: Who can use it" })
+    const drawer = page.getByRole("dialog", { name: "Who can use vps-3" })
+    const review = page.getByRole("dialog", { name: "Changes to vps-3" })
+    await edit.click()
+    await drawer.getByRole("radio", { name: /Only for builds/ }).click()
+    await expect(drawer.getByRole("region", { name: "Services still running here" })).toContainText(
+      "analytics/alerts",
+    )
+    await drawer.getByRole("button", { name: "Review changes" }).click()
+    await expect(review).toContainText("Builds move to vps-3")
+    await expect(review).toContainText("starts without a cache")
+    await expect(review).toContainText("can't start again after")
+    await review.getByRole("button", { name: "Apply" }).click()
+    await expect(settings).toContainText("Only for builds")
+
+    await edit.click()
+    await expect(drawer.getByRole("button", { name: "Review changes" })).toBeDisabled()
+    await drawer.getByRole("radio", { name: /All services/ }).click()
+    await drawer.getByRole("button", { name: "Review changes" }).click()
+    await expect(review).toContainText("Services can start on vps-3 again")
+    await expect(review).toContainText("Builds can run on any server again")
+    await review.getByRole("button", { name: "Apply" }).click()
+    await expect(settings).toContainText("All services")
+  })
+
+  test("a build shows the server it runs on", async ({ page }) => {
+    await page.goto("/projects/blog/services/Deployment/docs?tab=deployments")
+    await expect(page.getByRole("main").getByText("on vps-2").first()).toBeVisible()
+  })
 })

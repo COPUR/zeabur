@@ -9,11 +9,8 @@
 //!
 //! [swe-doubles]: https://abseil.io/resources/swe-book/html/ch13.html
 
-use std::time::Duration;
-
 use base64::Engine as _;
-use futures_util::StreamExt as _;
-use serde_json::{Value, json};
+use serde_json::{Value, from_value, json};
 use zeabur_core::problem::Status;
 use zeabur_kube::kind_schema::{Additional, GroupVersionKind, KindSchema, Schema};
 use zeabur_kube::{
@@ -23,7 +20,7 @@ use zeabur_kube::{
 
 /// `document` with the JSON Patch `operations` applied.
 fn applied(document: &Value, operations: &Value) -> Value {
-    let patch: json_patch::Patch = serde_json::from_value(operations.clone()).unwrap();
+    let patch: json_patch::Patch = from_value(operations.clone()).unwrap();
     let mut out = document.clone();
     json_patch::patch(&mut out, &patch).unwrap();
     out
@@ -62,7 +59,11 @@ fn write(target: &ObjectTarget, body: WriteBody, dry_run: bool) -> WriteRequest 
 }
 
 fn patch(target: &ObjectTarget, operations: Value) -> WriteRequest {
-    write(target, WriteBody::JsonPatch(operations), false)
+    write(
+        target,
+        WriteBody::JsonPatch(from_value(operations).unwrap()),
+        false,
+    )
 }
 
 /// Creates a ConfigMap holding `data`, and returns it as stored.
@@ -370,7 +371,11 @@ pub(crate) async fn a_dry_run_validates_strictly_and_stores_nothing(
     let before = new_config_map(cluster, &settings, json!({"a": "1"})).await;
     let change = json!([{"op": "replace", "path": "/data/a", "value": "2"}]);
     cluster
-        .write(&write(&settings, WriteBody::JsonPatch(change), true))
+        .write(&write(
+            &settings,
+            WriteBody::JsonPatch(from_value(change).unwrap()),
+            true,
+        ))
         .await
         .expect("dry-run patch");
     assert_eq!(stored(cluster, &settings).await, before);
@@ -379,7 +384,7 @@ pub(crate) async fn a_dry_run_validates_strictly_and_stores_nothing(
         let patched = cluster
             .write(&write(
                 &settings,
-                WriteBody::JsonPatch(bogus.clone()),
+                WriteBody::JsonPatch(from_value(bogus.clone()).unwrap()),
                 dry_run,
             ))
             .await;
@@ -395,7 +400,11 @@ pub(crate) async fn a_dry_run_validates_strictly_and_stores_nothing(
     let nested =
         json!([{"op": "add", "path": "/spec/template/spec/containers/0/bogus", "value": 1}]);
     let patched = cluster
-        .write(&write(&web, WriteBody::JsonPatch(nested), false))
+        .write(&write(
+            &web,
+            WriteBody::JsonPatch(from_value(nested).unwrap()),
+            false,
+        ))
         .await;
     assert_eq!(status(patched), (422, "Invalid".to_owned()));
     let after = stored(cluster, &web).await;
@@ -440,51 +449,6 @@ pub(crate) async fn of_concurrent_patches_of_one_version_exactly_one_is_stored(
     );
     let after = stored(cluster, &settings).await;
     assert_eq!(text(&after, "/data/a"), format!("plan {}", winners[0]));
-}
-
-/// Given a ConfigMap and a watch of it, when it is patched and then deleted, then the watch
-/// shows it as it was, then as patched, then gone.
-pub(crate) async fn a_watch_follows_an_object_until_it_is_deleted(
-    cluster: &impl Cluster,
-    namespace: &str,
-) {
-    let settings = config_map(namespace, "settings");
-    new_config_map(cluster, &settings, json!({"a": "1"})).await;
-    let resource = settings.resource();
-    let mut states = cluster.watch_object(
-        &resource,
-        settings.namespace(),
-        &settings.name,
-        Duration::from_secs(60),
-    );
-    let mut next = async || {
-        tokio::time::timeout(Duration::from_secs(30), states.next())
-            .await
-            .expect("a state within 30 s")
-            .expect("the watch goes on")
-            .expect("a state")
-            .map(|object| serde_json::to_value(object).expect("JSON"))
-    };
-    let first = next().await.expect("the ConfigMap");
-    assert_eq!(text(&first, "/data/a"), "1");
-    cluster
-        .write(&patch(
-            &settings,
-            json!([{"op": "replace", "path": "/data/a", "value": "2"}]),
-        ))
-        .await
-        .expect("patch the ConfigMap");
-    let patched = next().await.expect("the patched ConfigMap");
-    assert_eq!(text(&patched, "/data/a"), "2");
-    cluster
-        .write(&write(
-            &settings,
-            WriteBody::Delete(Preconditions::default()),
-            false,
-        ))
-        .await
-        .expect("delete the ConfigMap");
-    assert_eq!(next().await, None);
 }
 
 /// Given a ConfigMap, when it is deleted with a `uid` or `resourceVersion` precondition it no
@@ -600,6 +564,47 @@ pub(crate) async fn a_secret_read_generically_keeps_its_keys_but_not_its_values(
         .expect("reveal the Secret");
     assert_eq!(revealed["password"], b"hunter2-value");
     assert_eq!(revealed["user"], b"admin-value");
+}
+
+pub(crate) async fn apply_prunes_only_omitted_fields_owned_exclusively(
+    cluster: &impl Cluster,
+    namespace: &str,
+) {
+    let target = config_map(namespace, "prune");
+    let body = |data| {
+        json!({"apiVersion":"v1","kind":"ConfigMap",
+        "metadata":{"name":"prune","namespace":namespace},"data":data})
+    };
+    let other = |data| WriteBody::ApplyAs {
+        field_manager: "contract-other",
+        object: body(data),
+        force: false,
+    };
+    let first = WriteBody::Apply(body(json!({"old":"yes","shared":"yes","keep":"first"})));
+    cluster.write(&write(&target, first, false)).await.unwrap();
+    let shared = other(json!({"shared":"yes","theirs":"yes"}));
+    cluster.write(&write(&target, shared, false)).await.unwrap();
+    let patch = WriteBody::MergePatch(json!({"data":{"extra":"patched"}}));
+    cluster.write(&write(&target, patch, false)).await.unwrap();
+    assert_eq!(text(&stored(cluster, &target).await, "/data/old"), "yes");
+    let next = WriteBody::Apply(body(json!({"keep":"next"})));
+    let expected = json!({"shared":"yes","theirs":"yes","keep":"next","extra":"patched"});
+    let preview = cluster
+        .write(&write(&target, next.clone(), true))
+        .await
+        .unwrap();
+    assert_eq!(preview.object.unwrap().get("data"), Some(&expected));
+    assert_eq!(text(&stored(cluster, &target).await, "/data/old"), "yes");
+    cluster.write(&write(&target, next, false)).await.unwrap();
+    assert_eq!(stored(cluster, &target).await.get("data"), Some(&expected));
+    cluster
+        .write(&write(&target, other(json!({"theirs":"yes"})), false))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(cluster, &target).await.get("data"),
+        Some(&json!({"keep":"next","theirs":"yes","extra":"patched"}))
+    );
 }
 
 /// Given a ConfigMap whose field another manager applied, when Zeabur applies another value

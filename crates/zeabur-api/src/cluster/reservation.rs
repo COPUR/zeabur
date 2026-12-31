@@ -1,23 +1,25 @@
-//! Who can use a node: every service, or only chosen ones.
+//! Who can use a node: every service, only chosen ones, or only builds.
 //!
 //! Reserving a node is a taint on it and a toleration on each chosen service
-//! ([`zeabur_plan::reservation`]). The plan reads the workloads of every project and answers each
-//! write, and what restarts, leaves or stops. Tolerations are written before the taint, so a
-//! chosen service does not leave the node in between. When the others leave at once
-//! (`NoExecute`), the running pods of the chosen services get the toleration first: Kubernetes
-//! lets a running pod gain tolerations [pod-update], and their new pods come later.
+//! ([`zeabur_plan::reservation`]). It decides only where new pods go: what already runs on the node
+//! stays. Tolerations are written before the taint, so the new pods of a chosen service can start
+//! on the node.
 //!
-//! Opening the node to every service removes only that taint. The tolerations stay, since without
-//! the taint they do nothing and removing them would restart each service.
+//! Opening the node to every service removes only that taint, and reads only the node. The
+//! tolerations stay, since without the taint they do nothing and removing them would restart each
+//! service.
 //!
 //! The taints of other tools stay in both cases, so a node Zeabur did not reserve can still be
 //! limited.
 //!
-//! Everything is read and written as the person.
+//! A node for builds takes no service, and the settings of Zeabur Builder send every build to such
+//! nodes ([`builds`]). The node is written first, and the settings are cleared before the last of
+//! these nodes is opened, so a build never waits for a node that is not there.
 //!
-//! [pod-update]: https://kubernetes.io/docs/concepts/workloads/pods/#pod-update-and-replacement
+//! Everything is read and written as the person.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::slice;
 
 use axum::extract::State;
@@ -27,7 +29,7 @@ use serde_json::{Value, json};
 use utoipa::ToSchema;
 use zeabur_core::names::LABEL_PROJECT;
 use zeabur_core::problem::{Kind, Problem};
-use zeabur_graph::controller_of;
+use zeabur_graph::{controller_of, created_by_claim_template};
 use zeabur_kube::k8s_openapi::Resource;
 use zeabur_kube::k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use zeabur_kube::k8s_openapi::api::batch::v1::{CronJob, Job};
@@ -40,6 +42,7 @@ use zeabur_kube::{
 };
 use zeabur_model::WorkloadKind;
 use zeabur_model::kernel::tool::Tool;
+use zeabur_model::node_match::usable_on;
 use zeabur_model::tolerations::{goes_everywhere, restricts, tolerated};
 use zeabur_modules::{
     cloudnative_pg, dragonfly, mariadb_operator, moco, percona_mongodb, seaweedfs,
@@ -48,14 +51,14 @@ use zeabur_plan::Write;
 use zeabur_plan::edit::guarded_edit;
 use zeabur_plan::json::read_at;
 use zeabur_plan::reservation::{
-    adjusted, admitted, database_stops, keeps_running_pods, own_taint, reserves, taint_node,
-    with_reservation, with_tolerations,
+    Use, adjusted, admitted, builds_taint, change_node, database_stops, has_builds_label,
+    is_for_builds, keeps_running_pods, own_taint, reserves, taints_for, with_tolerations,
 };
 
-use super::WIDE_LIMIT;
-use super::maintenance::places::{Places, volumes_of};
-use super::maintenance::{find_node, typed};
-use super::node_services::{NodeWorkload, elsewhere};
+use super::maintenance::drain::claims;
+use super::maintenance::{bound_volumes, find_node};
+use super::node_services::NodeWorkload;
+use super::{WIDE_LIMIT, require_admin};
 use crate::error::{ApiError, Problems, list_of, list_read, read_problem};
 use crate::extract::{Json, Path};
 use crate::handlers::{AppState, Person};
@@ -64,10 +67,8 @@ use crate::projects::writes::preview::strategy;
 use crate::views::Taint;
 use crate::writes::{self, ClusterWrite, WriteTarget};
 
-/// The effect that keeps new pods off.
-const STAY: &str = "NoSchedule";
-/// The effect that also evicts the running ones.
-const LEAVE: &str = "NoExecute";
+pub mod builds;
+use builds::{BuildServers, Builder, Installed};
 
 /// The kinds a person can choose: the workloads of Kubernetes, and the databases of the operators
 /// whose pods take tolerations from a field of the database.
@@ -100,14 +101,13 @@ fn kinds() -> Vec<ResourceRef> {
 pub struct Reservation {
     /// `cluster/nodes/<node>/reservation`.
     pub id: String,
-    /// Only the services that are `allowed` may use the node.
-    pub reserved: bool,
-    /// The reservation also evicts running pods of the other services.
-    pub now: bool,
     /// The taints someone else set. A plan keeps them.
     pub others: Vec<Taint>,
     /// One of `others` keeps off the services that do not tolerate it, reserved or not.
     pub limited: bool,
+    /// The nodes for builds, when the node can become or stop being one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builds: Option<BuildServers>,
     /// The services of every project, those on the node first.
     pub services: Vec<ReservationService>,
 }
@@ -160,10 +160,9 @@ pub enum ReservationRequest {
     Chosen {
         /// The services.
         services: Vec<NodeWorkload>,
-        /// The replicas of the others leave at once; else they stay until they are replaced.
-        #[serde(default)]
-        now: bool,
     },
+    /// Only builds, and every build goes to such a node.
+    Builds,
 }
 
 /// What a plan writes, and what happens to the services.
@@ -173,32 +172,25 @@ pub struct ReservationPlan {
     /// The writes, in order; empty when the node already is as asked.
     pub writes: Vec<ClusterWrite>,
     /// The services whose replicas are replaced.
-    pub replaced: Vec<ReservationEffect>,
-    /// The services whose replicas on the node leave at once.
-    pub leaving: Vec<ReservationEffect>,
-    /// The pods on the node that go at once and that nothing starts again.
-    pub lost: Vec<NodeWorkload>,
+    pub replaced: Vec<ReplacedService>,
+    /// The services that lose the node with this change and have a volume only there. One in
+    /// `replaced` can't start again now, another after its next restart. `null` when the
+    /// PersistentVolumes were not read.
+    pub stranded: Option<Vec<NodeWorkload>>,
     /// The services not chosen that may still use the node, because of their own tolerations.
     pub still_allowed: Vec<NodeWorkload>,
-    /// The services that lose the node but whose running pods stay on it until they end, such as
-    /// those of a `CronJob`: Kubernetes takes no toleration from a running pod, and the new
-    /// template replaces none.
-    pub staying: Vec<NodeWorkload>,
-    /// The services that lose the node while a replica on it cannot start on another one: its
-    /// volume is only here, or no other node takes it now. The write can end that replica, and a
-    /// service without a replica on another node stops with it. In none of the lists above.
-    pub stuck: Vec<NodeWorkload>,
-    /// What runs on the node outside the projects and does not tolerate the taint: it leaves at
-    /// once with `now`, else it does not start here again.
+    /// What runs on the node outside the projects and does not tolerate the taint. It keeps
+    /// running, but does not start here again. Empty when the node was reserved already.
     pub system: Vec<NodeWorkload>,
-    /// Zeabur is one of `system`.
-    pub zeabur: bool,
+    /// Builds go to other nodes than before: the next build of each project after its builder was
+    /// idle starts without its cache.
+    pub builds_move: bool,
 }
 
-/// What happens to a service.
+/// A service whose replicas are replaced, because its settings change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ReservationEffect {
+pub struct ReplacedService {
     /// The service.
     pub workload: NodeWorkload,
     /// It stops for a short time.
@@ -219,26 +211,102 @@ struct Found {
     tolerations: Vec<Vec<Toleration>>,
 }
 
-/// The node, what runs on it, and the services of every project.
+/// The node with its taints.
 #[expect(
     clippy::disallowed_types,
     reason = "a plan writes the node as kube-apiserver answered it"
 )]
-struct Now {
+struct Tainted {
     node: DynamicObject,
     taints: Vec<NodeTaint>,
     own: NodeTaint,
+}
+
+impl Tainted {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plan writes the node as kube-apiserver answered it"
+    )]
+    async fn read(cluster: &dyn Cluster, name: &str) -> Result<Self, ApiError> {
+        let node = find_node(cluster, name).await?;
+        let taints = node.data.pointer("/spec/taints");
+        Ok(Self {
+            taints: taints
+                .and_then(|taints| Vec::deserialize(taints).ok())
+                .unwrap_or_default(),
+            own: own_taint(name, node.metadata.uid.as_deref().unwrap_or_default()),
+            node,
+        })
+    }
+}
+
+/// What runs on the node, and the services of every project.
+struct Now {
     services: BTreeMap<NodeWorkload, Found>,
-    /// The service each workload that is not one of its own belongs to: the database of an
-    /// operator's workload, the `CronJob` of a Job.
+    /// The service of a workload that is not one itself: the database of an operator's workload,
+    /// the `CronJob` of a Job with a pod on the node.
     parents: BTreeMap<NodeWorkload, NodeWorkload>,
+    /// The disks each service declares, whether it runs or not.
+    disks: Vec<Disks>,
     projects: BTreeSet<String>,
     pods: Vec<Pod>,
 }
 
+/// The disks a workload declares for its replicas.
+struct Disks {
+    /// The service the workload is or belongs to.
+    service: NodeWorkload,
+    /// The workload.
+    workload: String,
+    /// The claims its pod template names.
+    claims: Vec<String>,
+    /// A StatefulSet's claim templates.
+    templates: Vec<String>,
+    /// The numbers of its replicas.
+    ordinals: Range<u64>,
+}
+
+impl Disks {
+    fn of(service: NodeWorkload, workload: &mut ClusterWorkload) -> Option<Self> {
+        let claims = std::mem::take(&mut workload.claims);
+        let templates = std::mem::take(&mut workload.claim_templates);
+        let first = workload.first_ordinal;
+        (!claims.is_empty() || !templates.is_empty()).then(|| Self {
+            service,
+            workload: workload.name.clone(),
+            claims,
+            templates,
+            ordinals: first..first.saturating_add(workload.replicas.max(1)),
+        })
+    }
+
+    /// Whether a replica mounts `claim`. A StatefulSet keeps the claims of the replicas it no
+    /// longer has; a stopped one counts as one replica, since it starts with the first.
+    fn has(&self, claim: &str) -> bool {
+        let replica = || claim.rsplit_once('-')?.1.parse::<u64>().ok();
+        self.claims.iter().any(|name| name == claim)
+            || (replica().is_some_and(|ordinal| self.ordinals.contains(&ordinal))
+                && self
+                    .templates
+                    .iter()
+                    .any(|template| created_by_claim_template(claim, template, &self.workload)))
+    }
+}
+
+/// Whether the node `name` can use `volume` and no other of `nodes` can.
+fn only_on(volume: &PersistentVolume, name: &str, nodes: &[Node]) -> bool {
+    let bound = volume
+        .spec
+        .as_ref()
+        .and_then(|s| s.node_affinity.as_ref()?.required.as_ref());
+    bound.is_some()
+        && nodes
+            .iter()
+            .all(|node| usable_on(volume, node) == (node.metadata.name.as_deref() == Some(name)))
+}
+
 impl Now {
     async fn read(cluster: &dyn Cluster, name: &str) -> Result<Self, ApiError> {
-        let node = find_node(cluster, name).await?;
         let (namespaces, pods, workloads) = futures_util::join!(
             cluster.namespaces(),
             cluster.node_pods(name),
@@ -257,42 +325,105 @@ impl Now {
             })
             .filter_map(|n| n.metadata.name)
             .collect();
-        let (services, mut parents) = sorted(workloads?, &projects);
         let pods: Vec<Pod> = pods
             .into_iter()
             .filter(|p| runs(p) && !is_mirror(p))
             .collect();
+        let (services, mut parents, disks) = sorted(workloads?, &projects);
         parents.extend(cron_jobs(cluster, &pods, &services).await?);
-        let uid = node.metadata.uid.as_deref().unwrap_or_default();
         Ok(Self {
-            taints: taints_of(&node),
-            own: own_taint(name, uid),
-            node,
             services,
             parents,
+            disks,
             projects,
             pods,
         })
     }
 
-    /// The service `pod` runs for.
+    /// The services with a pod on the node.
+    fn here(&self) -> Result<BTreeSet<NodeWorkload>, ApiError> {
+        self.pods.iter().map(|pod| self.service_of(pod)).collect()
+    }
+
+    /// The service that `pod` runs for.
     fn service_of(&self, pod: &Pod) -> Result<NodeWorkload, ApiError> {
-        let pod = ClusterPod::of(pod).map_err(|e| e.into_problem("the node's pods"))?;
-        let workload = NodeWorkload::of(&pod);
+        let workload = workload_of(pod)?;
         Ok(self.parents.get(&workload).cloned().unwrap_or(workload))
+    }
+
+    /// Those of `services` with a volume that the node `name` can use and no other node can. `None`
+    /// when the person may not read the volumes.
+    async fn stranded(
+        &self,
+        cluster: &dyn Cluster,
+        services: &BTreeSet<&NodeWorkload>,
+        name: &str,
+    ) -> Result<Option<Vec<NodeWorkload>>, ApiError> {
+        let mut mounted: BTreeSet<(String, NodeWorkload)> = BTreeSet::new();
+        for pod in &self.pods {
+            let service = self.service_of(pod)?;
+            if services.contains(&service) {
+                mounted.extend(claims(pod).map(|claim| (claim.to_owned(), service.clone())));
+            }
+        }
+        let disks: Vec<&Disks> = self
+            .disks
+            .iter()
+            .filter(|disks| services.contains(&disks.service))
+            .collect();
+        if mounted.is_empty() && disks.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let (volumes, nodes) =
+            futures_util::join!(bound_volumes(cluster), cluster.list::<Node>(None));
+        let volumes = match volumes {
+            Ok(volumes) => volumes,
+            Err(error) if error.is_refused() => return Ok(None),
+            Err(error) => return Err(ApiError::from(error.into_problem("the PersistentVolumes"))),
+        };
+        let nodes = nodes
+            .map_err(|e| read_problem(e, "the cluster's nodes", list_read("", "nodes", None)))?;
+        let found: BTreeSet<&NodeWorkload> = volumes
+            .iter()
+            .filter(|(_, volume)| only_on(volume, name, &nodes))
+            .filter_map(|(claim, _)| claim.split_once('/'))
+            .flat_map(|(namespace, claim)| {
+                let mounted = mounted
+                    .iter()
+                    .filter(move |(name, _)| name == claim)
+                    .map(|(_, service)| service);
+                let declared = disks
+                    .iter()
+                    .filter(move |disks| disks.has(claim))
+                    .map(|disks| &disks.service);
+                mounted
+                    .chain(declared)
+                    .filter(move |service| service.namespace == namespace)
+            })
+            .collect();
+        Ok(Some(found.into_iter().cloned().collect()))
+    }
+
+    /// What runs on the node outside the projects and does not tolerate `taint`.
+    fn system(&self, taint: &NodeTaint) -> Result<Vec<NodeWorkload>, ApiError> {
+        let found: BTreeSet<NodeWorkload> = self
+            .pods
+            .iter()
+            .filter(|pod| {
+                let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
+                let tolerations = pod.spec.as_ref().and_then(|s| s.tolerations.as_deref());
+                !self.projects.contains(namespace)
+                    && !tolerated(tolerations.unwrap_or_default(), taint)
+            })
+            .map(workload_of)
+            .collect::<Result<_, _>>()?;
+        Ok(found.into_iter().collect())
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "a plan writes the node as kube-apiserver answered it"
-)]
-fn taints_of(node: &DynamicObject) -> Vec<NodeTaint> {
-    node.data
-        .pointer("/spec/taints")
-        .and_then(|taints| Vec::deserialize(taints).ok())
-        .unwrap_or_default()
+fn workload_of(pod: &Pod) -> Result<NodeWorkload, ApiError> {
+    let pod = ClusterPod::of(pod).map_err(|e| e.into_problem("the node's pods"))?;
+    Ok(NodeWorkload::of(&pod))
 }
 
 /// Whether the containers of `pod` have not all ended for good.
@@ -388,6 +519,7 @@ fn sorted(
 ) -> (
     BTreeMap<NodeWorkload, Found>,
     BTreeMap<NodeWorkload, NodeWorkload>,
+    Vec<Disks>,
 ) {
     let named = |kind: &str, workload: &ClusterWorkload, name: &str| NodeWorkload {
         namespace: workload.namespace.clone(),
@@ -400,7 +532,8 @@ fn sorted(
         .collect();
     let mut services = BTreeMap::new();
     let mut parents = BTreeMap::new();
-    for (resource, workload) in workloads {
+    let mut disks = Vec::new();
+    for (resource, mut workload) in workloads {
         if !projects.contains(&workload.namespace) {
             continue;
         }
@@ -408,10 +541,12 @@ fn sorted(
         if let Some((kind, name)) = &workload.owner {
             let owner = named(kind, &workload, name);
             if known.contains(&owner) {
+                disks.extend(Disks::of(owner.clone(), &mut workload));
                 parents.insert(this, owner);
                 continue;
             }
         }
+        disks.extend(Disks::of(this.clone(), &mut workload));
         let everywhere = !workload.tolerations.is_empty()
             && workload
                 .tolerations
@@ -433,7 +568,7 @@ fn sorted(
             },
         );
     }
-    (services, parents)
+    (services, parents, disks)
 }
 
 /// Who can use the node, and the services a person can choose for it.
@@ -450,19 +585,16 @@ pub(crate) async fn get(
     Person(cluster): Person,
     Path(name): Path<String>,
 ) -> Result<Json<Reservation>, ApiError> {
-    let now = Now::read(cluster.as_ref(), &name).await?;
-    let here: BTreeSet<NodeWorkload> = now
-        .pods
+    let cluster = cluster.as_ref();
+    let Tainted { taints, own, .. } = Tainted::read(cluster, &name).await?;
+    let (now, builder) = futures_util::join!(Now::read(cluster, &name), Builder::read(cluster));
+    let (now, builder) = (now?, builder?);
+    let here = now.here()?;
+    let kept = builder.installed == Installed::Elsewhere;
+    let reserved = taints_for(&taints, &own, Use::Chosen, kept);
+    let others: Vec<&NodeTaint> = reserved
         .iter()
-        .map(|pod| now.service_of(pod))
-        .collect::<Result<_, _>>()?;
-    let current = now.taints.iter().find(|t| reserves(t, &now.own));
-    let effect = current.map_or(STAY, |taint| &taint.effect);
-    let reserved = with_reservation(&now.taints, &now.own, Some(effect));
-    let others: Vec<&NodeTaint> = now
-        .taints
-        .iter()
-        .filter(|t| !reserves(t, &now.own) && !t.key.starts_with("node.kubernetes.io/"))
+        .filter(|t| !reserves(t, &own) && !t.key.starts_with("node.kubernetes.io/"))
         .collect();
     let mut services: Vec<ReservationService> = now
         .services
@@ -477,22 +609,23 @@ pub(crate) async fn get(
     services.sort_by_key(|service| !service.here);
     Ok(Json(Reservation {
         id: format!("cluster/nodes/{name}/reservation"),
-        reserved: current.is_some(),
-        now: current.is_some() && effect == LEAVE,
         limited: others.iter().any(|t| restricts(t)),
         others: others.into_iter().map(Taint::from).collect(),
+        builds: builder.offered(is_for_builds(&taints)),
         services,
     }))
 }
 
-/// Refuses a node that has another `dedicated` taint with `effect`: a node has one taint of a key
-/// and effect, and this one is not Zeabur's to replace.
-fn check_free(now: &Now, effect: &str) -> Result<(), ApiError> {
-    let clash = now
-        .taints
+/// Refuses a node that has another taint with the key and effect of `wanted`: a node has one of a
+/// key and effect, and this one is not Zeabur's to replace.
+fn check_free(taints: &[NodeTaint], wanted: &NodeTaint) -> Result<(), ApiError> {
+    let clash = taints
         .iter()
-        .find(|t| t.key == now.own.key && t.effect == effect && !reserves(t, &now.own));
-    let Some(NodeTaint { key, value, .. }) = clash else {
+        .find(|t| t.key == wanted.key && t.effect == wanted.effect && !reserves(t, wanted));
+    let Some(NodeTaint {
+        key, value, effect, ..
+    }) = clash
+    else {
         return Ok(());
     };
     let value = value.as_deref().unwrap_or_default();
@@ -505,8 +638,8 @@ fn check_free(now: &Now, effect: &str) -> Result<(), ApiError> {
     )))
 }
 
-/// Works out the writes that reserve the node for the chosen services or open it to all, and what
-/// they do to the services; writes nothing.
+/// Works out the writes that keep the node for the chosen services or for builds, or open it to
+/// all, and which services they restart; writes nothing.
 #[utoipa::path(post, path = "/api/v1/cluster/nodes/{node}/reservation/plan", tag = "cluster",
     operation_id = "planNodeReservation", request_body = ReservationRequest,
     params(("node" = String, Path, description = "The node's name")),
@@ -515,81 +648,138 @@ fn check_free(now: &Now, effect: &str) -> Result<(), ApiError> {
               Problems<403>,
               Problems<404>))]
 pub(crate) async fn plan(
+    State(state): State<AppState>,
     Person(cluster): Person,
     Path(name): Path<String>,
     Json(request): Json<ReservationRequest>,
 ) -> Result<Json<ReservationPlan>, ApiError> {
-    let cluster = cluster.as_ref();
-    let now = Now::read(cluster, &name).await?;
-    let (services, evict) = match request {
-        ReservationRequest::All => {
-            let taints = with_reservation(&now.taints, &now.own, None);
-            return Ok(Json(ReservationPlan {
-                writes: node_write(&name, &now.node, &taints).into_iter().collect(),
-                replaced: Vec::new(),
-                leaving: Vec::new(),
-                lost: Vec::new(),
-                still_allowed: Vec::new(),
-                staying: Vec::new(),
-                stuck: Vec::new(),
-                system: Vec::new(),
-                zeabur: false,
-            }));
-        }
-        ReservationRequest::Chosen { services, now } => (services, now),
-    };
-    let chosen: BTreeSet<NodeWorkload> = services.into_iter().collect();
-    let effect = if evict { LEAVE } else { STAY };
-    check_free(&now, effect)?;
-    let taints = with_reservation(&now.taints, &now.own, Some(effect));
-    let changes = changes(&now, &chosen, &taints)?;
+    let mut plan = planned(&state, cluster.as_ref(), &name, request).await?;
+    writes::review(cluster.as_ref(), &mut plan.writes).await?;
+    Ok(Json(plan))
+}
 
-    let edited = edit(cluster, changes.edits).await?;
-    let restarted: BTreeSet<&NodeWorkload> = edited
-        .iter()
-        .filter(|(.., stops)| stops.is_some())
-        .map(|(workload, ..)| workload)
-        .collect();
-    let taint = NodeTaint {
-        effect: effect.to_owned(),
-        ..now.own.clone()
-    };
-    let keeps = |service: &NodeWorkload, pod: &Pod| {
-        chosen.contains(service)
-            || changes.still_allowed.contains(service)
-            || evict && !restarted.contains(service) && pod_tolerates(pod, &taint)
-    };
-    let stuck = stuck(cluster, &now, keeps).await?;
-    let mut edits = Vec::new();
-    let mut replaced = Vec::new();
-    for (workload, write, stops) in edited {
-        edits.extend(write);
-        if !stuck.contains(&workload) {
-            replaced.extend(stops.map(|stops| ReservationEffect { workload, stops }));
+async fn planned(
+    state: &AppState,
+    cluster: &dyn Cluster,
+    name: &str,
+    request: ReservationRequest,
+) -> Result<ReservationPlan, ApiError> {
+    let tainted = Tainted::read(cluster, name).await?;
+    let services = match request {
+        ReservationRequest::Builds => {
+            return plan_builds(state, cluster, name, &tainted).await;
         }
+        ReservationRequest::All => None,
+        ReservationRequest::Chosen { services } => Some(services),
+    };
+    let builder = Builder::read(cluster).await?;
+    let kept = builder.installed == Installed::Elsewhere;
+    let for_builds = kept && has_builds_label(tainted.node.metadata.labels.as_ref());
+    let builds_anywhere = if builder.waits_without(name) {
+        builds::settings_write(state, cluster, None).await?
+    } else {
+        None
+    };
+    let builds_move = builds_anywhere.is_some();
+    let mut writes: Vec<ClusterWrite> = builds_anywhere.into_iter().collect();
+    let Some(services) = services else {
+        let taints = taints_for(&tainted.taints, &tainted.own, Use::All, kept);
+        writes.extend(node_write(name, &tainted.node, &taints, for_builds));
+        return Ok(ReservationPlan {
+            writes,
+            replaced: Vec::new(),
+            stranded: Some(Vec::new()),
+            still_allowed: Vec::new(),
+            system: Vec::new(),
+            builds_move,
+        });
+    };
+    check_free(&tainted.taints, &tainted.own)?;
+    let now = Now::read(cluster, name).await?;
+    let chosen: BTreeSet<NodeWorkload> = services.into_iter().collect();
+    let taints = taints_for(&tainted.taints, &tainted.own, Use::Chosen, kept);
+    let changes = changes(&now.services, &chosen, &tainted.own, &taints)?;
+    let mut replaced: Vec<ReplacedService> = Vec::new();
+    let mut edited: BTreeSet<NodeWorkload> = BTreeSet::new();
+    for (workload, write, stops) in edit(cluster, changes.edits).await? {
+        edited.extend(write.is_some().then(|| workload.clone()));
+        writes.extend(write);
+        replaced.extend(stops.map(|stops| ReplacedService { workload, stops }));
     }
-    let told: BTreeSet<&NodeWorkload> = chosen
-        .iter()
-        .chain(&changes.still_allowed)
-        .chain(&stuck)
-        .chain(replaced.iter().map(|effect| &effect.workload))
+    writes.extend(node_write(name, &tainted.node, &taints, for_builds));
+    let was_reserved = tainted.taints.iter().any(|t| reserves(t, &tainted.own));
+    let left_out: BTreeSet<&NodeWorkload> = if was_reserved {
+        edited.iter().collect()
+    } else {
+        now.services.keys().collect()
+    };
+    let left_out = left_out
+        .into_iter()
+        .filter(|service| !chosen.contains(service) && !changes.still_allowed.contains(service))
         .collect();
-    let mut on_node = On::the_node(cluster, &name, &now, &chosen, &told, effect).await?;
-    on_node.leaving.retain(|e| !stuck.contains(&e.workload));
-    let mut writes = on_node.pods;
-    writes.extend(edits);
-    writes.extend(node_write(&name, &now.node, &taints));
-    Ok(Json(ReservationPlan {
+    Ok(ReservationPlan {
         writes,
+        stranded: now.stranded(cluster, &left_out, name).await?,
         replaced,
-        leaving: on_node.leaving,
-        lost: on_node.lost,
         still_allowed: changes.still_allowed,
-        staying: on_node.staying,
-        stuck: stuck.into_iter().collect(),
-        system: on_node.system,
-        zeabur: on_node.zeabur,
-    }))
+        system: if was_reserved {
+            Vec::new()
+        } else {
+            now.system(&tainted.own)?
+        },
+        builds_move,
+    })
+}
+
+/// The plan that keeps the node for builds and sends every build to such nodes. The tolerations of
+/// the services it was reserved for stay: without that taint they do nothing.
+async fn plan_builds(
+    state: &AppState,
+    cluster: &dyn Cluster,
+    name: &str,
+    tainted: &Tainted,
+) -> Result<ReservationPlan, ApiError> {
+    require_admin(cluster, "a node for builds", "it changes Zeabur Builder.").await?;
+    let builder = Builder::read(cluster).await?;
+    let refusal = if builder.installed != Installed::Here {
+        Some("Install Zeabur Builder under Cluster components first, then keep a node for builds.")
+    } else if builder.nodes < 2 {
+        Some("This is the only node, and services need one. Add another node first.")
+    } else {
+        None
+    };
+    if let Some(detail) = refusal {
+        return Err(ApiError::from(Problem::new(Kind::BadRequest, detail)));
+    }
+    builds::check_labels(cluster, tainted.node.metadata.labels.as_ref()).await?;
+    let own = builds_taint();
+    check_free(&tainted.taints, &own)?;
+    let taints = taints_for(&tainted.taints, &tainted.own, Use::Builds, false);
+    let now = Now::read(cluster, name).await?;
+    let may = |found: &Found, taints: &[NodeTaint]| admitted(&found.tolerations, taints);
+    let left_out = (now.services.iter())
+        .filter(|(_, found)| may(found, &tainted.taints) && !may(found, &taints))
+        .map(|(workload, _)| workload)
+        .collect();
+    let settings = builds::settings_write(state, cluster, Some(&taints)).await?;
+    Ok(ReservationPlan {
+        builds_move: settings.is_some(),
+        writes: node_write(name, &tainted.node, &taints, true)
+            .into_iter()
+            .chain(settings)
+            .collect(),
+        replaced: Vec::new(),
+        stranded: now.stranded(cluster, &left_out, name).await?,
+        still_allowed: (now.services.iter())
+            .filter(|(_, found)| may(found, &taints))
+            .map(|(workload, _)| workload.clone())
+            .collect(),
+        system: if is_for_builds(&tainted.taints) {
+            Vec::new()
+        } else {
+            now.system(&own)?
+        },
+    })
 }
 
 /// A service whose tolerations change: without those made for `drop`, and with what `add` needs.
@@ -607,23 +797,24 @@ struct Changes {
 
 /// Which services change, from what was read of them.
 fn changes(
-    now: &Now,
+    services: &BTreeMap<NodeWorkload, Found>,
     chosen: &BTreeSet<NodeWorkload>,
+    own: &NodeTaint,
     taints: &[NodeTaint],
 ) -> Result<Changes, ApiError> {
-    if let Some(unknown) = chosen.iter().find(|w| !now.services.contains_key(w)) {
+    if let Some(unknown) = chosen.iter().find(|w| !services.contains_key(w)) {
         return Err(refused(unknown, "is not a service of a project"));
     }
     let mut out = Changes {
         edits: Vec::new(),
         still_allowed: Vec::new(),
     };
-    for (workload, found) in &now.services {
+    for (workload, found) in services {
         let chosen = chosen.contains(workload);
         let drop = if chosen {
             &[][..]
         } else {
-            slice::from_ref(&now.own)
+            slice::from_ref(own)
         };
         let add = if chosen { taints } else { &[] };
         let after: Vec<Vec<Toleration>> = found
@@ -697,8 +888,6 @@ async fn edit(cluster: &dyn Cluster, edits: Vec<Edit>) -> Result<Vec<Edited>, Ap
                 ClusterWrite::new(
                     WriteTarget::of(&edit.resource, namespace, name),
                     Write::patch(read.metadata.uid.as_deref(), operations),
-                    Some(&object),
-                    Some(&after),
                 )
             });
             let stops = if write.is_some() {
@@ -732,202 +921,44 @@ fn stops_when_replaced(kind: &str, object: &Value) -> Result<Option<bool>, ApiEr
     Ok(replaces.then_some(stops))
 }
 
-/// The services of projects with a pod on the node that cannot start on another one, but for those
-/// `keeps` leaves on the node. A DaemonSet runs a pod for each node, so none of its pods moves.
-async fn stuck(
-    cluster: &dyn Cluster,
-    now: &Now,
-    keeps: impl Fn(&NodeWorkload, &Pod) -> bool,
-) -> Result<BTreeSet<NodeWorkload>, ApiError> {
-    let mut leaving = Vec::new();
-    for pod in &now.pods {
-        let service = now.service_of(pod)?;
-        let moves = !matches!(service.kind.as_str(), "Pod" | "DaemonSet");
-        if moves && now.projects.contains(&service.namespace) && !keeps(&service, pod) {
-            leaving.push((service, pod.clone()));
-        }
-    }
-    if leaving.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let (services, pods): (Vec<_>, Vec<_>) = leaving.into_iter().unzip();
-    let (nodes, volumes) =
-        futures_util::join!(cluster.list::<Node>(None), volumes_of(cluster, &pods));
-    let nodes = nodes.map_err(|e| read_problem(e, "the cluster's nodes", list_of::<Node>(None)))?;
-    let volumes = volumes.map_err(|e| {
-        let read = list_of::<PersistentVolume>(None);
-        read_problem(e, "the PersistentVolumes", read)
-    })?;
-    let places = Places::of(&typed(now.node.clone())?, Some(nodes), Some(volumes));
-    Ok(services
-        .into_iter()
-        .zip(&pods)
-        .filter(|(_, pod)| places.stuck(pod).is_some())
-        .map(|(service, _)| service)
-        .collect())
-}
-
-fn pod_tolerates(pod: &Pod, taint: &NodeTaint) -> bool {
-    let tolerations = pod.spec.as_ref().and_then(|s| s.tolerations.as_deref());
-    tolerated(tolerations.unwrap_or_default(), taint)
-}
-
-/// What the taint does to the pods on the node.
-struct On {
-    /// The tolerations the running pods of the chosen services get before the taint.
-    pods: Vec<ClusterWrite>,
-    leaving: Vec<ReservationEffect>,
-    lost: Vec<NodeWorkload>,
-    staying: Vec<NodeWorkload>,
-    system: Vec<NodeWorkload>,
-    zeabur: bool,
-}
-
-impl On {
-    /// `told` are the services the plan says something else about.
-    async fn the_node(
-        cluster: &dyn Cluster,
-        name: &str,
-        now: &Now,
-        chosen: &BTreeSet<NodeWorkload>,
-        told: &BTreeSet<&NodeWorkload>,
-        effect: &str,
-    ) -> Result<Self, ApiError> {
-        let evicts = effect == LEAVE;
-        let target = &NodeTaint {
-            effect: effect.to_owned(),
-            ..now.own.clone()
-        };
-        let mut pods = Vec::new();
-        let mut leaving = BTreeSet::new();
-        let mut lost = Vec::new();
-        let mut staying = BTreeSet::new();
-        let mut system = BTreeSet::new();
-        let mut zeabur = false;
-        for pod in &now.pods {
-            let stays = pod_tolerates(pod, target);
-            let service = now.service_of(pod)?;
-            if stays {
-                let ours = now.projects.contains(&service.namespace);
-                if evicts && ours && !told.contains(&service) {
-                    staying.insert(service);
-                }
-                continue;
-            }
-            if !now.projects.contains(&service.namespace) {
-                system.insert(service);
-                zeabur |= is_zeabur(pod);
-            } else if evicts && chosen.contains(&service) {
-                pods.push(tolerating(pod, target));
-            } else if evicts && service.kind == "Pod" {
-                lost.push(service);
-            } else if evicts {
-                leaving.insert(service);
-            }
-        }
-        let others = if leaving.is_empty() {
-            BTreeMap::new()
-        } else {
-            let read = cluster
-                .cluster_pods(WIDE_LIMIT)
-                .await
-                .map_err(|e| read_problem(e, "the pods of the cluster", list_of::<Pod>(None)))?;
-            elsewhere(name, &read.pods)
-                .into_iter()
-                .map(|(workload, ready)| {
-                    let service = now.parents.get(&workload).cloned().unwrap_or(workload);
-                    (service, ready)
-                })
-                .collect()
-        };
-        Ok(Self {
-            pods,
-            leaving: leaving
-                .into_iter()
-                .map(|workload| ReservationEffect {
-                    stops: !others.contains_key(&workload),
-                    workload,
-                })
-                .collect(),
-            lost,
-            staying: staying.into_iter().collect(),
-            system: system.into_iter().collect(),
-            zeabur,
-        })
-    }
-}
-
-/// Whether the pod runs Zeabur itself, by the name its chart gives (`deploy/chart/zeabur`).
-fn is_zeabur(pod: &Pod) -> bool {
-    let labels = pod.metadata.labels.as_ref();
-    labels.is_some_and(|l| {
-        l.get("app.kubernetes.io/name")
-            .is_some_and(|n| n == "zeabur")
-    })
-}
-
-/// The write that puts the toleration of `taint` first in those of the running pod `pod`.
-#[expect(
-    clippy::disallowed_types,
-    reason = "JSON Patch operations are raw JSON"
-)]
-fn tolerating(pod: &Pod, taint: &NodeTaint) -> ClusterWrite {
-    let toleration = zeabur_model::tolerations::toleration_of(taint);
-    let has = pod.spec.as_ref().is_some_and(|s| s.tolerations.is_some());
-    let add = if has {
-        json!({"op": "add", "path": "/spec/tolerations/0", "value": toleration})
-    } else {
-        json!({"op": "add", "path": "/spec/tolerations", "value": [toleration]})
-    };
-    let operations: Vec<Value> = vec![add];
-    let before = json!(pod);
-    let after = zeabur_plan::json::apply_patch(&before, &operations).ok();
-    let meta = &pod.metadata;
-    ClusterWrite::new(
-        WriteTarget::of(
-            &ResourceRef::of::<Pod>(),
-            meta.namespace.as_deref().unwrap_or_default(),
-            meta.name.as_deref().unwrap_or_default(),
-        ),
-        Write::patch(meta.uid.as_deref(), operations),
-        Some(&before),
-        after.as_ref(),
-    )
-}
-
-/// The write that gives the node `taints`; `None` when it has them.
+/// The write that gives the node `taints`, and the label of a node for builds or not; `None` when
+/// it is so already.
 #[expect(
     clippy::disallowed_types,
     reason = "a plan write carries the raw object of any kind"
 )]
-fn node_write(name: &str, node: &DynamicObject, taints: &[NodeTaint]) -> Option<ClusterWrite> {
-    let before: Value = json!(node);
-    let operations = taint_node(&before, taints)?;
-    let after = zeabur_plan::json::apply_patch(&before, &operations).ok();
+fn node_write(
+    name: &str,
+    node: &DynamicObject,
+    taints: &[NodeTaint],
+    for_builds: bool,
+) -> Option<ClusterWrite> {
+    let operations = change_node(&json!(node), taints, for_builds)?;
     Some(ClusterWrite::new(
         super::maintenance::node_target(name),
         Write::patch(node.metadata.uid.as_deref(), operations),
-        Some(&before),
-        after.as_ref(),
     ))
 }
 
 /// Why `write` is not one a reservation of the node `name` makes.
 fn out_of_scope(name: &str, write: &ClusterWrite) -> Option<&'static str> {
     let target = &write.target;
+    if builds::is_settings(write) {
+        return None;
+    }
     if !matches!(write.write, Write::Patch { .. }) {
         return Some("a reservation only patches");
     }
     let made = (target.is("", "nodes") && target.name == name)
-        || target.is("", "pods")
         || kinds()
             .iter()
             .any(|kind| target.is(&kind.group, &kind.resource));
-    (!made).then_some("a reservation writes the node, its pods and services")
+    (!made).then_some("a reservation writes the node and services")
 }
 
-/// Sends the writes of a plan in order. When one fails, the ones before it stay: the tolerations
-/// come first, and without the taint they change nothing about where pods run.
+/// Sends the writes of a plan in order. When one fails, the ones before it stay: tolerations come
+/// before the taint and change nothing without it, and builds are sent only to a node that is
+/// ready for them.
 #[utoipa::path(post, path = "/api/v1/cluster/nodes/{node}/reservation/apply", tag = "cluster",
     operation_id = "applyNodeReservation", request_body = ReservationApply,
     params(("node" = String, Path, description = "The node's name")),
@@ -942,6 +973,14 @@ pub(crate) async fn apply(
     Json(apply): Json<ReservationApply>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     writes::in_scope(&apply.writes, |w| out_of_scope(&name, w))?;
+    if apply.writes.iter().any(builds::is_settings) {
+        require_admin(
+            cluster.as_ref(),
+            "a node for builds",
+            "it changes Zeabur Builder.",
+        )
+        .await?;
+    }
     writes::apply(&state, &cluster, apply.writes).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

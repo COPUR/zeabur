@@ -13,14 +13,16 @@ use zeabur_model::http_route::{ConditionStatus, HttpRoute};
 use zeabur_model::kernel::isolation::{PROJECT_POLICY, StoreFence};
 use zeabur_model::kernel::names::GatewayRef;
 use zeabur_model::{
-    Citation, Fix, Gap, GapRule, HttpRouteExt, Message, ObjectReference, ParentKey,
+    Citation, DiagnosisKind, Fix, Gap, GapRule, HttpRouteExt, Message, ObjectReference, ParentKey,
     PodSecurityLevel, Project, Severity, accepted,
 };
+
+use crate::has_problems;
 
 /// What a rule may look at.
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
-    /// The project, as projected.
+    /// The project, as projected, each service with its diagnoses.
     pub project: &'a Project,
     /// The namespace's objects as read: what a route names may belong to no service, so it is
     /// not in the projection.
@@ -118,7 +120,8 @@ fn cite(title: &str, url: &str) -> Citation {
 ///   entries for a Gateway `spec.parentRefs` names now count
 ///   ([`HttpRouteExt::gateway_parent_statuses`]). A condition whose `observedGeneration` is not
 ///   `metadata.generation` is "out of date with respect to the current state of the instance"
-///   [k8s-condition], and is no refusal.
+///   [k8s-condition], and is no refusal. A route that every Gateway refused is a finding only when
+///   no service has it as a problem ([`DiagnosisKind::RouteNotAccepted`]).
 /// - **No parent.** A route with no `parentRefs` attaches to nothing
 ///   (`gap.danglingRoute.noParent`).
 ///
@@ -177,6 +180,7 @@ impl Rule for DanglingRoute {
                     .or_else(|| self.no_port(ingress, &input.snapshot.services))
             })
             .collect();
+        let told = refused_routes_of_services(input.project);
         for route in input.http_routes {
             let name = route.route_name();
             gaps.extend(self.no_service("HTTPRoute", name, route.local_service_refs(), services));
@@ -187,11 +191,23 @@ impl Rule for DanglingRoute {
                 .unwrap_or(&input.project.namespace);
             gaps.extend(
                 self.no_gateway(route, namespace, input.cluster.gateways.as_deref())
-                    .or_else(|| self.not_accepted(route)),
+                    .or_else(|| self.not_accepted(route, &told)),
             );
         }
         gaps
     }
+}
+
+/// The names of the refused `HTTPRoutes` that a service has as a problem.
+fn refused_routes_of_services(project: &Project) -> BTreeSet<&str> {
+    let services = project.services.iter();
+    services
+        .filter(|service| has_problems(service))
+        .flat_map(|service| &service.diagnoses)
+        .filter(|diagnosis| diagnosis.kind == DiagnosisKind::RouteNotAccepted)
+        .flat_map(|diagnosis| &diagnosis.evidence)
+        .map(|evidence| evidence.object.name.as_str())
+        .collect()
 }
 
 fn edit_route(kind: &str, route: &str) -> Fix {
@@ -364,8 +380,8 @@ impl DanglingRoute {
     }
 
     /// The finding when the route names no parent at all, or names a Gateway parent and none
-    /// lists it, or every one that does refused it.
-    fn not_accepted(self, route: &HttpRoute) -> Option<Gap> {
+    /// lists it, or every one that does refused it. A refusal that a service is `told` is not one.
+    fn not_accepted(self, route: &HttpRoute, told: &BTreeSet<&str>) -> Option<Gap> {
         let parents: Vec<_> = if route
             .spec
             .parent_refs
@@ -390,7 +406,9 @@ impl DanglingRoute {
             .filter_map(|p| accepted(route, p).filter(|c| c.status == ConditionStatus::False))
             .map(|c| c.reason.as_deref().unwrap_or_default())
             .collect();
-        if !parents.is_empty() && refused.len() < parents.len() {
+        if !parents.is_empty()
+            && (refused.len() < parents.len() || told.contains(route.route_name()))
+        {
             return None;
         }
         let mut message =
@@ -475,6 +493,8 @@ pub struct NamespaceFact {
 /// Presence alone cannot prove that the network plugin enforces a policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectPolicy {
+    /// The policies could not be read.
+    Unknown,
     /// The network plugin ignores policies even if one exists.
     Unenforced,
     /// No policy named [`PROJECT_POLICY`] was found.
@@ -532,6 +552,37 @@ pub fn policies_not_enforced(namespace: &str) -> Gap {
     }
 }
 
+/// One suggestion for all projects that lack the controller's role.
+#[must_use]
+pub fn builds_permission(role: &str, projects: &BTreeSet<&str>, everywhere: bool) -> Option<Gap> {
+    if projects.is_empty() {
+        return None;
+    }
+    let (severity, message) = if everywhere {
+        (Severity::Advice, Message::new("gap.buildsEverywhere"))
+    } else {
+        let names = projects
+            .iter()
+            .take(10)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            Severity::Warning,
+            Message::new("gap.buildsPermission").with("projects", names),
+        )
+    };
+    Some(Gap {
+        rule: GapRule::BuildsPermission,
+        severity,
+        subject: ObjectReference::object("ClusterRole", role),
+        service: None,
+        message: message.with("count", projects.len().to_string()),
+        fix: Fix::AllowBuilds,
+        citations: Vec::new(),
+    })
+}
+
 fn store_gap(
     OpenStore {
         fence,
@@ -562,6 +613,52 @@ fn store_gap(
     }
 }
 
+/// A setting that can use another server.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerSetting {
+    /// Catalog component.
+    pub component: &'static str,
+    /// Input in the component's release.
+    pub input: &'static str,
+    /// The finding on the cluster page.
+    pub rule: GapRule,
+    /// Values for two and three or more servers.
+    pub targets: [i64; 2],
+}
+
+/// One copy per eligible server, up to the rule's limit.
+pub const SERVER_SETTINGS: [ServerSetting; 2] = [
+    ServerSetting {
+        component: "longhorn",
+        input: "defaultReplicaCount",
+        rule: GapRule::LonghornCopies,
+        targets: [2, 3],
+    },
+    ServerSetting {
+        component: "traefik",
+        input: "replicas",
+        rule: GapRule::TraefikReplicas,
+        targets: [2, 2],
+    },
+];
+
+impl ServerSetting {
+    /// The increase, if any, for this many eligible servers.
+    #[must_use]
+    pub const fn target(self, current: i64, servers: usize) -> Option<i64> {
+        let [two, more] = self.targets;
+        let value = match servers {
+            0 | 1 => return None,
+            2 => two,
+            _ => more,
+        };
+        if current >= value {
+            return None;
+        }
+        Some(value)
+    }
+}
+
 /// What the cluster itself is missing, apart from any project:
 ///
 /// - An IngressClass served by a retired controller. Its fix is to install a maintained controller
@@ -578,6 +675,7 @@ pub fn cluster_gaps(
     classes: &[IngressClassFact],
     namespaces: &[NamespaceFact],
     open_stores: &[OpenStore],
+    settings: &[(ServerSetting, i64, usize)],
 ) -> Vec<Gap> {
     let mut gaps: Vec<Gap> = classes
         .iter()
@@ -625,12 +723,65 @@ pub fn cluster_gaps(
     }
     gaps.extend(open_stores.iter().map(store_gap));
     gaps.sort_by(|a, b| a.subject.cmp(&b.subject));
+    for &(setting, current, servers) in settings {
+        if let Some(value) = setting.target(current, servers) {
+            gaps.push(Gap {
+                rule: setting.rule,
+                severity: Severity::Advice,
+                subject: ObjectReference::object("Component", setting.component),
+                service: None,
+                message: Message::new(&format!("gap.{}", setting.rule))
+                    .with("current", current.to_string())
+                    .with("servers", servers.to_string()),
+                fix: Fix::ReviewSetting {
+                    component: setting.component.to_owned(),
+                    input: setting.input.to_owned(),
+                    value,
+                },
+                citations: Vec::new(),
+            });
+        }
+    }
     gaps
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_report_all_missing_projects_but_name_only_the_first_ten() {
+        let projects = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"].into();
+        let gap = builds_permission("ci", &projects, false).unwrap();
+        assert_eq!(
+            gap.message.params["projects"],
+            "a, b, c, d, e, f, g, h, i, j"
+        );
+        assert_eq!(gap.message.params["count"], "11");
+        assert!(builds_permission("ci", &BTreeSet::new(), true).is_none());
+    }
+
+    #[test]
+    fn more_servers_can_take_more_copies() {
+        let [storage, proxy] = SERVER_SETTINGS;
+        for setting in SERVER_SETTINGS {
+            assert_eq!(setting.target(1, 1), None);
+            assert_eq!(setting.target(1, 2), Some(2));
+            assert_eq!(setting.target(3, 2), None);
+        }
+        assert_eq!(storage.target(2, 3), Some(3));
+        assert_eq!(storage.target(3, 4), None);
+        assert_eq!(proxy.target(2, 3), None);
+        let gaps = cluster_gaps(&[], &[], &[], &[(proxy, 1, 4)]);
+        assert!(matches!(
+            gaps.as_slice(),
+            [Gap {
+                severity: Severity::Advice,
+                fix: Fix::ReviewSetting { value: 2, .. },
+                ..
+            }]
+        ));
+    }
 
     #[test]
     fn a_retired_controllers_class_is_a_cluster_gap_with_an_install_fix() {
@@ -644,7 +795,7 @@ mod tests {
                 controller: "traefik.io/ingress-controller".to_owned(),
             },
         ];
-        let gaps = cluster_gaps(&classes, &[], &[]);
+        let gaps = cluster_gaps(&classes, &[], &[], &[]);
         assert_eq!(gaps.len(), 1);
         assert_eq!(
             gaps[0].subject,
@@ -679,10 +830,10 @@ mod tests {
             namespace("scratch", false, false, false),
         ];
         // No namespace names the platform: nothing to let in, so no gap.
-        assert_eq!(cluster_gaps(&[], &namespaces, &[]), Vec::<Gap>::new());
+        assert_eq!(cluster_gaps(&[], &namespaces, &[], &[]), Vec::<Gap>::new());
         let mut labelled = namespaces.to_vec();
         labelled.push(namespace("traefik", false, true, false));
-        let gaps = cluster_gaps(&[], &labelled, &[]);
+        let gaps = cluster_gaps(&[], &labelled, &[], &[]);
         let subjects: Vec<&ObjectReference> = gaps.iter().map(|g| &g.subject).collect();
         assert_eq!(subjects, [&ObjectReference::object("Namespace", "shop")]);
         assert_eq!(gaps[0].fix, Fix::LimitConnections);

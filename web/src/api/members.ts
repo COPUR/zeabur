@@ -10,6 +10,11 @@ export const accountQuery = queryOptions({
   queryFn: async ({ signal }) => await zeabur.getAccount({ signal }),
 })
 
+export const clusterAdminQuery = queryOptions({
+  queryKey: ["account", "cluster-admin"],
+  queryFn: async ({ signal }) => await zeabur.getClusterAdmin({ signal }),
+})
+
 export const membersQuery = queryOptions({
   queryKey: ["members"],
   queryFn: async ({ signal }) => await zeabur.listMembers({ signal }),
@@ -22,6 +27,13 @@ export const tokenRightsQuery = (name: string) =>
     queryKey: ["members", "token-rights", name],
     queryFn: async ({ signal }) => await zeabur.getTokenRights(name, { signal }),
   })
+
+/** The apps members can sign in to, for cluster administrators. Under `members`, so a change of one
+ * reads it again. */
+export const connectedAppsQuery = queryOptions({
+  queryKey: ["members", "apps"],
+  queryFn: async ({ signal }) => await zeabur.listConnectedApps({ signal }),
+})
 
 export function refreshMembers() {
   void queryClient.invalidateQueries({ queryKey: ["members"] })

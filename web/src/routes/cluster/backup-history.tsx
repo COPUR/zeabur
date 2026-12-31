@@ -16,7 +16,8 @@ import { formatDate, formatDayTime, capitalized } from "@/lib/format"
 import { useQuantityFormat } from "@/lib/quantity"
 import { reasonOf, unreadError } from "@/lib/status"
 import { historyOf, type HistoryEntry } from "@/model/cluster-backup-page"
-import { backupDownloadUrl, outcomeHealth } from "@/model/cluster-backups"
+import { outcomeHealth } from "@/model/backup-state"
+import { backupDownloadUrl, scopeWords } from "@/model/cluster-backups"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Container } from "@zeabur-oss/design-system/components/container"
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@zeabur-oss/design-system/components/menu"
@@ -27,26 +28,21 @@ type Restore = Schemas.VeleroRestore
 
 const SHOWN = 4
 
-function useScope() {
-  const t = useT()
-  return (namespaces: string[]) =>
-    namespaces.length === 0 || namespaces.includes("*")
-      ? t("clusterBackups.history.allProjects")
-      : t("common.list", namespaces)
-}
-
 /** What went wrong, in everyday words. */
 function failureWords(t: Translate, backup: Backup): string | undefined {
   if (backup.failure) return t(`clusterBackups.failure.${backup.failure}`)
-  return backup.error ? t("clusterBackups.history.unreadable") : undefined
+  if (backup.error) return t("clusterBackups.history.unreadable")
+  return backup.outcome === "failed" ? t("clusterBackups.cause.failedRun") : undefined
 }
 
 function useBackupWords() {
   const t = useT()
-  const scope = useScope()
   return (backup: Backup): string => {
     if (backup.outcome === "succeeded")
-      return t("clusterBackups.history.backedUp", scope(backup.namespaces))
+      return t(
+        "clusterBackups.history.backedUp",
+        scopeWords(t, backup, t("clusterBackups.history.allProjects")),
+      )
     if (backup.outcome === "running") return t("clusterBackups.cause.running")
     if (backup.outcome === "partiallyFailed") return t("clusterBackups.history.partial")
     return failureWords(t, backup) ?? t("clusterBackups.history.unknown")
@@ -116,10 +112,32 @@ export function History({
           )}
         </Container>
       )}
+      <Unlisted backups={data.unread} />
       {all ? <Older entries={entries} total={data.totalBackups ?? 0} /> : null}
       {opened ? <Details entry={opened} onClose={() => setOpened(undefined)} /> : null}
     </section>
   )
+}
+
+/** The backups in the bucket that the list can't hold, as Velero can't read them. */
+function Unlisted({ backups }: { backups: Schemas.UnreadBackup[] }) {
+  const t = useT()
+  const groups = [backups.filter((b) => b.otherKey), backups.filter((b) => !b.otherKey)]
+  return groups.map((group) => {
+    // Velero's names end in the time.
+    const newest = group.toSorted((a, b) => (a.name < b.name ? 1 : -1))[0]
+    if (!newest) return null
+    return (
+      <div key={String(newest.otherKey)} className="flex flex-col gap-1">
+        <p className="type-meta text-secondary">
+          {newest.otherKey
+            ? t("clusterBackups.history.otherKey", group.length, newest.name)
+            : t("clusterBackups.history.unread", group.length, newest.name)}
+        </p>
+        {newest.otherKey ? null : <VeleroSaid said={newest.reason} />}
+      </div>
+    )
+  })
 }
 
 const nameOf = (entry: HistoryEntry) =>
@@ -142,7 +160,7 @@ const restorable = (backup: Backup) =>
 
 function toneOf(entry: HistoryEntry): Tone {
   if (entry.type === "backup") return outcomeHealth[entry.backup.outcome]
-  return entry.restore.outcome === "failed" ? "fail" : "idle"
+  return outcomeHealth[entry.restore.outcome]
 }
 
 function Entry({
@@ -218,9 +236,11 @@ function EntryMenu({
             <MenuItem render={<a href={backupDownloadUrl(backup)} download />}>
               {t("clusterBackups.download")}
             </MenuItem>
-            <MenuItem disabled={!gate.open} onClick={() => onRestore(backup)}>
-              {t("clusterBackups.history.restore")}
-            </MenuItem>
+            {gate.open ? (
+              <MenuItem onClick={() => onRestore(backup)}>
+                {t("clusterBackups.history.restore")}
+              </MenuItem>
+            ) : null}
           </>
         ) : null}
       </MenuContent>
@@ -284,15 +304,23 @@ function useProblems(item: { errors: number; warnings: number }) {
 
 function BackupFacts({ backup }: { backup: Backup }) {
   const { t, locale } = useI18n()
-  const scope = useScope()
   const size = useSize(backup)
   const problems = useProblems(backup)
+  if (backup.error) return null
   const kept = backup.expiresAt
     ? t("clusterBackups.keptUntil", formatDate(backup.expiresAt, locale))
     : undefined
   return (
     <>
-      <Words label={t("clusterBackups.covers")} value={scope(backup.namespaces)} />
+      <Words label={t("clusterBackups.schedule")} value={backup.schedule ?? undefined} />
+      <Words
+        label={t("clusterBackups.goesTo")}
+        value={backup.location ?? t("clusterBackups.locationUnread")}
+      />
+      <Words
+        label={t("clusterBackups.covers")}
+        value={scopeWords(t, backup, t("clusterBackups.history.allProjects"))}
+      />
       <Words
         label={t("clusterBackups.history.items")}
         value={backup.items != null && t("clusterBackups.items", backup.items, backup.totalItems)}
@@ -324,7 +352,10 @@ function RestoreFacts({ restore }: { restore: Restore }) {
 function Original({ entry }: { entry: HistoryEntry }) {
   const item = entry.type === "backup" ? entry.backup : entry.restore
   const said = item.error ? reasonOf(item.error) : item.reason
-  if (!said) return null
+  return said ? <VeleroSaid said={said} /> : null
+}
+
+function VeleroSaid({ said }: { said: string }) {
   return (
     <p className="type-mono wrap-anywhere text-secondary" translate="no" lang="en">
       {said}

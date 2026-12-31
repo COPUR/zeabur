@@ -20,15 +20,15 @@ nix run .#dev-cluster -- down
 cluster setup: the `cluster`, `cluster-ui` and `e2e` jobs,
 `e2e.sh` and `release-smoke.sh` all use it. It installs Zeabur Identity (the signed
 release of the chart's `identity` dependency, or built from `--identity-src`) and Zeabur
-from its chart with `helm upgrade --install` (values in `xtask/src/dev_cluster/zeabur.rs`;
-`proxy.enabled` when Zeabur Proxy's image is built), and imports busybox for the exec test. `--profile full` adds cert-manager,
+from its chart with `helm upgrade --install` (values in `xtask/src/dev_cluster/zeabur.rs`), and imports busybox for the exec test. `--profile full` adds cert-manager,
 CloudNativePG with Barman Cloud, Percona MongoDB, MOCO, mariadb-operator, Keel and zot (each with the Helm commands Zeabur
 Catalog gives), the test S3, and Zeabur Builder's chart from `xtask/pins/zeabur-builder`, pushing
 anonymously to zot. The node pulls `zot.zot.svc:5000` through a mirror to
 zot's fixed ClusterIP 10.43.0.50, checked against zot's CA.
 `--profile bare` is the cluster alone: run `binary(kubernetes)` and `e2e-ui.sh` there (the
 `cluster` and `cluster-ui` jobs do), since Zeabur's ValidatingAdmissionPolicy `zeabur-project-namespace` stops
-their non-admin people from changing namespace labels. To run a whole
+their non-admin people from changing namespace labels. A cluster only grows: `up` refuses a smaller
+profile than the cluster has, so run `down` first. To run a whole
 job as CI does, use `scripts/ci-local.sh cluster` (see `zeabur-ci`).
 
 ## Run
@@ -45,6 +45,8 @@ cargo nextest run --locked --run-ignored only -E 'binary(kubernetes)'   # every 
 - `e2e.sh [up options]` brings the cluster up, runs `web/e2e/full`, checks from outside, and
   deletes the cluster (`ZEABUR_E2E_KEEP=1` keeps it and skips the removal check). Its header lists
   every step.
+- `scripts/ci/canary.sh` runs `scripts/e2e-history.sh` on a disposable cluster with VictoriaLogs,
+  VictoriaMetrics and Prometheus. It checks all six history reads as project members.
 - `e2e-browser.sh [playwright args]` runs only `web/e2e/full` on the cluster. It deletes the e2e
   users and their `zeabur.com/member` bindings and makes them again first, so every user comes
   from today's code; never reuse a user from an earlier run. On the full profile a spec that

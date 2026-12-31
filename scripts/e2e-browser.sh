@@ -25,7 +25,8 @@ second=zeabur-e2e-second   # web/e2e/manifests/second-project.yaml
 users=(admin e2e-admin e2e-developer e2e-viewer e2e-member e2e-db-admin e2e-db-developer e2e-db-viewer
   e2e-git-admin e2e-git-developer e2e-git-private-admin e2e-git-private-developer
   e2e-image-admin e2e-image-developer e2e-usage-admin e2e-usage-viewer
-  e2e-terminal-admin e2e-terminal-developer e2e-upload-admin e2e-upload-developer)
+  e2e-terminal-admin e2e-terminal-developer e2e-upload-admin e2e-upload-developer e2e-ai-admin e2e-ai-developer
+  e2e-apps-admin)
 
 for file in "$out/kubeconfig" "$out/profile" "$tls/ca.crt" "$zeabur_identityctl"; do
   [[ -e "$file" ]] || { echo "error: $file is missing; run scripts/dev-cluster.sh up first" >&2; exit 1; }
@@ -54,13 +55,15 @@ db_admin_link=$("$zeabur_identityctl" invite --username e2e-db-admin --admin)
 image_admin_link=$("$zeabur_identityctl" invite --username e2e-image-admin --admin)
 usage_admin_link=$("$zeabur_identityctl" invite --username e2e-usage-admin --admin)
 terminal_admin_link=$("$zeabur_identityctl" invite --username e2e-terminal-admin --admin)
+apps_admin_link=$("$zeabur_identityctl" invite --username e2e-apps-admin --admin)
 # Deploy from Git, when Zeabur Builder runs here (e2e/full/git.spec.ts skips otherwise), and from a
 # private repository when E2E_PRIVATE_GIT_REPO names one (e2e/full/git-private.spec.ts), and from an
-# uploaded folder (e2e/full/upload.spec.ts).
-git_admin_link="" git_private_admin_link="" upload_admin_link=""
+# uploaded folder (e2e/full/upload.spec.ts), and with AI (e2e/full/ai-builder.spec.ts).
+git_admin_link="" git_private_admin_link="" upload_admin_link="" ai_admin_link=""
 if has_crd builds.builder.zeabur.com; then
   git_admin_link=$("$zeabur_identityctl" invite --username e2e-git-admin --admin)
   upload_admin_link=$("$zeabur_identityctl" invite --username e2e-upload-admin --admin)
+  ai_admin_link=$("$zeabur_identityctl" invite --username e2e-ai-admin --admin)
   if [[ -n "${E2E_PRIVATE_GIT_REPO:-}" ]]; then
     git_private_admin_link=$("$zeabur_identityctl" invite --username e2e-git-private-admin --admin)
   fi
@@ -70,6 +73,10 @@ fi
 kubectl apply -f "$root/web/e2e/manifests/talker.yaml" -f "$root/web/e2e/manifests/second-project.yaml" >/dev/null
 wait_for "$first" kubectl -n "$first" rollout status deployment/talker --timeout=180s
 wait_for "$second" kubectl -n "$second" rollout status deployment/talker --timeout=180s
+if [[ -n "$ai_admin_link" ]]; then
+  kubectl apply -f "$root/web/e2e/manifests/model.yaml" >/dev/null
+  wait_for model-test kubectl -n model-test rollout status deployment/model --timeout=180s
+fi
 
 # --- Databases, when an operator and the test S3 run here (e2e/full/databases.spec.ts skips otherwise)
 s3_endpoint="" mongodb="" mysql="" mariadb=""
@@ -90,7 +97,7 @@ fi
 # full profile, issues its own. The test's own requests (page.request) go through Node, which
 # takes the cluster's CA from NODE_EXTRA_CA_CERTS.
 spki=$(for host in identity.localhost "$zeabur_host"; do
-  openssl s_client -connect 127.0.0.1:443 -servername "$host" </dev/null 2>/dev/null |
+  timeout 20 openssl s_client -connect 127.0.0.1:443 -servername "$host" </dev/null 2>/dev/null |
     openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
 done | paste -sd,)
 rm -rf "$out/results"
@@ -100,11 +107,11 @@ NODE_EXTRA_CA_CERTS="$tls/ca.crt" \
   ZEABUR_E2E_SETUP_LINK="$setup_link" ZEABUR_E2E_ADMIN_LINK="$admin_link" \
   ZEABUR_E2E_MEMBER_LINK="$member_link" ZEABUR_E2E_DB_ADMIN_LINK="$db_admin_link" \
   ZEABUR_E2E_IMAGE_ADMIN_LINK="$image_admin_link" ZEABUR_E2E_USAGE_ADMIN_LINK="$usage_admin_link" \
-  ZEABUR_E2E_TERMINAL_ADMIN_LINK="$terminal_admin_link" \
+  ZEABUR_E2E_TERMINAL_ADMIN_LINK="$terminal_admin_link" ZEABUR_E2E_APPS_ADMIN_LINK="$apps_admin_link" \
   ZEABUR_E2E_GIT_ADMIN_LINK="$git_admin_link" ZEABUR_E2E_GIT_PRIVATE_ADMIN_LINK="$git_private_admin_link" \
-  ZEABUR_E2E_UPLOAD_ADMIN_LINK="$upload_admin_link" \
+  ZEABUR_E2E_UPLOAD_ADMIN_LINK="$upload_admin_link" ZEABUR_E2E_AI_ADMIN_LINK="$ai_admin_link" \
   ZEABUR_E2E_S3_ENDPOINT="$s3_endpoint" ZEABUR_E2E_MONGODB="$mongodb" \
   ZEABUR_E2E_MYSQL="$mysql" ZEABUR_E2E_MARIADB="$mariadb" \
   ZEABUR_E2E_DB_KEEP="${ZEABUR_E2E_DB_KEEP:-}" ZEABUR_E2E_PG_VERSION="${ZEABUR_E2E_PG_VERSION:-}" \
   ZEABUR_E2E_NAMESPACE="$first" ZEABUR_E2E_SECOND_NAMESPACE="$second" ZEABUR_E2E_SERVICE=talker \
-  bunx playwright test -c playwright.full.config.ts --reporter=line --output="$out/results" "$@"
+  bun run e2e -c playwright.full.config.ts --reporter=line --output="$out/results" "$@"

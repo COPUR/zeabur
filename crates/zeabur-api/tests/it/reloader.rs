@@ -200,9 +200,15 @@ mod tests {
             panic!("the setting is a JSON Patch");
         };
         assert_eq!(
-            operations[2],
-            json!({"op": "add", "path": "/metadata/annotations/reloader.stakater.com~1auto",
-                   "value": "true"})
+            operations.get(2),
+            Some(&zeabur_plan::json::test("/metadata/annotations", json!({})))
+        );
+        assert_eq!(
+            operations.get(3),
+            Some(&zeabur_plan::json::add(
+                "/metadata/annotations/reloader.stakater.com~1auto",
+                json!("true")
+            ))
         );
         let (_, project) = send(&app, "GET", "/api/v1/projects/shop", None).await;
         assert_eq!(project["services"][0]["configReload"]["auto"], true);

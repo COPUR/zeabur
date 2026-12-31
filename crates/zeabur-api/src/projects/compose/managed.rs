@@ -10,13 +10,13 @@ use std::collections::BTreeMap;
 use zeabur_catalog::templates::{InputScalar, InputValue, TemplateInput};
 use zeabur_catalog::{Catalog, Template};
 use zeabur_core::problem::{Kind, Problem};
+use zeabur_model::adapters::images;
 use zeabur_model::kernel::s3::is_bucket_name;
 use zeabur_modules::databases::{AppUser, Connection, DatabaseProvider, Objects};
 use zeabur_modules::seaweedfs::{self, writes};
 use zeabur_plan::compose::{
     ComposeService, ComposeVariable, Conversion, Counterpart, ManagedService, Part,
 };
-use zeabur_plan::rules::EnvValueFrom;
 use zeabur_plan::{Change, HostPort, NewObjectStorage, ServiceVariable};
 
 use crate::error::ApiError;
@@ -175,11 +175,6 @@ impl Maker<'_> {
         let credentials = serde_json::to_value(&user.credentials)
             .ok()
             .and_then(dynamic);
-        let none = seaweedfs::Iam {
-            identities: &[],
-            policies: &[],
-            bindings: &[],
-        };
         let connection = rendered
             .objects
             .into_iter()
@@ -190,9 +185,15 @@ impl Maker<'_> {
                     .is_some_and(|t| t.kind == seaweedfs::SEAWEEDS.kind)
             })
             .and_then(|seaweed| {
-                seaweedfs::object_storage(self.project, &seaweed, &[], credentials.as_slice(), none)
-                    .ok()?
-                    .connection
+                seaweedfs::object_storage(
+                    self.project,
+                    &seaweed,
+                    &[],
+                    credentials.as_slice(),
+                    seaweedfs::Iam::default(),
+                )
+                .ok()?
+                .connection
             })
             .ok_or_else(|| unusable(&template))?;
         let (version, own) = version(&template, image);
@@ -258,12 +259,7 @@ fn default_of(template: &Template, name: &str) -> Option<String> {
 /// The version of `template` for the tag of `image`, and whether the tag names it. A PostgreSQL
 /// template offers several; the others have one.
 fn version(template: &Template, image: &str) -> (String, bool) {
-    let name = image.split('@').next().unwrap_or_default();
-    let tag = name
-        .rsplit('/')
-        .next()
-        .and_then(|last| last.split_once(':'))
-        .map_or("", |(_, tag)| tag);
+    let tag = images::tag(image).unwrap_or_default();
     let names = |version: &str| {
         tag.strip_prefix(version)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
@@ -345,30 +341,20 @@ impl Target {
                 });
                 let host = &connection.host;
                 let value = own_port.map_or_else(|| host.clone(), |own| format!("{host}:{own}"));
-                vec![literal(name, value)]
+                vec![ServiceVariable::literal(name, value)]
             }
             Part::Password => vec![self.secret(name, &app.password_key)],
             Part::User => vec![match (&connection.username_key, store) {
                 (Some(key), true) => self.secret(name, key),
-                _ => literal(name, app.username.clone()),
+                _ => ServiceVariable::literal(name, app.username.clone()),
             }],
-            Part::Database => vec![literal(name, app.database.clone()?)],
+            Part::Database => vec![ServiceVariable::literal(name, app.database.clone()?)],
             Part::Mention => return None,
         })
     }
 
     fn secret(&self, name: &str, key: &str) -> ServiceVariable {
-        ServiceVariable {
-            name: name.to_owned(),
-            value: String::new(),
-            value_from: Some(EnvValueFrom {
-                secret_name: Some(self.app.secret_name.clone()),
-                key: Some(key.to_owned()),
-                config_map_name: None,
-                field_path: None,
-            }),
-            expands: false,
-        }
+        ServiceVariable::from_secret(name, &self.app.secret_name, key)
     }
 
     /// The connection URL as the variable `name`, in place of `written`: PostgreSQL's from its
@@ -402,14 +388,14 @@ impl Target {
                 let uri = beside("DATABASE_URL", "POSTGRES_URI");
                 return vec![
                     self.secret(&uri, "uri"),
-                    ServiceVariable {
-                        expands: true,
-                        ..literal(name, format!("$({uri}){options}"))
-                    },
+                    ServiceVariable::expanding(name, format!("$({uri}){options}")),
                 ];
             }
             Counterpart::ObjectStorage => {
-                return vec![literal(name, format!("http://{host}:{port}"))];
+                return vec![ServiceVariable::literal(
+                    name,
+                    format!("http://{host}:{port}"),
+                )];
             }
             Counterpart::Mongodb => {
                 let password = beside("MONGO_URL", "MONGOPASSWORD");
@@ -436,20 +422,8 @@ impl Target {
         };
         vec![
             self.secret(&password, &self.app.password_key),
-            ServiceVariable {
-                expands: true,
-                ..literal(name, url)
-            },
+            ServiceVariable::expanding(name, url),
         ]
-    }
-}
-
-fn literal(name: &str, value: String) -> ServiceVariable {
-    ServiceVariable {
-        name: name.to_owned(),
-        value,
-        value_from: None,
-        expands: false,
     }
 }
 

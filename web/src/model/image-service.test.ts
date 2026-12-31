@@ -47,6 +47,10 @@ describe("names", () => {
   test("fields are checked", () => {
     expect(imageProblem(" ")).toBe("empty")
     expect(imageProblem("ghcr.io/acme/web:V1")).toBeUndefined()
+    expect(imageProblem("ghcr.io/acme/web-:1")).toBe("invalid")
+    expect(imageProblem("acme/web..api:1")).toBe("invalid")
+    expect(imageProblem("acme/web___api:1")).toBe("invalid")
+    expect(imageProblem("registry.test:5000/a__b---c.d_e:RC-1")).toBeUndefined()
     expect(imageProblem("web app")).toBe("invalid")
     expect(serviceNameProblem("web", ["web"])).toBe("taken")
     expect(serviceNameProblem("Web", [])).toBe("invalid")
@@ -114,9 +118,15 @@ describe("the change", () => {
   test("a Secret key stays a reference", () => {
     const variables = [
       { name: "A", value: "1" },
-      { name: "DATABASE_URL", valueFrom: { secretName: "postgres-app", key: "uri" } },
+      { name: "DATABASE_URL", valueFrom: { secretKeyRef: { name: "postgres-app", key: "uri" } } },
     ]
     expect(imageChange(form({ variables })).variables).toEqual(variables)
+  })
+
+  test("a start command goes along when one is typed", () => {
+    expect(imageChange(form({}))).not.toHaveProperty("startCommand")
+    const start = { ...newImageService().start, line: 'echo "$(date)"\nexec npm start' }
+    expect(imageChange(form({ start })).startCommand).toEqual({ type: "shell", line: start.line })
   })
 
   test("the form is one createImageService change", () => {
@@ -171,4 +181,19 @@ test("a service on the internet needs a port", () => {
   expect(servedPortProblem("", true)).toBe("missing")
   expect(servedPortProblem("", false)).toBeUndefined()
   expect(servedPortProblem("70000", true)).toBe("invalid")
+})
+
+test("the service port and runtime PORT agree", () => {
+  const variables = [{ name: "PORT", value: "3000" }]
+  expect(servedPortProblem("8080", false, variables)).toBe("mismatch")
+  expect(servedPortProblem("3000", false, variables)).toBeUndefined()
+  expect(servedPortProblem("", false, variables)).toBeUndefined()
+  expect(
+    servedPortProblem("8080", false, [
+      { name: "PORT", valueFrom: { secretKeyRef: { name: "env", key: "port" } } },
+    ]),
+  ).toBeUndefined()
+  expect(
+    servedPortProblem("8080", false, [{ name: "PORT", value: "$(HTTP_PORT)", expands: true }]),
+  ).toBeUndefined()
 })

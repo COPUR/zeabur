@@ -12,19 +12,31 @@ use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zeabur_model::kernel::names::LABEL_DATABASE;
 
-use crate::backups::{Location, Outcome};
+use crate::backups::{Location, Outcome, Recorded};
 use crate::database_standing::Standing;
-use crate::databases::{Database, Engine, RESTORED_BACKUP, RESTORED_FROM, RESTORED_TIME};
-use crate::merge_patch::{Json, spec_of};
-use crate::moco::{APP_DATABASE, APP_SECRET};
-use crate::{cloudnative_pg, mariadb_operator, moco, percona_mongodb};
+use crate::databases::{
+    Database, DatabaseProvider, Engine, RESTORED_BACKUP, RESTORED_FROM, RESTORED_TIME,
+};
+use crate::merge_patch::Json;
+use crate::moco::{self, APP_DATABASE, APP_SECRET};
+
+/// A backup in its bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBackup {
+    /// What its operator restores ([`crate::backups::Run::restore_from`]).
+    pub from: String,
+    /// Where it is.
+    pub place: Location,
+    /// What else its place needs.
+    pub recorded: Option<Recorded>,
+}
 
 /// What a copy starts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Start {
-    /// A backup, as its operator names what to restore ([`crate::backups::Run::restore_from`]).
-    Backup(String),
-    /// A time, for an engine that archives its log.
+    /// A backup.
+    Backup(StoredBackup),
+    /// A time in the archived log of PostgreSQL.
     Time(Timestamp),
 }
 
@@ -44,8 +56,16 @@ pub struct Point {
 pub enum NoPoint {
     /// It has no finished backup of this name.
     NoBackup(String),
-    /// The backup is not where the database keeps its backups now.
+    /// The backup is not where the database keeps its backups now, and its operator restores from
+    /// there only.
     Elsewhere(Location),
+    /// Nothing says where the backup is.
+    PlaceUnknown,
+    /// The database's backup settings changed after the backup, so it may be elsewhere. The next
+    /// finished backup tells.
+    PlaceChanged,
+    /// The archive may be incomplete until the next base backup finishes.
+    ArchiveGap(Option<Timestamp>),
     /// Its operator does not restore to this time.
     OutsideRange(Timestamp),
 }
@@ -69,37 +89,62 @@ impl Point {
             .find(|run| run.outcome == Outcome::Succeeded && run.name == name)
             .ok_or_else(missing)?;
         match (&run.restore_from, &run.location) {
-            (Some(from), _) if standing.restorable_to.is_some() => Ok(Self {
+            (Some(from), Some(place)) if standing.restorable_to.is_some() => Ok(Self {
                 name: name.to_owned(),
                 taken_at: run.started_at,
-                start: Start::Backup(from.clone()),
+                start: Start::Backup(StoredBackup {
+                    from: from.clone(),
+                    place: place.clone(),
+                    recorded: run.recorded.clone(),
+                }),
             }),
             (None, Some(location)) => Err(NoPoint::Elsewhere(location.clone())),
+            (None, None) if run.location_unknown => Err(if database.engine == Engine::Postgresql {
+                NoPoint::PlaceChanged
+            } else {
+                NoPoint::PlaceUnknown
+            }),
             _ => Err(missing()),
         }
     }
 
-    /// The point `time`, to the second, of a database whose backups stand as `standing`.
+    /// The point `time`, to the second, of `database`, whose backups stand as `standing`.
     ///
     /// # Errors
     ///
     /// When the times it can be restored to do not include `time`.
-    pub fn at(standing: &Standing, time: Timestamp) -> Result<Self, NoPoint> {
+    pub fn at(database: &Database, standing: &Standing, time: Timestamp) -> Result<Self, NoPoint> {
         let outside = || NoPoint::OutsideRange(time);
-        let (from, to) = standing
-            .any_time_from
-            .zip(standing.restorable_to)
-            .ok_or_else(outside)?;
-        if !(from..=to).contains(&time) {
-            return Err(outside());
-        }
-        let time = Timestamp::from_second(time.as_second())
+        let second = Timestamp::from_second(time.as_second())
             .ok()
             .ok_or_else(outside)?;
+        if let Some(gap) = standing.archive_break
+            && standing.before_break_to.is_none_or(|end| time > end)
+            && gap.complete_from.is_none_or(|start| second < start)
+        {
+            return Err(NoPoint::ArchiveGap(gap.complete_from));
+        }
+        let to = standing
+            .restorable_to
+            .filter(|_| standing.any_time)
+            .ok_or_else(outside)?;
+        if standing.any_time_from.is_some_and(|from| second < from) || time > to {
+            return Err(outside());
+        }
+        let start = if database.engine == Engine::Mysql {
+            // MOCO looks for the backup before the time itself, in one bucket.
+            Start::Backup(StoredBackup {
+                from: second.to_string(),
+                place: moco::place_at(&database.backups, second).ok_or_else(outside)?,
+                recorded: None,
+            })
+        } else {
+            Start::Time(second)
+        };
         Ok(Self {
-            name: time.to_string(),
-            taken_at: Some(time),
-            start: Start::Time(time),
+            name: second.to_string(),
+            taken_at: Some(second),
+            start,
         })
     }
 }
@@ -165,11 +210,13 @@ fn metadata(source: &Database, name: &str, point: &Point) -> Result<ObjectMeta, 
     })
 }
 
-fn made_for(name: &str) -> BTreeMap<String, String> {
+/// The label of the objects of the database `name`.
+pub(crate) fn made_for(name: &str) -> BTreeMap<String, String> {
     BTreeMap::from([(LABEL_DATABASE.to_owned(), name.to_owned())])
 }
 
-fn account(database: &str, name: String, mounts_token: Option<bool>) -> ServiceAccount {
+/// The ServiceAccount `name` of `database`.
+pub(crate) fn account(database: &str, name: String, mounts_token: Option<bool>) -> ServiceAccount {
     ServiceAccount {
         metadata: ObjectMeta {
             name: Some(name),
@@ -187,7 +234,7 @@ fn account(database: &str, name: String, mounts_token: Option<bool>) -> ServiceA
 /// A database made from the catalogue owns the account `<name>-workload` of its Pods, so the copy
 /// has one of its own, to outlive the original. None when the Pods run as another account, which
 /// stays.
-fn own_account<'a>(
+pub(crate) fn own_account<'a>(
     source: &str,
     name: &str,
     runners: impl Iterator<Item = &'a mut Option<String>>,
@@ -202,6 +249,10 @@ fn own_account<'a>(
     owned.then(|| account(name, own, Some(false)))
 }
 
+/// The copy of a database in this namespace, with this name and metadata, that starts from there.
+/// Empty when the operator does not start one from it.
+pub type Restore = fn(&Database, &str, &str, ObjectMeta, &Start) -> Result<Copy, serde_json::Error>;
+
 /// The objects that make the database `name` in `namespace` from `point` of `source`.
 ///
 /// # Errors
@@ -214,28 +265,15 @@ pub fn copy(
     point: &Point,
 ) -> Result<Copy, serde_json::Error> {
     let metadata = metadata(source, name, point)?;
-    let from = match &point.start {
-        Start::Backup(from) => from.clone(),
-        Start::Time(time) => time.to_string(),
-    };
-    match source.engine {
-        Engine::Postgresql => {
-            let mut spec = spec_of(&source.object)?;
-            cloudnative_pg::writes::restore(&mut spec, source, &point.start)?;
-            Ok(Copy {
-                objects: vec![database(source, metadata, &spec)?],
-                ..Copy::default()
-            })
-        }
-        Engine::Mongodb => mongodb(source, name, metadata, &from),
-        Engine::Mysql => mysql(source, namespace, name, metadata, &from),
-        Engine::Mariadb => mariadb(source, name, metadata, &from),
-        // Zeabur does not back Dragonfly up, so it has no point to start from.
-        Engine::Dragonfly => Ok(Copy::default()),
-    }
+    let restore = DatabaseProvider::managed(source.engine).and_then(|p| p.restore);
+    restore.map_or_else(
+        || Ok(Copy::default()),
+        |restore| restore(source, namespace, name, metadata, &point.start),
+    )
 }
 
-fn database(
+/// The copy of `source` with `metadata` and `spec`.
+pub(crate) fn database(
     source: &Database,
     metadata: ObjectMeta,
     spec: &impl Serialize,
@@ -246,117 +284,4 @@ fn database(
         metadata,
         spec,
     })
-}
-
-fn mongodb(
-    source: &Database,
-    name: &str,
-    metadata: ObjectMeta,
-    destination: &str,
-) -> Result<Copy, serde_json::Error> {
-    let mut spec: percona_mongodb::writes::ClusterEdit = spec_of(&source.object)?;
-    let runners = spec.replsets.iter_mut().flatten();
-    let own = own_account(
-        &source.name,
-        name,
-        runners.map(|r| &mut r.service_account_name),
-    );
-    let users = KeptSecret {
-        from: source.connection.secret_name.clone(),
-        into: format!("{name}-secrets"),
-    };
-    let store = source.backups.store.as_ref().map(|s| s.name.as_str());
-    let mut restore = percona_mongodb::writes::restore(
-        &mut spec,
-        name,
-        users.into.clone(),
-        source.version.as_deref(),
-        store,
-        destination,
-    )?;
-    restore.metadata.labels = Some(made_for(name));
-    let mut objects: Vec<Json> = own
-        .map(serde_json::to_value)
-        .transpose()?
-        .into_iter()
-        .collect();
-    objects.push(database(source, metadata, &spec)?);
-    objects.push(serde_json::to_value(restore)?);
-    Ok(Copy {
-        objects,
-        kept: vec![users],
-    })
-}
-
-fn mysql(
-    source: &Database,
-    namespace: &str,
-    name: &str,
-    mut metadata: ObjectMeta,
-    taken: &str,
-) -> Result<Copy, serde_json::Error> {
-    let mut spec = spec_of(&source.object)?;
-    let job = format!("{name}-restore");
-    moco::writes::restore(&mut spec, source, namespace, job.clone(), taken)?;
-    let app = metadata
-        .annotations
-        .as_mut()
-        .and_then(|annotations| annotations.get_mut(APP_SECRET))
-        .map(|secret| {
-            let into = format!("{name}-app");
-            KeptSecret {
-                from: std::mem::replace(secret, into.clone()),
-                into,
-            }
-        });
-    Ok(Copy {
-        objects: vec![
-            // MOCO binds the Job's account to a Role of its own and the Job reads the cluster
-            // through it, so its token stays mounted.
-            serde_json::to_value(account(name, job, None))?,
-            database(source, metadata, &spec)?,
-        ],
-        kept: app.into_iter().collect(),
-    })
-}
-
-fn mariadb(
-    source: &Database,
-    name: &str,
-    metadata: ObjectMeta,
-    taken: &str,
-) -> Result<Copy, serde_json::Error> {
-    let mut spec: mariadb_operator::writes::ClusterEdit = spec_of(&source.object)?;
-    let runner = std::iter::once(&mut spec.service_account_name);
-    let own = own_account(&source.name, name, runner);
-    let root = format!("{name}-root");
-    let app = format!("{name}-app");
-    let kept = [
-        (&spec.root_password_secret_key_ref, &root),
-        (&spec.password_secret_key_ref, &app),
-    ]
-    .into_iter()
-    .filter_map(|(password, into)| {
-        let from = password.as_ref()?.name.clone()?;
-        let into = into.clone();
-        Some(KeptSecret { from, into })
-    })
-    .collect();
-    mariadb_operator::writes::restore(
-        &mut spec,
-        (root, app),
-        source.backups.mariadb_s3.clone(),
-        taken,
-    )?;
-    let mut objects: Vec<Json> = own
-        .map(serde_json::to_value)
-        .transpose()?
-        .into_iter()
-        .collect();
-    objects.push(database(source, metadata, &spec)?);
-    if let Some(mut job) = mariadb_operator::writes::load_users(name, &source.object, &spec) {
-        job.metadata.labels = Some(made_for(name));
-        objects.push(serde_json::to_value(job)?);
-    }
-    Ok(Copy { objects, kept })
 }

@@ -3,7 +3,7 @@ title: Permissions
 description: Compare member roles, admin accounts, and Kubernetes RBAC to check which operations each account can access and how long sign-in lasts.
 ---
 
-If you can see a project but can't read its logs, check your role in that project: a **Viewer** can only view status and events. A **Developer** can also read logs, read secrets, and deploy. Zeabur OSS calls kube-apiserver with your identity. Kubernetes RBAC decides what you can do.
+If you can see a project but can't read its logs, check your role in that project: a **Viewer** can view status, events and settings, but no logs or secrets. A **Developer** can also read logs, read secrets, and deploy. Zeabur OSS calls kube-apiserver with your identity. Kubernetes RBAC decides what you can do.
 
 For steps to assign member roles, see [Members](../cluster/members.mdx). When you run [`zeaburctl ui`](./zeaburctl.mdx) locally, your permissions come from kubeconfig. The Helm chart provides the member roles below, and admins bind them when inviting members.
 
@@ -13,8 +13,8 @@ For steps to assign member roles, see [Members](../cluster/members.mdx). When yo
 |---|---|---|
 | View service status, events, general config files, and volume details | Yes | Yes |
 | View database, backup, and build status | Yes | Yes |
-| Read replica logs and log history | No | Yes |
-| View usage history (requires Zeabur Proxy) | Yes | Yes |
+| Read replica logs, historical logs and the request list | No | Yes |
+| View usage history, request charts and uptime | Yes | Yes |
 | Read and edit secrets | No | Yes |
 | Create, edit, and delete workloads and Kubernetes Services | No | Yes |
 | Change replica counts and restart services | No | Yes |
@@ -29,8 +29,11 @@ For steps to assign member roles, see [Members](../cluster/members.mdx). When yo
 | Create or delete namespaces and add namespaces to or remove them from Zeabur OSS | No | No |
 | Edit roles, member access, nodes, and cluster components | No | No |
 | Create and manage [API tokens](./api-tokens.mdx) | No | No |
+| View and manage [connected apps](../cluster/connected-apps.mdx) | No | No |
 | Restore volumes from backups (K8up) | No | Yes |
 | Configure cluster backups and restore from cluster backups | No | No |
+
+Administrators can set `ownAccess.projectHistory: false` to turn off history for project roles. Access to current replica logs stays the same.
 
 Operations marked "Yes" must still pass ResourceQuota, Pod Security, admission policies, and the component's own checks. Creating databases and backups requires the corresponding operators. The roles already include these operators' resources, so you don't need to change the roles after installing them.
 
@@ -52,6 +55,7 @@ The chart sets `memberRoles.enabled` to `true` by default and creates:
 - `zeabur-project-viewer-rules`, `zeabur-project-developer-rules`, `zeabur-project-builds-read`, `zeabur-project-builds-write`: The actual verbs and resources for the two roles above. Viewers can view builds. Developers can also deploy from Git and rebuild.
 - `zeabur-registry-client`: Gets Kubernetes Services, lists EndpointSlices, and forwards ports. Zeabur OSS binds it only in the build registry's namespace, so `zeaburctl up` can push through kube-apiserver. See [Images in the build registry](#images-in-the-build-registry).
 - The `zeabur-project-namespace` ValidatingAdmissionPolicy and its binding: Restricts which namespace fields developers can change. Requires Kubernetes 1.30 or later.
+- The `zeabur-project-middlewares` ValidatingAdmissionPolicy and its binding: Stops developers from creating Traefik Middlewares of the type `plugin` or `forwardAuth`. Traefik runs these with its own permissions, which reach the whole cluster. An admin can still create them.
 
 The chart doesn't bind roles to anyone. When an admin invites or updates a member in Zeabur OSS, Zeabur OSS uses the admin's permissions to create:
 
@@ -98,7 +102,7 @@ Images in the build registry aren't separated by project. A Developer in any pro
 
 A Developer who can reach the registry can also list the name of every image repository, `<project>/<service>`, through the registry's `/v2/_catalog`. The folders that `zeaburctl up` and the web interface upload, `<project>/<service>/source`, can't be read or listed. The registry has no setting that turns the list off on its own.
 
-Zeabur OSS creates the registry binding when an admin saves a member's or API token's access, and only when the registry runs in the cluster. If you install the registry later, save each Developer's access again. When a Developer's last Developer project is deleted, the binding stays until their access is next saved.
+Zeabur OSS creates the registry binding when an admin saves a member's or API token's access, and only when the registry runs in the cluster. If you install the registry later, the next access change creates the binding if the member or API token still has the Developer role in at least one project. When a Developer's last Developer project is deleted, the binding stays until their access is next saved.
 
 ## API tokens and RBAC
 
@@ -106,13 +110,13 @@ An [API token](./api-tokens.mdx) gets roles the same way a member does. Its subj
 
 | Object | Scope and contents |
 |---|---|
-| `ClusterRoleBinding zeabur-api-token-<name>` | Binds `zeabur-member` to the ServiceAccount |
+| `ClusterRoleBinding zeabur-api-tokens`, one for all tokens | Binds `zeabur-member` to every ServiceAccount in `zeabur-api-tokens`. The chart creates it |
 | `RoleBinding zeabur-api-token-<name>:<role>` in each project | Binds the project's developer or viewer role to the same ServiceAccount |
 | `RoleBinding zeabur-registry-zeabur-api-token-<name>` in the build registry's namespace | Binds `zeabur-registry-client` to the same ServiceAccount while the token is a Developer in at least one project |
 
-These bindings and the ServiceAccount have the labels `zeabur.com/api-token: <name>` and `app.kubernetes.io/managed-by: zeabur`.
+The RoleBindings and the ServiceAccount have the labels `zeabur.com/api-token: <name>` and `app.kubernetes.io/managed-by: zeabur`.
 
-The chart creates the `zeabur-api-tokens` namespace and grants no role in it, so only admins can create ServiceAccounts there or request tokens for them. A pod can run only as a ServiceAccount in its own namespace, and members can't create pods in `zeabur-api-tokens`, so nobody else can run a pod as a token. Zeabur OSS refuses to make `zeabur-api-tokens` a project or give anyone a role in it.
+The chart creates the `zeabur-api-tokens` namespace and gives no one a role in it, so only admins can create ServiceAccounts there or request tokens for them. A pod can run only as a ServiceAccount in its own namespace, and members can't create pods in `zeabur-api-tokens`, so nobody else can run a pod as a token. Zeabur OSS refuses to make `zeabur-api-tokens` a project or give anyone a role in it.
 
 ## Admin accounts and regular accounts
 
@@ -121,13 +125,13 @@ Zeabur Identity has two account types. Assigning someone the **Admin** role in *
 | | Regular account | Admin account |
 |---|---|---|
 | Sign-in methods | Every method enabled in Zeabur Identity: passkeys, plus GitHub and Google if configured | A passkey, a password with a code from an authenticator app, or a provider [marked as always asking for a second factor](https://oss.zeabur.com/docs/identity/users/upstream-sign-in#let-admins-sign-in-through-a-provider). [Sign-in settings](#sign-in-settings) can change this |
-| Permissions | Project roles assigned on the Members page, plus any additional RBAC bindings | Full access to the entire cluster: the token includes the `admins` group, which is bound to `cluster-admin` |
+| Permissions | Project roles assigned on the Members page, plus any additional RBAC bindings | Full access to the entire cluster: the token includes the `admins` group, which Kubernetes sees as `zeabur:admins` and which is bound to `cluster-admin` |
 
 Admin accounts can do anything as soon as they sign in, with no additional confirmation. Admins should keep a separate regular account for daily work and sign in with their admin account only to change the cluster or manage members. For stricter controls, enable [AAL3](#require-device-bound-passkeys-aal3) below.
 
 When a regular account lacks permissions, the interface says more permissions are needed and lists the missing rules. Send the list to an admin and ask them to adjust your role or perform the operation for you.
 
-After a member becomes an **Admin**, a password, GitHub, or Google alone no longer signs them in. Existing GitHub or Google sessions end the next time they refresh their tokens.
+By default, a password alone no longer signs in a member who became an **Admin**. GitHub or Google signs them in only if you marked it as always asking for a second factor. Existing GitHub or Google sessions end the next time they refresh their tokens.
 
 The first admin registers through a Zeabur Identity setup link. You can also invite admins or change an existing account's type from the command line:
 
@@ -180,12 +184,12 @@ Terminals stay open while in use and close after 15 minutes of inactivity.
 
 | Setting | Config file key and values | Default | Effect |
 |---|---|---|---|
-| Admin idle sign-out | `teams`: `single` (1 hour) or `multiple` (15 minutes) | `single`, 1 hour | With 15 minutes, admin sessions end after 15 minutes of inactivity. |
+| Sign out after this long without use | `teams`: `single` (1 hour) or `multiple` (15 minutes) | `single`, 1 hour | With 15 minutes, admin sessions end after 15 minutes of inactivity. |
 | Security keys only (AAL3) | `admin-sign-in`: `two-factor` (off) or `device-bound-passkey` (on) | `two-factor`, off | When on, admin accounts require device-bound passkeys, and sessions end after 15 minutes of inactivity. |
 
 Installation can't determine whether one team or multiple teams will use the cluster, so it always starts with 1 hour. In a single-team cluster, the admin is usually the only user, so the idle timeout matches regular accounts. If multiple teams share the cluster, change the setting to 15 minutes.
 
-Neither setting has a Helm value because Zeabur Identity isn't part of the Zeabur OSS chart. Change them under **Cluster** → **Settings** or use kubectl to edit the same config file:
+The Zeabur OSS chart installs Zeabur Identity by default. Change these settings under **Cluster** → **Settings** or use kubectl to edit the same config file:
 
 ```sh
 kubectl -n zeabur-identity create configmap zeabur-identity-settings --from-literal=teams=multiple

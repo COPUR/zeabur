@@ -5,12 +5,22 @@ export interface Moment {
   id: string
   /** When it was taken; absent when its operator does not say. */
   at?: string
+  /** The earlier place it is in; absent for the one backups go to now. */
+  place?: string
+}
+
+/** Backups in another place than the ones that can be restored. */
+export interface MomentPlace {
+  place: string
+  moments: Moment[]
 }
 
 /** The times between which any one can be restored. */
 export interface TimeRange {
-  from: Date
+  /** Absent when nothing says how far back the backups go. */
+  from?: Date
   to: Date
+  earlier?: { from?: Date; to: Date }
 }
 
 export interface RestoreForm {
@@ -33,8 +43,11 @@ export interface RestoreChoice {
   into: { type: "new"; name: string } | { type: "current" }
 }
 
+const between = (time: Date, { from, to }: { from?: Date; to: Date }) =>
+  (!from || time >= from) && time <= to
+
 export const insideRange = (time: Date | undefined, range: TimeRange | undefined) =>
-  !!time && !!range && time >= range.from && time <= range.to
+  !!time && !!range && (between(time, range) || (!!range.earlier && between(time, range.earlier)))
 
 function chosenMoment(form: RestoreForm, moments: Moment[], range: TimeRange | undefined) {
   if (form.mode === "time")

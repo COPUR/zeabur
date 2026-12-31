@@ -1,10 +1,8 @@
-import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
-import { reading, type Schemas } from "@/api/client"
-import { releasesQuery } from "@/api/queries"
+import type { Schemas } from "@/api/client"
 import { FormField } from "@/components/form-field"
-import { useHold } from "@/components/plan/draft"
+import { saidEdit, useHold } from "@/components/plan/draft"
 import { useEdit } from "@/components/plan/use-edit"
 import { useT, type Translate } from "@/i18n"
 import {
@@ -13,8 +11,7 @@ import {
   probeEdit,
   probeKinds,
   probeProblems,
-  summaryProbe,
-  templateProbe,
+  probeValues,
   type ProbeKind,
   type ProbeValues,
 } from "@/model/probe-edit"
@@ -26,24 +23,9 @@ import { Select } from "@zeabur-oss/design-system/components/select"
 import { Textarea } from "@zeabur-oss/design-system/components/textarea"
 
 /** The traffic, restart and startup checks of the service's first container. */
-export function HealthCheckRows({
-  project,
-  service,
-  network,
-}: {
-  project: string
-  service: Service
-  network: Network
-}) {
-  const t = useT()
-  const releases = reading(useQuery(releasesQuery(project, service.kind, service.name)))
+export function HealthCheckRows({ service, network }: { service: Service; network: Network }) {
   const container = service.containers.find((c) => !c.init)
   if (!container) return null
-  if (releases.state === "loading")
-    return <SettingRow label={t("form.health")} hint={t("common.loading")} />
-  if (releases.state === "failed")
-    return <SettingRow label={t("form.health")} hint={t("form.healthUnread")} />
-  const template = releases.data.items.find((r) => r.current)?.template
   // The first port the Services reach this workload on, for the HTTP and TCP presets.
   const port = endpointsOf(network, service)[0]?.ports[0]
   const preset = port?.targetPort ?? port?.port
@@ -51,10 +33,7 @@ export function HealthCheckRows({
     <ProbeRow
       key={kind}
       kind={kind}
-      current={numbered(
-        templateProbe(template, container.name, kind) ?? summaryProbe(container.probes?.[kind]),
-        container.ports ?? [],
-      )}
+      current={numbered(probeValues(container.probes?.[kind]), container.ports ?? [])}
       preset={preset === undefined ? undefined : String(preset)}
       workload={{ kind: service.kind, name: service.name }}
       container={container.name}
@@ -67,11 +46,11 @@ function probeWords(t: Translate, probe: ProbeValues): string {
   const { handler, path, port, command, periodSeconds, failureThreshold } = probe
   if (handler === "none") return t("form.probeOff")
   const asks =
-    handler === "Exec"
+    handler === "exec"
       ? command
-      : handler === "HTTPGet"
+      : handler === "httpGet"
         ? t("form.probeAsks", `HTTP ${path || "/"}`, port)
-        : t("form.probeAsks", handler === "GRPC" ? "gRPC" : "TCP", port)
+        : t("form.probeAsks", handler === "grpc" ? "gRPC" : "TCP", port)
   return t(
     "form.probeNow",
     asks,
@@ -104,7 +83,7 @@ function ProbeRow({
     edit
       ? {
           changes: [{ op: "probe", workload, container, probe: kind, ...edit }],
-          said: [t("draft.fromTo", label, probeWords(t, before), probeWords(t, values))],
+          said: [saidEdit(label, probeWords(t, before), probeWords(t, values))],
           scope: { ops: ["probe"], workload, probe: kind },
           applied,
         }
@@ -138,7 +117,7 @@ function ProbeRow({
               set={set}
               tried={tried}
               preset={preset}
-              grpc={current.handler === "GRPC"}
+              grpc={current.handler === "grpc"}
             />
           )}
         </SettingDrawer>
@@ -172,10 +151,10 @@ function ProbeFields({
           onValueChange={(handler) => set({ handler })}
           items={[
             { value: "none", label: t("form.probeNone") },
-            { value: "HTTPGet", label: "HTTP GET" },
-            { value: "TCPSocket", label: "TCP" },
-            { value: "Exec", label: t("form.probeExec") },
-            ...(grpc ? [{ value: "GRPC" as const, label: "gRPC" }] : []),
+            { value: "httpGet", label: "HTTP GET" },
+            { value: "tcpSocket", label: "TCP" },
+            { value: "exec", label: t("form.probeExec") },
+            ...(grpc ? [{ value: "grpc" as const, label: "gRPC" }] : []),
           ]}
         />
       </FormField>
@@ -185,14 +164,14 @@ function ProbeFields({
           variant="outline"
           size="sm"
           className="self-start"
-          onClick={() => set({ handler: "HTTPGet", path: "/", port: preset })}
+          onClick={() => set({ handler: "httpGet", path: "/", port: preset })}
         >
           {t("form.probePreset", preset)}
         </Button>
       ) : null}
       {value.handler === "none" ? null : (
         <>
-          {value.handler === "Exec" ? <CommandField {...props} /> : <AddressFields {...props} />}
+          {value.handler === "exec" ? <CommandField {...props} /> : <AddressFields {...props} />}
           <TimingFields {...props} />
         </>
       )}
@@ -224,7 +203,7 @@ function AddressFields({ value, set, tried, preset }: FieldsProps) {
   const t = useT()
   return (
     <>
-      {value.handler === "HTTPGet" ? (
+      {value.handler === "httpGet" ? (
         <FormField label={t("form.probePath")}>
           <Input
             size="sm"

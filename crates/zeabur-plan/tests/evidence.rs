@@ -10,12 +10,14 @@
 
 #[cfg(test)]
 mod tests {
+    use k8s_openapi::api::core::v1::Service;
+    use k8s_openapi::api::networking::v1::Ingress;
     use serde_json::{Value, json};
     use zeabur_graph::{Snapshot, evidence};
     use zeabur_model::{WorkloadKind, WorkloadRef};
     use zeabur_plan::{
-        Change, DataEdit, DataKind, Input, KeptReason, ObjectName, PlanRequest, ResourceRef,
-        Warning, owned, plan,
+        Change, DataEdit, DataKind, Fetched, Input, KeptReason, ObjectName, PlanRequest, Reads,
+        ResourceRef, Target, Warning, Write, owned, plan, used_since,
     };
 
     fn snapshot(objects: Vec<Value>) -> Snapshot {
@@ -135,16 +137,74 @@ mod tests {
     }
 
     #[test]
+    fn only_subpath_readers_need_a_restart_for_mounted_files() {
+        let config = json!({"name": "config", "configMap": {"name": "flags"}});
+        let projected = json!({"name": "config", "projected": {"sources": [
+            {"configMap": {"name": "flags"}}]}});
+        let reader = |name: &str, volume: &Value, mount: Value| {
+            deployment(
+                name,
+                &json!({"app": name}),
+                &json!({
+                    "containers": [container(&json!({"volumeMounts": [mount]}))],
+                    "volumes": [volume, {"name": "cache", "emptyDir": {}}]
+                }),
+            )
+        };
+        let snapshot = snapshot(vec![
+            object("ConfigMap", "flags"),
+            reader(
+                "file",
+                &config,
+                json!({"name": "config", "mountPath": "/mode", "subPath": "MODE"}),
+            ),
+            reader(
+                "expr",
+                &projected,
+                json!({"name": "config", "mountPath": "/mode", "subPathExpr": "$(KEY)"}),
+            ),
+            reader(
+                "dir",
+                &config,
+                json!({"name": "config", "mountPath": "/etc/app"}),
+            ),
+            reader(
+                "other",
+                &config,
+                json!({"name": "cache", "mountPath": "/cached", "subPath": "MODE"}),
+            ),
+        ]);
+        let request = PlanRequest {
+            changes: vec![Change::Data {
+                resource_version: None,
+                kind: DataKind::ConfigMap,
+                name: "flags".to_owned(),
+                changes: vec![DataEdit::Set {
+                    key: "MODE".to_owned(),
+                    value: "off".to_owned(),
+                }],
+            }],
+        };
+        let planned = plan(Input::new(&snapshot, "2026-12-19T00:00:00Z"), &request).unwrap();
+        assert_eq!(
+            planned.warnings,
+            [Warning::RestartNeeded {
+                workloads: vec![deployment_ref("expr"), deployment_ref("file")],
+            }]
+        );
+    }
+
+    #[test]
     fn a_config_map_change_names_each_workload_that_reads_it_once() {
         let snapshot = readers();
         let request = PlanRequest {
             changes: vec![Change::Data {
+                resource_version: None,
                 kind: DataKind::ConfigMap,
                 name: "flags".to_owned(),
-                changes: vec![DataEdit {
-                    op: "set".to_owned(),
+                changes: vec![DataEdit::Set {
                     key: "MODE".to_owned(),
-                    value: Some("off".to_owned()),
+                    value: "off".to_owned(),
                 }],
             }],
         };
@@ -266,6 +326,71 @@ mod tests {
                 ("Secret/cache".to_owned(), vec![], vec!["web-0-b"]),
             ]
         );
+    }
+
+    fn mixed_ingress(resource_default: bool) -> Value {
+        let web = json!({"service": {"name": "web", "port": {"number": 80}}});
+        let bucket =
+            json!({"resource": {"apiGroup": "example.com", "kind": "Bucket", "name": "assets"}});
+        let (default, path) = if resource_default {
+            (bucket, web)
+        } else {
+            (web, bucket)
+        };
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+        "metadata": {"name": "public", "namespace": "shop", "uid": "route", "resourceVersion": "7"},
+        "spec": {"defaultBackend": default, "rules": [{"http": {"paths": [
+            {"path": "/", "pathType": "Prefix", "backend": path}
+        ]}}]}})
+    }
+
+    fn routes_elsewhere(warning: &Warning) -> bool {
+        matches!(warning, Warning::Stays { object, reason: KeptReason::RoutesElsewhere, .. }
+            if object.kind == "Ingress" && object.name == "public")
+    }
+
+    #[test]
+    fn the_rest_of_a_deletion_keeps_an_ingress_with_a_resource_path() {
+        let ingress = mixed_ingress(false);
+        let snapshot = snapshot(vec![ingress.clone()]);
+        let delete = |uid: &str| Write::Delete {
+            uid: Some(uid.to_owned()),
+            resource_version: None,
+        };
+        let service = (Target::of::<Service>("web"), delete("service-uid"));
+        let route = (Target::of::<Ingress>("public"), delete("route"));
+        let read = [Fetched {
+            resource: route.0.resource(),
+            name: "public".to_owned(),
+            object: ingress,
+        }];
+        let input = Input {
+            reads: &Reads {
+                objects: &read,
+                ..Reads::default()
+            },
+            ..Input::new(&snapshot, "2026-11-06T00:00:00Z")
+        };
+        let used = used_since(input, &[(&service.0, &service.1)], &[(&route.0, &route.1)]);
+        assert_eq!(used, Ok(Some(0)));
+    }
+
+    #[test]
+    fn deleting_a_service_keeps_an_ingress_with_a_resource_default() {
+        let labels = json!({"app": "web"});
+        let snapshot = snapshot(vec![
+            deployment(
+                "web",
+                &labels,
+                &json!({"containers": [container(&json!({}))]}),
+            ),
+            service("web", &labels),
+            mixed_ingress(true),
+        ]);
+        let found = owned(&snapshot, &evidence(&snapshot), &[], &deployment_ref("web"));
+        assert!(found.offered.iter().any(|(_, name)| name == "web"));
+        assert!(!found.offered.iter().any(|(_, name)| name == "public"));
+        assert!(found.stays.iter().any(routes_elsewhere));
     }
 
     #[test]

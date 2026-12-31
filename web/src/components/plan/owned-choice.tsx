@@ -8,7 +8,7 @@ import { Checkbox } from "@zeabur-oss/design-system/components/checkbox"
 import { Label } from "@zeabur-oss/design-system/components/label"
 import { useT } from "@/i18n"
 import { kindName } from "@/i18n/kind-name"
-import type { PlanAsk } from "@/components/plan/planner"
+import type { Open } from "@/components/plan/shell"
 import {
   asChosen,
   offeredOf,
@@ -22,12 +22,15 @@ import {
  * The plan is made again for each choice; the last plan shows while the next one is made, with
  * the new choice already ticked. The plan's warnings leave out the offered objects, which
  * `OwnedChoice` lists. */
-export function useOwnedPlan(project: string, given: PlanAsk) {
+export function useOwnedPlan({ project, ask: given, initial, attempt }: Open) {
   const [chosen, choose] = useState<Schemas.ObjectName[]>()
   const ask = chosen ? { ...given, changes: withChosen(given.changes, chosen) } : given
   // Planning writes nothing, so it is a query.
+  const query = projectPlanQuery(project, ask)
   const plan = useQuery({
-    ...projectPlanQuery(project, ask),
+    ...query,
+    queryKey: initial ? [...query.queryKey, String(attempt)] : query.queryKey,
+    initialData: chosen ? undefined : initial,
     placeholderData: chosen ? keepPreviousData : undefined,
   })
   const offered = asChosen(offeredOf(ask.changes, plan.data), chosen)
@@ -60,7 +63,7 @@ export function OwnedChoice({
         {t(service ? "plan.ownedChoiceHint" : "plan.namedDisksHint")}
       </p>
       <ul className="flex flex-col gap-1.5">
-        {offered.map(({ object, selected }) => {
+        {offered.map(({ object, selected, repositoryOnly }) => {
           const id = `owned-${object.kind}-${object.name}`
           return (
             <li key={`${object.kind}/${object.name}`} className="flex items-center gap-2">
@@ -70,11 +73,14 @@ export function OwnedChoice({
                 disabled={disabled}
                 onCheckedChange={(on) => onChoose(toggled(offered, object, on === true))}
               />
-              <Label htmlFor={id} className="min-w-0 flex-1">
+              <Label htmlFor={id} className="min-w-0 flex-1 flex-wrap">
                 <span className="text-muted-foreground">{kindName(t, object.kind)}</span>{" "}
                 <span className="font-mono break-all" translate="no">
                   {object.name}
                 </span>
+                {repositoryOnly ? (
+                  <span className="type-meta text-muted-foreground">{t("builds.alsoPushes")}</span>
+                ) : null}
                 {object.kind === "PersistentVolumeClaim" ? (
                   <span className="type-meta text-muted-foreground">
                     {t("plan.ownedChoiceData")}

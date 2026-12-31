@@ -5,13 +5,15 @@
 //! that does not exist yet; and a running service whose next build cannot happen says so.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
+    use std::slice;
 
     use axum::Router;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_api::settings::{BuildSettings, Settings};
+    use zeabur_core::problem::{Denied, Status};
     use zeabur_kube::k8s_openapi::api::apps::v1::Deployment;
     use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Pod};
     use zeabur_kube::memory::{MemoryCluster, State};
@@ -141,6 +143,41 @@ mod tests {
             !problem["detail"].as_str().unwrap().contains("changed"),
             "{problem}"
         );
+    }
+
+    #[tokio::test]
+    async fn creation_keeps_the_source_when_a_second_build_arrives() {
+        for shared in [false, true] {
+            let cluster = cluster();
+            if shared {
+                cluster.update(|s| {
+                    s.dynamic.push(
+                        serde_json::from_value(build_named("other", "dev", &json!({}))).unwrap(),
+                    );
+                });
+            }
+            let changes = json!([git_service("git@github.com:acme/site.git", None)]);
+            let (plan, _) = plan_and_apply(&git_app(&cluster), changes).await;
+            let deployment = plan["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["target"]["kind"] == "Deployment")
+                .unwrap();
+            let saved = &deployment["after"]["metadata"]["annotations"]["zeabur.com/builds"];
+            if !shared {
+                cluster.update(|s| {
+                    s.dynamic.push(
+                        serde_json::from_value(build_named("other", "dev", &json!({}))).unwrap(),
+                    );
+                });
+            }
+            assert_eq!(
+                site(&cluster).await["buildSources"]["site"]["build"],
+                "site"
+            );
+            assert_eq!(saved, &json!({"site":"site"}).to_string());
+        }
     }
 
     /// The plan lists the Secret with its values hidden and makes no key; the apply makes the key
@@ -291,8 +328,12 @@ mod tests {
 
     /// Given `site`, which runs `image`, and Builds of the same repository, when `site` is planned
     /// to be deleted, then the answer's warnings and what it deletes.
-    async fn deletion_with(image: &str, builds: Vec<Value>, with: Value) -> (Value, Vec<String>) {
-        let cluster = cluster();
+    async fn deletion_with(
+        cluster: MemoryCluster,
+        image: &str,
+        builds: Vec<Value>,
+        with: Value,
+    ) -> (Value, Vec<String>) {
         cluster.update(|s| {
             let deployment = json!({"metadata": {"name": "site", "namespace": "shop",
                     "resourceVersion": "3"},
@@ -338,16 +379,40 @@ mod tests {
         let mut build = build();
         build["metadata"] = json!({"name": name, "namespace": "shop", "resourceVersion": "4",
             "labels": labels});
-        build["status"] =
-            json!({"latestImage": format!("zot.zot.svc:5000/shop/site:{tag}@sha256:abc")});
+        build["status"] = json!({"lastSuccessfulRun": {"name": "r", "image": format!("zot.zot.svc:5000/shop/site:{tag}@sha256:abc")}});
         build
+    }
+
+    #[tokio::test]
+    async fn deleting_a_service_warns_when_the_builder_refuses_a_list() {
+        for resource in ["builds", "buildruns"] {
+            let cluster = cluster();
+            cluster.update(|s| {
+                s.forbidden_in_namespaces
+                    .insert(format!("{resource}.builder.zeabur.com"));
+            });
+            let builds = vec![build_named("nightly", "other", &json!({}))];
+            let (warnings, deleted) = deletion_with(cluster, IMAGE, builds, Value::Null).await;
+            assert_eq!(deleted, ["Deployment/site"]);
+            let warnings: Vec<zeabur_plan::Warning> = serde_json::from_value(warnings).unwrap();
+            assert!(warnings.contains(&zeabur_plan::Warning::BuildsUnknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_a_service_without_builder_needs_no_build_warning() {
+        let cluster = cluster();
+        cluster.update(|s| s.served.clear());
+        let (warnings, deleted) = deletion_with(cluster, IMAGE, vec![], Value::Null).await;
+        assert_eq!(deleted, ["Deployment/site"]);
+        assert_eq!(warnings, json!([]));
     }
 
     /// Given two Builds that push to the repository of `site`, one labelled for it and one that
     /// made another tag, when `site` is deleted, then only its own Build goes, and it is kept when
     /// the person does not choose it.
     #[tokio::test]
-    async fn deleting_a_service_offers_its_own_build_only() {
+    async fn deleting_a_service_selects_only_its_own_build() {
         let image = "zot.zot.svc:5000/shop/site:pending";
         let builds = || {
             vec![
@@ -355,15 +420,37 @@ mod tests {
                 build_named("site", "v2", &json!({"zeabur.com/service": "site"})),
             ]
         };
-        let (_, deleted) = deletion_with(image, builds(), Value::Null).await;
+        let (_, deleted) = deletion_with(cluster(), image, builds(), Value::Null).await;
         assert_eq!(deleted, ["Deployment/site", "Build/site"]);
-        let (warnings, deleted) = deletion_with(image, builds(), json!([])).await;
+        let (warnings, deleted) = deletion_with(cluster(), image, builds(), json!([])).await;
         assert_eq!(deleted, ["Deployment/site"]);
         assert_eq!(
             warnings,
-            json!([{"type": "stays", "object": {"kind": "Build", "name": "site"},
+            json!([{"type": "stays", "object": {"kind": "Build", "name": "nightly"},
+                "reason": "repositoryOnly"},
+                {"type": "stays", "object": {"kind": "Build", "name": "site"},
                 "reason": "notSelected"}])
         );
+    }
+
+    #[tokio::test]
+    async fn a_repository_match_goes_only_when_selected() {
+        let builds = vec![build_named("nightly", "nightly", &json!({}))];
+        let (warnings, deleted) =
+            deletion_with(cluster(), IMAGE, builds.clone(), Value::Null).await;
+        assert_eq!(deleted, ["Deployment/site"]);
+        assert_eq!(
+            warnings,
+            json!([{"type":"stays","object":{"kind":"Build","name":"nightly"},"reason":"repositoryOnly"}])
+        );
+        let (_, deleted) = deletion_with(
+            cluster(),
+            IMAGE,
+            builds,
+            json!([{"kind":"Build","name":"nightly"}]),
+        )
+        .await;
+        assert_eq!(deleted, ["Deployment/site", "Build/nightly"]);
     }
 
     /// Given a Build without Zeabur's label whose newest image `site` runs, when `site` is
@@ -371,8 +458,8 @@ mod tests {
     #[tokio::test]
     async fn a_build_someone_else_made_is_offered_and_not_chosen() {
         let builds = vec![build_named("web", "v2", &json!({}))];
-        let image = "zot.zot.svc:5000/shop/site:v2";
-        let (warnings, deleted) = deletion_with(image, builds, Value::Null).await;
+        let image = "zot.zot.svc:5000/shop/site:v2@sha256:abc";
+        let (warnings, deleted) = deletion_with(cluster(), image, builds, Value::Null).await;
         assert_eq!(deleted, ["Deployment/site"]);
         assert_eq!(
             warnings,
@@ -381,33 +468,399 @@ mod tests {
         );
     }
 
-    /// The build options form's answer is a draft whose changes plan.
-    #[tokio::test]
-    async fn the_build_options_are_a_draft_that_plans() {
+    /// A build variable that reads the key of its name in Secret `secret`.
+    fn build_variable(name: &str, secret: &str) -> Value {
+        json!({"name": name, "valueFrom": {"secretKeyRef": {"name": secret, "key": name}}})
+    }
+
+    /// Each write of `planned`: what it does, to which object, and at which paths or keys.
+    fn outline(planned: &Value) -> Vec<String> {
+        let line = |object: &Value| {
+            let write = &object["write"];
+            let paths: Vec<String> = match write["type"].as_str().unwrap() {
+                "patch" => {
+                    let operations = write["operations"].as_array().unwrap().iter();
+                    let edits = operations.filter(|o| o["op"] != "test");
+                    edits
+                        .map(|o| format!("{} {}", o["op"], o["path"]))
+                        .collect()
+                }
+                "create" => {
+                    let values = write["body"]["stringData"].as_object().unwrap();
+                    values.keys().cloned().collect()
+                }
+                _ => Vec::new(),
+            };
+            let target = &object["target"];
+            let line = format!(
+                "{} {}/{} {}",
+                write["type"],
+                target["kind"],
+                target["name"],
+                paths.join(", ")
+            );
+            line.replace('"', "").trim_end().to_owned()
+        };
+        planned["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(line)
+            .collect()
+    }
+
+    /// Given the Build `site` with variables `env`, a Build `other`, a Secret `site-build-env`
+    /// labelled for the service `owner`, and a Deployment `site` that Helm manages.
+    fn with_variables(env: Value, other: Value, owner: &str) -> MemoryCluster {
         let cluster = cluster();
         cluster.update(|s| {
-            let mut build = build();
-            build["metadata"]["namespace"] = json!("shop");
-            build["metadata"]["resourceVersion"] = json!("4");
-            s.dynamic.push(serde_json::from_value(build).unwrap());
+            for (name, env) in [("site", env), ("other", other)] {
+                let mut build = build();
+                build["metadata"] = json!({"name": name, "namespace": "shop",
+                    "resourceVersion": "4", "generation": 1});
+                build["spec"]["env"] = env;
+                s.dynamic.push(serde_json::from_value(build).unwrap());
+            }
+            let deployment = json!({"metadata": {"name": "site", "namespace": "shop",
+                    "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                    "annotations": {"meta.helm.sh/release-name": "site"}},
+                "spec": {"selector": {"matchLabels": {"app": "site"}},
+                    "template": {"metadata": {"labels": {"app": "site"}},
+                        "spec": {"containers": [{"name": "site", "image": IMAGE}]}}}});
+            let secret = json!({"metadata": {"name": "site-build-env", "namespace": "shop",
+                "resourceVersion": "5", "uid": "u-5", "labels": {"zeabur.com/service": owner}},
+                "type": "Opaque"});
+            let objects = s.objects.get_mut("shop").unwrap();
+            objects
+                .deployments
+                .push(serde_json::from_value(deployment).unwrap());
+            objects.secrets.push(zeabur_kube::SecretSummary {
+                secret: serde_json::from_value(secret).unwrap(),
+                key_count: 2,
+            });
+            let values = ["A", "B"].map(|key| (key.to_owned(), b"0ld-value".to_vec()));
+            s.secret_values
+                .insert("shop/site-build-env".to_owned(), values.into());
         });
-        let app = git_app(&cluster);
-        let form = json!({"directory": "web", "dockerfile": "",
-                          "set": [{"name": "NPM_TOKEN", "value": "t0ken"}]});
-        let (status, draft) = send(
-            &app,
-            "POST",
-            "/api/v1/projects/shop/builds/site/options",
-            Some(&form),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{draft}");
-        assert_eq!(draft["notes"], json!([]));
-        assert!(!draft["changes"].as_array().unwrap().is_empty(), "{draft}");
-        let request = json!({"changes": draft["changes"]});
-        let (status, planned) =
-            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
+        cluster
+    }
+
+    /// The Secrets of the project cannot be listed.
+    fn deny_secrets(cluster: &MemoryCluster) {
+        cluster.update(|s| {
+            let objects = s.objects.get_mut("shop").unwrap();
+            objects.secrets.clear();
+            objects.unreadable.push(zeabur_kube::Unreadable {
+                request: Denied::new("list", "", "secrets", Some("shop"), None),
+                status: Status::new(403, "Forbidden", "secrets is forbidden"),
+            });
+        });
+    }
+
+    async fn plan_options(cluster: &MemoryCluster, options: &Value) -> (StatusCode, Value) {
+        plan_all_options(cluster, slice::from_ref(options)).await
+    }
+
+    /// Plans one `buildOptions` change of the Build `site` for each of `options`.
+    async fn plan_all_options(cluster: &MemoryCluster, options: &[Value]) -> (StatusCode, Value) {
+        let change = |options: &Value| {
+            let mut change = json!({"op": "buildOptions", "build": "site"});
+            let fields = change.as_object_mut().unwrap();
+            fields.extend(options.as_object().unwrap().clone());
+            change
+        };
+        let changes: Vec<Value> = options.iter().map(change).collect();
+        let request = json!({"changes": changes});
+        let path = "/api/v1/projects/shop/plan";
+        send(&git_app(cluster), "POST", path, Some(&request)).await
+    }
+
+    fn set(name: &str) -> Value {
+        json!({"op": "set", "name": name, "value": "n3w"})
+    }
+
+    fn remove(name: &str) -> Value {
+        json!({"op": "remove", "name": name})
+    }
+
+    /// Variables `names` that read the Secret `site-build-env`.
+    fn own(names: &[&str]) -> Value {
+        names
+            .iter()
+            .map(|name| build_variable(name, "site-build-env"))
+            .collect()
+    }
+
+    /// The values go in the Build's Secret, and a key goes when no Build reads it any more.
+    #[tokio::test]
+    async fn build_options_write_the_build_with_its_secret() {
+        const PATCH: &str = "patch Secret/site-build-env";
+        let new = format!("{PATCH} add /stringData");
+        let cases = [
+            (
+                "the first variable",
+                (json!([]), json!([])),
+                json!({"env": [set("C")]}),
+                vec!["patch Build/site add /spec/env", &new],
+                json!([]),
+            ),
+            (
+                "a new value",
+                (own(&["A"]), json!([])),
+                json!({"env": [set("A")]}),
+                vec!["patch Build/site", &new],
+                json!([]),
+            ),
+            (
+                "one goes, one gets a new value",
+                (own(&["A", "B"]), json!([])),
+                json!({"env": [remove("B"), set("A")]}),
+                vec![
+                    "patch Build/site remove /spec/env/1",
+                    "patch Secret/site-build-env add /stringData, remove /data/B",
+                ],
+                json!([{"reason": "deletesKeys"}]),
+            ),
+            (
+                "the last one goes",
+                (own(&["A"]), json!([])),
+                json!({"env": [remove("A")]}),
+                vec![
+                    "patch Build/site remove /spec/env/0",
+                    "delete Secret/site-build-env",
+                ],
+                json!([{"reason": "deletes"}]),
+            ),
+            (
+                "another takes the place of the last one",
+                (own(&["A"]), json!([])),
+                json!({"env": [remove("A"), set("C")]}),
+                vec![
+                    "patch Build/site remove /spec/env/0, add /spec/env",
+                    "patch Secret/site-build-env add /stringData, remove /data/A",
+                ],
+                json!([{"reason": "deletesKeys"}]),
+            ),
+            (
+                "another Build reads another key",
+                (own(&["A"]), own(&["B"])),
+                json!({"env": [remove("A")]}),
+                vec![
+                    "patch Build/site remove /spec/env/0",
+                    "patch Secret/site-build-env remove /data/A",
+                ],
+                json!([{"reason": "deletesKeys"}]),
+            ),
+            (
+                "another Build reads the same key",
+                (own(&["A"]), own(&["A"])),
+                json!({"env": [remove("A")]}),
+                vec!["patch Build/site remove /spec/env/0"],
+                json!([]),
+            ),
+            (
+                "a value in the Build goes",
+                (json!([{"name": "PLAIN", "value": "x"}]), json!([])),
+                json!({"env": [remove("PLAIN")]}),
+                vec!["patch Build/site remove /spec/env/0"],
+                json!([]),
+            ),
+            (
+                "only the method",
+                (own(&["A"]), json!([])),
+                json!({"method": "agent"}),
+                vec!["patch Build/site replace /spec/builderRef"],
+                json!([]),
+            ),
+        ];
+        for (case, (env, other), options, writes, reasons) in cases {
+            let cluster = with_variables(env, other, "site");
+            let (status, planned) = plan_options(&cluster, &options).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {planned}");
+            assert_eq!(outline(&planned), writes, "{case}");
+            assert_eq!(planned["risk"]["reasons"], reasons, "{case}");
+            assert!(!planned.to_string().contains("0ld-value"), "{case}");
+        }
+    }
+
+    /// Several changes of one Build write what one change with all their edits writes.
+    #[tokio::test]
+    async fn several_build_options_write_each_object_once() {
+        let env = |edits: Value| json!({"env": edits});
+        let new = "patch Secret/site-build-env add /stringData";
+        let cases = [
+            (
+                "two variables, no Secret yet",
+                false,
+                json!([]),
+                [json!([set("C")]), json!([set("D")])],
+                vec![
+                    "patch Build/site add /spec/env, add /spec/env/-",
+                    "create Secret/site-build-env C, D",
+                ],
+                json!({"C": "n3w", "D": "n3w"}),
+            ),
+            (
+                "one set and removed, no Secret yet",
+                false,
+                json!([]),
+                [json!([set("C")]), json!([remove("C")])],
+                vec!["patch Build/site add /spec/env, remove /spec/env/0"],
+                Value::Null,
+            ),
+            (
+                "two variables",
+                true,
+                own(&["A"]),
+                [json!([set("C")]), json!([set("D")])],
+                vec!["patch Build/site add /spec/env/-, add /spec/env/-", new],
+                json!({"C": "n3w", "D": "n3w"}),
+            ),
+            (
+                "one set and removed",
+                true,
+                own(&["A"]),
+                [json!([set("C")]), json!([remove("C")])],
+                vec!["patch Build/site add /spec/env/-, remove /spec/env/1"],
+                Value::Null,
+            ),
+            (
+                "one set, then all removed",
+                true,
+                own(&["A"]),
+                [json!([set("C")]), json!([remove("A"), remove("C")])],
+                vec![
+                    "patch Build/site add /spec/env/-, remove /spec/env/0, remove /spec/env/0",
+                    "delete Secret/site-build-env",
+                ],
+                Value::Null,
+            ),
+            (
+                "the last one removed, then another set",
+                true,
+                own(&["A"]),
+                [json!([remove("A")]), json!([set("C")])],
+                vec![
+                    "patch Build/site remove /spec/env/0, add /spec/env",
+                    "patch Secret/site-build-env add /stringData, remove /data/A",
+                ],
+                json!({"C": "n3w"}),
+            ),
+        ];
+        for (case, exists, variables, edits, writes, values) in cases {
+            let cluster = with_variables(variables, json!([]), "site");
+            if !exists {
+                cluster.update(|s| {
+                    s.objects.get_mut("shop").unwrap().secrets.clear();
+                    s.secret_values.remove("shop/site-build-env");
+                });
+            }
+            let (status, planned) = plan_all_options(&cluster, &edits.map(env)).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {planned}");
+            assert_eq!(outline(&planned), writes, "{case}");
+            let secret = &planned["objects"][1]["write"];
+            let operations = secret["operations"].as_array().into_iter().flatten();
+            let patched = operations
+                .filter(|o| o["path"] == "/stringData")
+                .map(|o| &o["value"]);
+            let created = Some(&secret["body"]["stringData"]);
+            let written = patched.chain(created).next().unwrap();
+            assert_eq!(*written, values, "{case}");
+        }
+    }
+
+    /// A Build the plan creates reads the Secret too, before or after the change in the request.
+    #[tokio::test]
+    async fn a_value_a_new_build_reads_stays() {
+        let mut copy = build();
+        copy["metadata"] = json!({"name": "copy", "namespace": "shop"});
+        copy["spec"]["env"] = own(&["A"]);
+        let create = json!({"op": "create", "object": copy});
+        let options = json!({"op": "buildOptions", "build": "site", "env": [remove("A")]});
+        for changes in [
+            json!([create.clone(), options.clone()]),
+            json!([options, create]),
+        ] {
+            let cluster = with_variables(own(&["A"]), json!([]), "site");
+            let path = "/api/v1/projects/shop/plan";
+            let request = json!({"changes": changes});
+            let (status, planned) = send(&git_app(&cluster), "POST", path, Some(&request)).await;
+            assert_eq!(status, StatusCode::OK, "{planned}");
+            let mut objects = planned["objects"].as_array().unwrap().iter();
+            assert!(objects.all(|o| o["target"]["kind"] == "Build"), "{planned}");
+        }
+    }
+
+    /// A build that starts in the same plan finds its variables in the Secret.
+    #[tokio::test]
+    async fn the_secret_of_a_build_is_written_before_a_build_starts() {
+        let cluster = with_variables(json!([]), json!([]), "site");
+        let request = json!({"changes": [
+            {"op": "buildOptions", "build": "site", "env": [set("C")]},
+            {"op": "rebuild", "build": "site"},
+        ]});
+        let path = "/api/v1/projects/shop/plan";
+        let (status, planned) = send(&git_app(&cluster), "POST", path, Some(&request)).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
+        let objects = planned["objects"].as_array().unwrap().iter();
+        let kinds: Vec<&Value> = objects.map(|o| &o["target"]["kind"]).collect();
+        assert_eq!(kinds, ["Build", "Secret", "BuildRun"]);
+    }
+
+    /// Without the right to list Secrets, what does not touch the Build's Secret still plans, and
+    /// so does its first variable, which makes the Secret.
+    #[tokio::test]
+    async fn build_options_without_the_right_to_read_secrets() {
+        let first = "create Secret/site-build-env C";
+        for (env, options, writes) in [
+            (
+                own(&["A"]),
+                json!({"contextDir": "web"}),
+                Some(vec!["patch Build/site add /spec/source/contextDir"]),
+            ),
+            (
+                json!([]),
+                json!({"env": [set("C")]}),
+                Some(vec!["patch Build/site add /spec/env", first]),
+            ),
+            (own(&["A"]), json!({"env": [set("A")]}), None),
+            (own(&["A"]), json!({"env": [remove("A")]}), None),
+        ] {
+            let cluster = with_variables(env, json!([]), "site");
+            deny_secrets(&cluster);
+            let (status, answer) = plan_options(&cluster, &options).await;
+            if let Some(writes) = writes {
+                assert_eq!(status, StatusCode::OK, "{options}: {answer}");
+                assert_eq!(outline(&answer), writes, "{options}");
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{options}: {answer}");
+                assert_eq!(answer["denied"]["resource"], "secrets", "{options}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn build_variables_leave_the_secret_of_another_service() {
+        let cluster = with_variables(json!([]), json!([]), "other");
+        let (status, refused) = plan_options(&cluster, &json!({"env": [set("A")]})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["kind"], "already-exists");
+    }
+
+    /// The Build `site` with the variables A and B in its Secret.
+    pub(crate) fn with_build_variables() -> MemoryCluster {
+        with_variables(own(&["A", "B"]), json!([]), "site")
+    }
+
+    /// `site`, which waits for its first image, and two builds that could make it.
+    pub(crate) fn with_two_builds() -> MemoryCluster {
+        let cluster = cluster();
+        waiting_service(&cluster, Some("Failed"));
+        cluster.update(|s| {
+            s.dynamic
+                .push(serde_json::from_value(build_named("nightly", "n1", &json!({}))).unwrap());
+        });
+        cluster
     }
 
     fn waiting_service(cluster: &MemoryCluster, run_phase: Option<&str>) {
@@ -467,7 +920,13 @@ mod tests {
     }
 
     async fn site(cluster: &MemoryCluster) -> Value {
-        let (status, document) = send(&app(cluster), "GET", "/api/v1/projects/shop", None).await;
+        let (status, document) = send(
+            &crate::support::fixed_app(cluster),
+            "GET",
+            "/api/v1/projects/shop",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{document}");
         document["services"]
             .as_array()
@@ -514,7 +973,7 @@ mod tests {
             "reason": "OutOfMemory", "lastTransitionTime": "2026-10-23T08:00:00Z"}]});
         waiting_service_with(&cluster, Some("Building"), Some(&status));
         let initial = build_views(&cluster, None).await;
-        assert_eq!(initial["builds"][0]["problem"]["reason"], "OutOfMemory");
+        assert!(initial["builds"][0]["problem"].is_null());
         assert_eq!(initial["builds"][0]["outOfMemory"], false);
         cluster.update(|s| {
             s.forbidden_in_namespaces
@@ -598,23 +1057,49 @@ mod tests {
         waiting_service_with(
             &cluster,
             None,
-            Some(
-                &json!({"uploadToken": {"request": "u1", "secretName": "site-upload",
-                    "expiresAt": "2026-10-23T08:15:00Z"},
-                "conditions": [
+            Some(&json!({"conditions": [
                     {"type": "SourceReady", "status": "False", "reason": "WaitingForUpload",
                         "lastTransitionTime": "2026-10-23T08:00:00Z"},
                     {"type": "Ready", "status": "False", "reason": "NotBuilt",
-                        "lastTransitionTime": "2026-10-23T08:00:00Z"}]}),
-            ),
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"}]})),
         );
         cluster.update(|s| {
             let build = s.dynamic.last_mut().unwrap();
-            build.data["spec"]["source"] = json!({"type": "archive", "archive": {}});
+            build.data["spec"]["source"] = json!({"type": "archive"});
         });
         let service = site(&cluster).await;
         assert_eq!(service["status"]["word"], "waitingUpload", "{service}");
+        assert_eq!(build_views(&cluster, None).await["building"], false);
         assert_eq!(service["diagnoses"], json!([]), "{service}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_reports_its_own_failure_in_both_views() {
+        let cluster = cluster();
+        waiting_service_with(
+            &cluster,
+            Some("Failed"),
+            Some(&source_not_ready("OutOfMemory", "2026-10-22T08:00:00Z")),
+        );
+        cluster.update(|s| {
+            s.dynamic.last_mut().unwrap().data["status"] = json!({"phase":"Failed","reason":"PlanFailed","message":"provider refused the key"});
+        });
+        let builds = build_views(&cluster, None).await;
+        let service = site(&cluster).await;
+        assert_eq!(
+            service["diagnoses"][0]["why"]["key"], "diagnosis.buildFailed.why.message",
+            "{service}"
+        );
+        assert_eq!(builds["builds"][0]["outOfMemory"], false);
+        assert_eq!(builds["builds"][0]["currentRun"], "site-x1");
+        assert_eq!(
+            builds["builds"][0]["problem"]["message"],
+            "provider refused the key"
+        );
+        assert_eq!(
+            service["diagnoses"][0]["why"]["params"]["message"],
+            builds["builds"][0]["problem"]["message"]
+        );
     }
 
     fn cluster_failed() -> MemoryCluster {
@@ -667,7 +1152,7 @@ mod tests {
         assert_eq!(builds["builds"][0]["problem"]["lasting"], true);
 
         let slow = cluster();
-        let now = zeabur_kube::k8s_openapi::jiff::Timestamp::now().to_string();
+        let now = crate::support::now().to_string();
         waiting_service_with(&slow, None, Some(&source_not_ready("ResolveFailed", &now)));
         let service = site(&slow).await;
         assert_eq!(service["status"]["word"], "building", "{service}");
@@ -713,7 +1198,7 @@ mod tests {
             objects.pods.push(pod);
             let mut build = build();
             build["metadata"]["namespace"] = json!("shop");
-            build["status"] = json!({"latestImage": BUILT, "conditions": conditions});
+            build["status"] = json!({"lastSuccessfulRun": {"name": "r", "image": BUILT}, "conditions": conditions});
             s.dynamic.push(serde_json::from_value(build).unwrap());
         });
         cluster
@@ -724,7 +1209,7 @@ mod tests {
         fn attempt(
             build: &str,
             name: &str,
-            sequence: &str,
+            second: &str,
             failed: bool,
         ) -> zeabur_kube::DynamicObject {
             let status = if failed {
@@ -734,27 +1219,21 @@ mod tests {
             };
             serde_json::from_value(json!({
                 "apiVersion":"builder.zeabur.com/v1alpha1","kind":"BuildRun",
-                "metadata":{"name":name,"namespace":"shop","creationTimestamp":"2026-10-22T01:00:00Z",
-                    "annotations":{"builder.zeabur.com/build-generation":"1",
-                                   "builder.zeabur.com/run-sequence":sequence}},
+                "metadata":{"name":name,"namespace":"shop","creationTimestamp":format!("2026-10-22T01:00:{second}Z")},
                 "spec":{"buildRef":build,"revision":"1ce75d01b6978863647da42557a707a479da3a51"},
                 "status":status
             })).unwrap()
         }
         for failed in [true, false] {
             let mut runs = [
-                attempt("site", "site-z", "9", !failed),
-                attempt("site", "site-a", "10", failed),
-                attempt("other", "other-x", "99", false),
+                attempt("site", "site-z", "00", true),
+                attempt("site", "site-a", "01", !failed),
+                attempt("site", "site-b", "01", failed),
+                attempt("other", "other-x", "02", false),
             ];
-            let mut legacy = attempt("site", "site-zz", "11", true);
-            legacy.metadata.annotations = None;
             for _ in 0..2 {
                 let cluster = running(None);
-                cluster.update(|s| {
-                    s.dynamic.extend(runs.clone());
-                    s.dynamic.push(legacy.clone());
-                });
+                cluster.update(|s| s.dynamic.extend(runs.clone()));
                 let (status, doc) =
                     send(&app(&cluster), "GET", "/api/v1/projects/shop/builds", None).await;
                 assert_eq!(status, StatusCode::OK, "{doc}");
@@ -764,7 +1243,7 @@ mod tests {
                     .iter()
                     .map(|r| r["name"].as_str().unwrap())
                     .collect::<Vec<_>>();
-                assert_eq!(names, ["other-x", "site-a", "site-z", "site-zz"]);
+                assert_eq!(names, ["other-x", "site-b", "site-a", "site-z"]);
                 assert_eq!(doc["builds"][0]["outOfMemory"], failed);
                 assert_eq!(doc["builds"][0]["latestImage"], BUILT);
                 let service = site(&cluster).await;
@@ -795,7 +1274,7 @@ mod tests {
             "true"
         );
 
-        let now = zeabur_kube::k8s_openapi::jiff::Timestamp::now().to_string();
+        let now = crate::support::now().to_string();
         let slow = site(&running(Some(("ResolveFailed", &now)))).await;
         assert_eq!(slow["status"]["health"], "ok", "{slow}");
     }
@@ -847,6 +1326,216 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn unread_runs_leave_a_digest_undecided() {
+        let cluster = running(None);
+        cluster.update(|s| {
+            s.forbidden_in_namespaces
+                .insert("buildruns.builder.zeabur.com".into());
+        });
+        let path = "/buildSources/site/build";
+        assert_eq!(site(&cluster).await.pointer(path), Some(&json!("site")));
+        cluster.update(|s| {
+            s.dynamic
+                .push(serde_json::from_value(build_named("nightly", "n1", &json!({}))).unwrap());
+        });
+        assert_eq!(site(&cluster).await.pointer(path), Some(&Value::Null));
+        cluster.update(|s| {
+            s.objects.get_mut("shop").unwrap().deployments[0]
+                .metadata
+                .resource_version = Some("1".into());
+            s.dynamic[0].metadata.resource_version = Some("2".into());
+        });
+        let request = json!({"changes":[{"op":"delete","name":"site","owned":true,
+            "resource":{"group":"apps","version":"v1","resource":"deployments"}}]});
+        let (status, planned) = send(
+            &git_app(&cluster),
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        let warnings = planned.get("warnings").and_then(Value::as_array).unwrap();
+        assert!(
+            warnings.contains(
+                &json!({"type":"stays", "object":{"kind":"Build","name":"site"},
+            "reason":"repositoryOnly"})
+            ),
+            "{warnings:?}"
+        );
+
+        cluster.update(|s| {
+            let deployment = &mut s.objects.get_mut("shop").unwrap().deployments[0];
+            deployment.metadata.annotations = Some(BTreeMap::from([(
+                "zeabur.com/builds".into(),
+                json!({"site":"nightly"}).to_string(),
+            )]));
+        });
+        assert_eq!(site(&cluster).await.pointer(path), Some(&json!("nightly")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_build_warns_while_pods_serve() {
+        let cluster = running(Some(("AuthFailed", "2026-10-23T08:00:00Z")));
+        cluster.update(|s| {
+            s.dynamic[0]
+                .data
+                .pointer_mut("/status")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("lastSuccessfulRun");
+        });
+        let service = site(&cluster).await;
+        assert_eq!(service.pointer("/status/health"), Some(&json!("warn")));
+        assert_eq!(
+            service.pointer("/status/reason"),
+            Some(&json!("BuildFailed"))
+        );
+        assert_eq!(
+            service.pointer("/diagnoses/0/kind"),
+            Some(&json!("buildFailed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_an_upload_leaves_running_pods_alone() {
+        let cluster = running(None);
+        let before = site(&cluster).await;
+        cluster.update(|s| {
+            let build = &mut s.dynamic[0].data;
+            build.as_object_mut().unwrap().remove("status");
+            *build.pointer_mut("/spec/source").unwrap() = json!({"type":"archive"});
+        });
+        assert_eq!(site(&cluster).await.get("status"), before.get("status"));
+    }
+
+    #[tokio::test]
+    async fn another_image_keeps_its_pull_diagnosis() {
+        let cluster = cluster();
+        waiting_service(&cluster, None);
+        cluster.update(|s| {
+            let objects = s.objects.get_mut("shop").unwrap();
+            let template = &mut objects.deployments[0].spec.as_mut().unwrap().template;
+            template.spec.as_mut().unwrap().containers[0].image = Some(BUILT.into());
+            objects.pods[0].spec.as_mut().unwrap().containers[0].image = Some(BUILT.into());
+            objects.deployments[0].metadata.uid = Some("site".into());
+            objects.replica_sets.push(
+                serde_json::from_value(json!({
+                    "name":"rs","uid":"rs","ownerReferences":[{"apiVersion":"apps/v1",
+                        "kind":"Deployment","name":"site","uid":"site","controller":true}]
+                }))
+                .unwrap(),
+            );
+            objects.pods[0].metadata.owner_references = Some(serde_json::from_value(json!([{
+                "apiVersion":"apps/v1","kind":"ReplicaSet","name":"rs","uid":"rs","controller":true
+            }])).unwrap());
+        });
+        let service = site(&cluster).await;
+        assert!(service.pointer("/diagnoses/0").is_some(), "{service}");
+        assert_ne!(service.pointer("/status/word"), Some(&json!("building")));
+    }
+
+    #[tokio::test]
+    async fn a_first_choice_cannot_overwrite_another() {
+        for empty in [true, false] {
+            let cluster = cluster();
+            waiting_service(&cluster, None);
+            cluster.update(|s| {
+                let meta = &mut s.objects.get_mut("shop").unwrap().deployments[0].metadata;
+                meta.resource_version = Some("7".into());
+                meta.generation = Some(1);
+                if empty {
+                    meta.annotations = None;
+                }
+                s.dynamic.push(
+                    serde_json::from_value(build_named("nightly", "n1", &json!({}))).unwrap(),
+                );
+            });
+            let app = git_app(&cluster);
+            let changes = json!([{"op":"chooseBuild","workload":{"kind":"Deployment","name":"site"},
+                "container":"site","build":"nightly"}]);
+            let (status, plan) = send(
+                &app,
+                "POST",
+                "/api/v1/projects/shop/plan",
+                Some(&json!({"changes":changes})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{plan}");
+            cluster.update(|s| {
+                let meta = &mut s.objects.get_mut("shop").unwrap().deployments[0].metadata;
+                meta.resource_version = Some("8".into());
+                meta.annotations.get_or_insert_default().insert(
+                    "zeabur.com/builds".into(),
+                    json!({"site":"site"}).to_string(),
+                );
+            });
+            let (status, problem) = send(
+                &app,
+                "POST",
+                "/api/v1/projects/shop/apply",
+                Some(&apply_body(&changes, &plan)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+            assert!(cluster.inspect(|s| s.writes.is_empty()).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_choice_starts_no_build() {
+        let cluster = with_two_builds();
+        let before = site(&cluster).await;
+        assert_eq!(
+            before["buildSources"]["site"]["candidates"],
+            json!(["nightly", "site"])
+        );
+        assert_ne!(before["status"]["reason"], "BuildFailed");
+        let app = git_app(&cluster);
+        let changes = json!([
+            {"op":"chooseBuild","workload":{"kind":"Deployment","name":"site"},"container":"site","build":"nightly"},
+            {"op":"rebuild","build":"nightly"}
+        ]);
+        let (status, plan) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({"changes":changes})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let first = &plan["objects"][0];
+        assert_eq!(first["target"]["kind"], "Deployment");
+        assert_eq!(
+            first["before"]["spec"]["template"],
+            first["after"]["spec"]["template"]
+        );
+        assert_eq!(
+            first["after"]["metadata"]["annotations"]["zeabur.com/builds"],
+            json!({"site":"nightly"}).to_string()
+        );
+        cluster.update(|s| {
+            s.forbidden_writes.insert("Deployment/site".to_owned());
+        });
+        let (status, problem) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/apply",
+            Some(&apply_body(&changes, &plan)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert!(cluster.inspect(|s| s.writes.is_empty()).unwrap());
+        cluster.update(|s| s.forbidden_writes.clear());
+        plan_and_apply(&app, changes).await;
+        assert_eq!(
+            site(&cluster).await["buildSources"]["site"]["build"],
+            "nightly"
+        );
+    }
+
     /// Stopping a service's build is one change: the plan reads the project's Builds, deletes the
     /// service's and turns Keel off, since no other Build makes its images.
     #[tokio::test]
@@ -854,6 +1543,10 @@ mod tests {
         let cluster = cluster();
         waiting_service(&cluster, None);
         cluster.update(|s| {
+            let deployments = &mut s.objects.get_mut("shop").unwrap().deployments;
+            let mut other = deployments[0].clone();
+            other.metadata.name = Some("worker".into());
+            deployments.push(other);
             for object in &mut s.dynamic {
                 object.metadata.resource_version = Some("7".to_owned());
             }
@@ -869,6 +1562,19 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{planned}");
+        assert!(
+            planned["impact"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"kind":"Deployment","name":"worker"}))
+        );
+        assert!(
+            !planned["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["target"]["name"] == "worker")
+        );
         let writes: Vec<(&str, &str)> = planned["objects"]
             .as_array()
             .unwrap()

@@ -33,9 +33,9 @@ flowchart BT
   kube[zeabur-kube] --> core
   auth[zeabur-auth] --> core
   graph[zeabur-graph] --> model
-  modules[zeabur-modules] --> kube & graph
   gaps[zeabur-gaps] --> graph
   plan[zeabur-plan] --> graph
+  modules[zeabur-modules] --> kube & plan
   release[zeabur-release]
   timeline[zeabur-timeline] --> gaps & plan
   apply[zeabur-apply] --> kube & plan & recommend
@@ -58,14 +58,14 @@ Arrows point from a crate to what it may depend on (transitive edges omitted).
 | 1 | [`zeabur-ui`](../../crates/zeabur-ui) | embedding and serving the web interface |
 | 2 | [`zeabur-kube`](../../crates/zeabur-kube) | how a request reaches kube-apiserver, always as the person |
 | 0 | [`zeabur-http`](../../crates/zeabur-http) | the outbound HTTP client: address guard, `HTTPS_PROXY` with `CONNECT`, trusted CAs |
-| 2 | [`zeabur-registry`](../../crates/zeabur-registry) | reading an image's manifest and configuration from its registry (OCI distribution API) |
+| 2 | [`zeabur-registry`](../../crates/zeabur-registry) | reading an image's manifest and configuration from its registry, and pushing an uploaded folder to the build registry (OCI distribution API) |
 | 2 | [`zeabur-auth`](../../crates/zeabur-auth) | signing in through Zeabur Identity (OAuth client), sessions, cross-site checks |
 | 2 | [`zeabur-graph`](../../crates/zeabur-graph) | the projection rules (pure functions, tested with `fixtures/`) |
-| 3 | [`zeabur-modules`](../../crates/zeabur-modules) | each installed component's resources and what Zeabur OSS makes of them (one module per provider) |
 | 3 | [`zeabur-gaps`](../../crates/zeabur-gaps) | gap rules and plain-language diagnostics |
 | 3 | [`zeabur-release`](../../crates/zeabur-release) | template snapshots, overlays and revision history |
 | 3 | [`zeabur-plan`](../../crates/zeabur-plan) | change plans, minimal apply bodies, impact |
 | 3 | [`zeabur-catalog`](../../crates/zeabur-catalog) | capability detection, install guides and templates from the Zeabur Catalog API |
+| 4 | [`zeabur-modules`](../../crates/zeabur-modules) | each installed component's resources and what Zeabur OSS makes of them and changes in them (one module per provider) |
 | 4 | [`zeabur-timeline`](../../crates/zeabur-timeline) | a service's or a project's timeline, assembled from releases, field managers' writes, warnings and terminations |
 | 4 | [`zeabur-apply`](../../crates/zeabur-apply) | how the reviewed writes of a plan reach the cluster: their order, dry runs, sealed values, and what a refusal or a lost answer becomes |
 | 5 | [`zeabur-api`](../../crates/zeabur-api) | the HTTP API and its OpenAPI document |
@@ -73,7 +73,7 @@ Arrows point from a crate to what it may depend on (transitive edges omitted).
 | 6 | [`zeabur`](../../crates/zeabur) | **binary**: the in-cluster server |
 | 7 | [`zeaburctl`](../../crates/zeaburctl) | **binary**: the command-line tool |
 | 7 | [`zeabur-test-support`](../../crates/zeabur-test-support) | test helpers: loading the fixture cases, the cluster tests' sandbox |
-| 8 | [`xtask`](../../xtask) | **binary**, not shipped: development tasks run as `cargo xtask`: the development cluster (`scripts/dev-cluster.sh`) and Zeabur Proxy's canary (`scripts/e2e-proxy.sh`) |
+| 8 | [`xtask`](../../xtask) | **binary**, not shipped: development tasks run as `cargo xtask`: the development cluster (`scripts/dev-cluster.sh`) and project separation (`scripts/e2e-history.sh`) |
 
 Every crate has a README that is also its crate-level documentation (`cargo doc --open`).
 

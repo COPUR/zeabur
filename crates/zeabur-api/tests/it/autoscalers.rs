@@ -198,24 +198,45 @@ mod tests {
                 autoscaler("api", "api", true, None),
             ],
         );
-        let app = app(&cluster);
-        let request = json!({"changes": [{"op": "delete", "name": "web", "owned": true,
-            "resource": {"group": "apps", "version": "v1", "resource": "deployments"}}]});
-        let (status, planned) =
-            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
-        assert_eq!(status, StatusCode::OK, "{planned}");
-        let deleted: Vec<(&Value, &Value)> = planned["objects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| (&o["target"]["kind"], &o["target"]["name"]))
-            .filter(|(kind, _)| *kind == "VerticalPodAutoscaler")
-            .collect();
         assert_eq!(
-            deleted,
-            [(&json!("VerticalPodAutoscaler"), &json!("web"))],
-            "{planned}"
+            crate::support::delete_web(&cluster, "VerticalPodAutoscaler").await,
+            ["web-by-hand", "web-labelled", "api"]
         );
+    }
+
+    /// Given an autoscaler Zeabur made that does not read, deleting its service with what it made
+    /// fails and names it, and deleting another service does not.
+    #[tokio::test]
+    async fn an_autoscaler_that_does_not_read_is_not_left_behind_unsaid() {
+        let cluster = cluster();
+        serve_autoscalers(&cluster);
+        let mut odd = autoscaler("web", "web", true, None);
+        odd["spec"]["targetRef"] = json!("web");
+        add(&cluster, vec![odd, autoscaler("api", "api", true, None)]);
+        let app = app(&cluster);
+        let plan = async |name: &str| {
+            let request = json!({"changes": [{"op": "delete", "name": name, "owned": true,
+                "resource": {"group": "apps", "version": "v1", "resource": "deployments"}}]});
+            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await
+        };
+        let (status, refused) = plan("web").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert!(
+            refused.to_string().contains("VerticalPodAutoscaler"),
+            "{refused}"
+        );
+        let (status, planned) = plan("api").await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+
+        // The request may delete the autoscaler itself.
+        let both = json!({"changes": [
+            {"op": "delete", "name": "web", "owned": true,
+             "resource": {"group": "apps", "version": "v1", "resource": "deployments"}},
+            {"op": "delete", "name": "web", "resource":
+             {"group": "autoscaling.k8s.io", "version": "v1", "resource": "verticalpodautoscalers"}},
+        ]});
+        let (status, planned) = send(&app, "POST", "/api/v1/projects/shop/plan", Some(&both)).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
     }
 
     /// Given a person who may read autoscalers but not delete them, when `web` is deleted with
@@ -229,19 +250,9 @@ mod tests {
             s.refused_rights
                 .insert("delete verticalpodautoscalers".to_owned());
         });
-        let app = app(&cluster);
-        let request = json!({"changes": [{"op": "delete", "name": "web", "owned": true,
-            "resource": {"group": "apps", "version": "v1", "resource": "deployments"}}]});
-        let (status, planned) =
-            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
-        assert_eq!(status, StatusCode::OK, "{planned}");
-        assert!(
-            planned["objects"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|o| o["target"]["kind"] != "VerticalPodAutoscaler"),
-            "{planned}"
+        assert_eq!(
+            crate::support::delete_web(&cluster, "VerticalPodAutoscaler").await,
+            ["web"]
         );
     }
 
@@ -254,19 +265,9 @@ mod tests {
         let mut managed = autoscaler("web", "web", true, None);
         managed["metadata"]["labels"]["app.kubernetes.io/managed-by"] = json!("Helm");
         add(&cluster, vec![managed]);
-        let app = app(&cluster);
-        let request = json!({"changes": [{"op": "delete", "name": "web", "owned": true,
-            "resource": {"group": "apps", "version": "v1", "resource": "deployments"}}]});
-        let (status, planned) =
-            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
-        assert_eq!(status, StatusCode::OK, "{planned}");
-        assert!(
-            planned["objects"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|o| o["target"]["kind"] != "VerticalPodAutoscaler"),
-            "{planned}"
+        assert_eq!(
+            crate::support::delete_web(&cluster, "VerticalPodAutoscaler").await,
+            ["web"]
         );
     }
 
@@ -322,5 +323,24 @@ mod tests {
             "api"
         );
         assert_eq!(answer["unmeasured"].as_array().unwrap().len(), 1);
+        assert_eq!(answer["errors"], json!([]));
+    }
+
+    /// Given an autoscaler that does not read, the recommendations name it and still give the
+    /// others.
+    #[tokio::test]
+    async fn the_recommendations_name_an_autoscaler_that_does_not_read() {
+        let cluster = cluster();
+        serve_autoscalers(&cluster);
+        let mut odd = autoscaler("web", "web", true, None);
+        odd["spec"]["targetRef"] = json!("web");
+        add(&cluster, vec![odd, autoscaler("api", "api", true, None)]);
+        let app = app(&cluster);
+        let (status, answer) =
+            send(&app, "GET", "/api/v1/projects/shop/recommendations", None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["errors"][0]["details"]["name"], "web", "{answer}");
+        assert_eq!(answer["measured"][0]["workload"]["name"], "api");
+        assert_eq!(answer["unmeasured"], json!([]));
     }
 }

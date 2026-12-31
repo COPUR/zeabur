@@ -6,7 +6,7 @@ import {
   type QueryKey,
 } from "@tanstack/react-query"
 
-import { ApiError, isUnreachable, type Schemas } from "@/api/client"
+import { ApiError, isStatus, isUnreachable, type Schemas } from "@/api/client"
 import * as zeabur from "@/api/zeabur"
 
 /** `setTimeout` fires at once for a delay above 2^31 - 1 ms. */
@@ -72,6 +72,7 @@ const changed = new Map<string, number>()
 export const projectChanged = (project: string) => {
   changed.set(project, Date.now())
   void refresh(clusterDisksQuery)
+  void refresh(backupProjectsQuery)
   return refreshProject(project)
 }
 
@@ -96,7 +97,7 @@ export const projectPlanQuery = (project: string, ask: Schemas.ProjectPlanReques
   queryOptions({
     queryKey: ["plan", project, ask],
     queryFn: async ({ signal }) =>
-      await zeabur.planProject(project, { changes: ask.changes, resume: ask.resume }, { signal }),
+      await zeabur.planProject(project, { changes: ask.changes }, { signal }),
     ...reviewOnce,
   })
 
@@ -133,6 +134,14 @@ export function soon(
   return moves && paceOf(query, fast)
 }
 
+/** As `soon`, and for a while after a change made here: what moves after it counts from it. */
+export const pace: (project: string, ...asked: Parameters<typeof soon>) => number | false = (
+  project,
+  query,
+  moves,
+  errors,
+) => (changedRecently(project) ? soon(query, false, errors) || POLL : soon(query, moves, errors))
+
 export interface PollOptions {
   poll?: boolean
 }
@@ -153,6 +162,20 @@ export const projectsQuery = queryOptions({
   queryKey: ["projects"],
   queryFn: async ({ signal }) => await zeabur.listProjects({ signal }),
 })
+
+export const projectNamesQuery = queryOptions({
+  queryKey: ["projects", "names"],
+  queryFn: async ({ signal }) => await zeabur.listProjectNames({ signal }),
+})
+
+/** The role can go before the namespace. Only then do we need the project list. */
+export const deletionFallbackQuery = (error: Error | null) =>
+  queryOptions({
+    ...projectNamesQuery,
+    enabled: !!error && !isStatus(error, 404),
+    staleTime: 0,
+    refetchInterval: POLL,
+  })
 
 /** What every project uses now, for the projects page: one read, when the page opens. */
 export const projectsUsageQuery = queryOptions({
@@ -179,16 +202,28 @@ export const projectQuery = (project: string) =>
   queryOptions({
     queryKey: ["project", project],
     queryFn: async ({ signal }) => await zeabur.getProject(project, { signal }),
+    // A form that says the read failed also mounts parts that read it, and would load forever.
+    retryOnMount: false,
     select: withoutOwnedJobs,
   })
 
-type Store = Pick<Schemas.Database, "status" | "pods"> & Partial<Pick<Schemas.Database, "backups">>
+/** A project's databases, from the answer that has its services. */
+export const databasesQuery = (project: string) =>
+  queryOptions({ ...projectQuery(project), select: ({ databases }) => databases })
 
-/** Whether one of a project's databases or object stores is on its way: it changes, a member that
- * should run is not up, or a backup of it runs. As the server says it of services (`inProgress`). */
+/** A project's object stores, from the same answer. */
+export const objectStorageQuery = (project: string) =>
+  queryOptions({ ...projectQuery(project), select: ({ objectStorage }) => objectStorage })
+
+type Store = Pick<Schemas.Database, "status" | "pods"> &
+  Partial<Pick<Schemas.Database, "backups" | "restored">>
+
+/** Whether one of a project's databases is on its way: it changes, a member that should run is not
+ * up, or a backup of it runs. As the server says it of services (`inProgress`). */
 export const starting = (stores: Store[] = []) =>
   stores.some(
-    ({ status, pods, backups }) =>
+    ({ status, pods, backups, restored }) =>
+      restored?.stage === "restoring" ||
       status.health === "progress" ||
       pods.some(
         (pod) =>
@@ -204,7 +239,6 @@ const followers = [
   "alerts",
   "backups",
   "builds",
-  "database-readers",
   "events",
   "problems",
   "rollout",
@@ -213,13 +247,12 @@ const followers = [
   "usage",
   "volume-restores",
 ]
-const stores = ["databases", "object-storage"]
 
-/** Reads again, of what a page shows, all that changes with the project's objects. Its databases and
- * object stores are left out when it is they that changed: an answer can differ from the one before
+/** Reads again, of what a page shows, all that changes with the project's objects. The backups of
+ * its databases are left out when it is they that changed: an answer can differ from the one before
  * by its time alone. */
-export const refreshFollowers = (project: string, storesChanged: boolean) => {
-  const names = new Set<unknown>(storesChanged ? followers : [...followers, ...stores])
+export const refreshFollowers = (project: string, databasesChanged: boolean) => {
+  const names = new Set<unknown>(databasesChanged ? followers : [...followers, "databases"])
   return queryClient.invalidateQueries(
     {
       queryKey: ["project", project],
@@ -286,6 +319,10 @@ export const configMapsQuery = (project: string) =>
     queryFn: async ({ signal }) => await zeabur.listConfigMaps(project, { signal }),
   })
 
+/** The restore points and the other lists fail apart; each failure is read again. */
+const restoreErrors = ({ error, errors, restores }: Schemas.VolumeRestores) =>
+  [error, ...errors, ...restores.map((restore) => restore.logError)].filter((e) => !!e)
+
 export const volumeRestoresQuery = (project: string, claim: string) =>
   queryOptions({
     queryKey: ["project", project, "volume-restores", claim],
@@ -294,7 +331,29 @@ export const volumeRestoresQuery = (project: string, claim: string) =>
       soon(
         query,
         query.state.data?.restores.some((restore) => restore.outcome === "running"),
-        query.state.data?.errors,
+        query.state.data && restoreErrors(query.state.data),
+      ),
+  })
+
+/** The disks on the backups page share K8up's lists and the project's StatefulSets. */
+export const projectVolumeRestoresQuery = (project: string, claims: string[]) =>
+  queryOptions({
+    queryKey: ["project", project, "volume-restores", claims],
+    enabled: claims.length > 0,
+    queryFn: async ({ signal }) => {
+      const reads = objectLists(claims).map((names) =>
+        zeabur.listVolumeRestores(project, { claims: names }, { signal }),
+      )
+      return (await Promise.all(reads)).flatMap(({ items }) => items)
+    },
+    select: (items) => new Map(items.map(({ claim, read }) => [claim, read])),
+    refetchInterval: (query) =>
+      soon(
+        query,
+        query.state.data?.some(({ read }) =>
+          read.restores.some((restore) => restore.outcome === "running"),
+        ),
+        query.state.data?.flatMap(({ read }) => restoreErrors(read)),
       ),
   })
 
@@ -319,6 +378,8 @@ export const toolsQuery = (project: string) =>
   queryOptions({
     queryKey: ["project", project, "tools"],
     queryFn: async ({ signal }) => await zeabur.listToolsPods(project, { signal }),
+    refetchInterval: CLUSTER_POLL,
+    retry: false,
   })
 
 export interface LogOptions {
@@ -346,7 +407,7 @@ export const logsQuery = (project: string, pod: string, options: LogOptions) =>
     staleTime: 0,
   })
 
-const CLUSTER_POLL = 30_000
+export const CLUSTER_POLL = 30_000
 
 export const nodesQuery = queryOptions({
   queryKey: ["cluster", "nodes"],
@@ -491,7 +552,6 @@ export const componentUsersQuery = (id: string) =>
     retryOnMount: false,
   })
 
-/** A repository address as Zeabur Builder reads it; `422` for one it does not take. */
 /** The project's Secrets by name and the names of their keys. */
 export const secretKeysQuery = (project: string) =>
   queryOptions({
@@ -499,6 +559,7 @@ export const secretKeysQuery = (project: string) =>
     queryFn: async ({ signal }) => await zeabur.listSecretKeys(project, { signal }),
   })
 
+/** A repository address as Zeabur Builder reads it; `422` for one it does not take. */
 export const gitRepositoryQuery = (url: string) =>
   queryOptions({
     queryKey: ["git-repository", url],
@@ -533,6 +594,10 @@ export const clusterGapsQuery = queryOptions({
   staleTime: 60_000,
 })
 
+/** Reads the servers again, and the suggestions that count them. */
+export const refreshNodes = () =>
+  Promise.all([refresh(nodesQuery), refresh(clusterGapsQuery, true)])
+
 /** The policy that lets only a store's own components and Zeabur reach it; writes nothing. */
 export const storeFencePlanQuery = (name: string) =>
   queryOptions({
@@ -545,18 +610,35 @@ export async function applyStoreFence(name: string, plan: Schemas.StoreFencePlan
   return await zeabur.applyStoreFence(name, { writes: plan.writes })
 }
 
+export const buildPermissionsPlanQuery = queryOptions({
+  queryKey: [...clusterGapsQuery.queryKey, "build-permissions"],
+  queryFn: async ({ signal }) => await zeabur.planBuildPermissions({ signal }),
+  ...reviewOnce,
+})
+
+export async function applyBuildPermissions(plan: Schemas.BuildPermissionsPlan) {
+  return await zeabur.applyBuildPermissions({ writes: plan.writes })
+}
+
 export const clusterBackupsQuery = queryOptions({
   queryKey: ["cluster", "backups"],
   queryFn: async ({ signal }) => await zeabur.getClusterBackups({ signal }),
-  refetchInterval: CLUSTER_POLL,
+  refetchOnWindowFocus: "always",
+  refetchInterval: ({ state: { data } }) =>
+    !!data &&
+    [data.backups, data.restores].some(
+      (list) => "items" in list && list.items.some((run) => run.outcome === "running"),
+    ) &&
+    CLUSTER_POLL,
   retryOnMount: false,
 })
 
-/** Every project as the backups hold it. Polled slowly: it reads each project. */
+/** Every project as the backups hold it. */
 export const backupProjectsQuery = queryOptions({
   queryKey: ["cluster", "backups", "projects"],
   queryFn: async ({ signal }) => await zeabur.listClusterBackupProjects({ signal }),
-  refetchInterval: 60_000,
+  refetchOnWindowFocus: "always",
+  refetchInterval: (query) => !!query.state.data?.running && 60_000,
 })
 
 export const clusterBackupsPlanQuery = (request: Schemas.BackupsPlanRequest) =>
@@ -566,7 +648,6 @@ export const clusterBackupsPlanQuery = (request: Schemas.BackupsPlanRequest) =>
     ...reviewOnce,
   })
 
-/** The projects a backup holds that no longer exist; reading them downloads the backup's lists. */
 /** The projects only the backups still hold; reading them downloads from the location. */
 export const deletedBackupProjectsQuery = queryOptions({
   queryKey: ["cluster", "backups", "deleted-projects"],
@@ -840,13 +921,6 @@ export const serviceTimelineQuery = (project: string, kind: string, name: string
     refetchInterval: (query) => soon(query),
   })
 
-export const projectTimelineQuery = (project: string) =>
-  queryOptions({
-    queryKey: ["project", project, "timeline"],
-    queryFn: async ({ signal }) => await zeabur.getProjectTimeline(project, undefined, { signal }),
-    refetchInterval: (query) => soon(query),
-  })
-
 /** What people and tools changed in the project, or in one workload of it ("Deployment/web"). */
 export const projectChangesQuery = (project: string, workload?: string) =>
   queryOptions({
@@ -892,6 +966,14 @@ export const clusterProblemsQuery = queryOptions({
   refetchOnWindowFocus: "always",
 })
 
+/** Only an unready server or one with a reported problem can have affected services. */
+export const serverProblemsQuery = (node: Pick<Schemas.NodeView, "conditions">, problem: boolean) =>
+  queryOptions({
+    ...clusterProblemsQuery,
+    enabled:
+      problem || node.conditions.find((condition) => condition.type === "Ready")?.status !== "True",
+  })
+
 /** Same origin, so EventSource sends the cookie. */
 export function followUrl(project: string, pod: string, options: LogOptions): string {
   return zeabur.getFollowPodLogsUrl(project, pod, {
@@ -910,10 +992,16 @@ export const buildsQuery = (project: string) =>
   })
 
 /** `phase` is in the key, so a run that finishes between two polls reads its final phases once. */
-export const buildPhasesQuery = (project: string, run: string, phase: string | null | undefined) =>
+export const buildPhasesQuery = (
+  project: string,
+  run: string,
+  phase: string | null | undefined,
+  finished: boolean,
+) =>
   queryOptions({
     queryKey: ["project", project, "builds", run, "phases", phase],
     queryFn: async ({ signal }) => await zeabur.getBuildRunPhases(project, run, { signal }),
+    refetchInterval: (query) => !finished && soon(query, true, [], 3_000),
   })
 
 export const backupsQuery = (project: string) =>
@@ -959,23 +1047,14 @@ export const clusterAlertsQuery = queryOptions({
   refetchInterval: CLUSTER_POLL,
 })
 
-export const databasesQuery = (project: string) =>
+/** A project's databases with their backups and restores, for the page of a database and the backup
+ * screens. A page that only lists them reads `databasesQuery`. */
+export const databaseBackupsQuery = (project: string) =>
   queryOptions({
     queryKey: ["project", project, "databases"],
     queryFn: async ({ signal }) => await zeabur.getProjectDatabases(project, { signal }),
     refetchInterval: (query) =>
-      soon(query, starting(query.state.data?.items), query.state.data?.errors),
-  })
-
-/** The services that read one database. */
-export const databaseReadersQuery = (
-  project: string,
-  { engine, name }: Pick<Schemas.Database, "engine" | "name">,
-) =>
-  queryOptions({
-    queryKey: ["project", project, "database-readers", engine, name],
-    queryFn: async ({ signal }) =>
-      await zeabur.getDatabaseReaders(project, engine, name, { signal }),
+      pace(project, query, starting(query.state.data?.items), query.state.data?.errors),
   })
 
 export const networkPresetsQuery = (project: string, service: string) =>
@@ -1002,9 +1081,10 @@ export const usageQuery = (project: string) =>
     refetchInterval: 15_000,
   })
 
-/** What the Vertical Pod Autoscaler's recommender suggests for the project's services. */
-export const uptimeQuery = (project: string, url: string[]) =>
+/** The current uptime checks of the visible domains. */
+export const uptimeQuery = (project: string, url: string[], shown: boolean) =>
   queryOptions({
+    enabled: shown,
     queryKey: ["project", project, "uptime", url],
     queryFn: async ({ signal }) => await zeabur.getProjectUptime(project, { url }, { signal }),
     // One check a minute.
@@ -1013,8 +1093,14 @@ export const uptimeQuery = (project: string, url: string[]) =>
   })
 
 /** What the regular check of one URL measured over a range. */
-export const uptimeHistoryQuery = (project: string, url: string, range: "24h" | "7d") =>
+export const uptimeHistoryQuery = (
+  project: string,
+  url: string,
+  range: "24h" | "7d",
+  shown: boolean,
+) =>
   queryOptions({
+    enabled: shown,
     queryKey: ["project", project, "uptime-history", url, range],
     queryFn: async ({ signal }) =>
       await zeabur.getDomainUptimeHistory(project, { url, range }, { signal }),
@@ -1094,6 +1180,25 @@ export const requestsQuery = (
     refetchInterval: range === "1h" ? 30_000 : false,
   })
 
+/** One request to the service's public address. It opens someone's site, so it is not repeated. */
+export const siteResponseQuery = (project: string, kind: string, name: string) =>
+  queryOptions({
+    queryKey: ["project", project, "response", kind, name],
+    queryFn: async ({ signal }) =>
+      await zeabur.getServiceResponse(project, kind.toLowerCase(), name, { signal }),
+    staleTime: 60_000,
+    retry: false,
+  })
+
+/** The attacks on the project's hosts. The read runs a command in a Pod and can take seconds. */
+export const projectAttacksQuery = (project: string) =>
+  queryOptions({
+    queryKey: ["project", project, "attacks"],
+    queryFn: async ({ signal }) => await zeabur.getProjectAttacks(project, { signal }),
+    staleTime: 5 * 60_000,
+    retry: false,
+  })
+
 /** The requests Traefik sent to a service, one by one. Read again only when asked, so the list does
  * not move while someone reads it. */
 export const requestLogQuery = (
@@ -1156,14 +1261,31 @@ export const metricsStoreQuery = queryOptions({
 })
 
 /** What an image declares (its ports, its user), read from its registry; `unreadable` says why
- * not. A `POST`, since it may carry registry credentials. */
-/** `turn` tells requests apart in the key, which the cache keeps, so the login stays out of it. */
+ * not. A `POST`, since it may carry registry credentials.
+ * `turn` tells requests apart in the key, which the cache keeps, so the login stays out of it. */
 export const imageInspectionQuery = (project: string, body: Schemas.InspectRequest, turn: number) =>
   queryOptions({
     queryKey: ["project", project, "image", body.image, turn],
     queryFn: async ({ signal }) => await zeabur.inspectImage(project, body, { signal }),
     staleTime: 5 * 60_000,
     gcTime: 0,
+    retry: false,
+  })
+
+/** The image's own command, read with the first of the pull secrets, or none, that opens it; `null`
+ * when none does. */
+export const imageCommandQuery = (project: string, image: string, secrets: readonly string[]) =>
+  queryOptions({
+    queryKey: ["project", project, "image-command", image, secrets],
+    queryFn: async ({ signal }) => {
+      const pulls = secrets.map((name) => ({ type: "secret" as const, name }))
+      for (const pull of [...pulls, undefined]) {
+        const read = await zeabur.inspectImage(project, { image, pull }, { signal })
+        if (!read.unreadable) return { entrypoint: read.entrypoint, cmd: read.cmd }
+      }
+      return null
+    },
+    staleTime: 5 * 60_000,
     retry: false,
   })
 
@@ -1205,12 +1327,4 @@ export const terminalAccessQuery = (project: string) =>
     queryKey: ["project", project, "terminal-access"],
     queryFn: async ({ signal }) => await zeabur.getTerminalAccessRequest(project, { signal }),
     staleTime: Infinity,
-  })
-
-export const objectStorageQuery = (project: string) =>
-  queryOptions({
-    queryKey: ["project", project, "object-storage"],
-    queryFn: async ({ signal }) => await zeabur.getProjectObjectStorage(project, { signal }),
-    refetchInterval: (query) =>
-      soon(query, starting(query.state.data?.items), query.state.data?.errors),
   })

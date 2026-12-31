@@ -1,6 +1,7 @@
 import type { Page, Route } from "@playwright/test"
 
 import type { Schemas } from "../../src/api/client"
+import { noAnswer, unreadDatabases } from "../api"
 import { comeBack, expect, test } from "../fixtures"
 
 /** Serves shop's Postgres as `change` makes it. */
@@ -16,9 +17,18 @@ async function postgres(page: Page, change: (db: Schemas.Database) => Schemas.Da
 }
 
 test("a project that does not exist says so and leads to the projects", async ({ page }) => {
+  await page.goto("/projects/shop")
+  const sidebar = page.getByRole("navigation", { name: "Project sections" })
+  const pages = sidebar.getByRole("link", {
+    name: /^(Create service|Settings|Overview|Data|Changes)$/,
+  })
+  await expect(sidebar.getByRole("link", { name: "Create service" })).toBeVisible()
   await page.goto("/projects/nowhere")
   const main = page.getByRole("main")
   await expect(main).toContainText("There's no project named nowhere")
+  await expect(sidebar.getByRole("link", { name: "Projects", exact: true })).toBeVisible()
+  await expect(sidebar.getByRole("button", { name: "Switch project" })).toBeVisible()
+  await expect(pages).toHaveCount(0)
   await main.getByRole("link", { name: "Back to projects" }).click()
   await expect(page).toHaveURL(/\/projects$/)
 })
@@ -50,7 +60,7 @@ test("Home reads the problems again when the person comes back to it, not on a t
   await page.goto("/")
   const state = page.getByRole("region", { name: "Status" })
   await expect(state).toContainText("rolling out")
-  await expect(state).not.toContainText("couldn't check everything")
+  await expect(state).not.toContainText("Some checks failed to load (cluster problems)")
   const first = reads
   await page.clock.runFor("02:00")
   expect(reads).toBe(first)
@@ -60,13 +70,17 @@ test("Home reads the problems again when the person comes back to it, not on a t
   // The failed read is retried a few times before it counts.
   await expect(async () => {
     await page.clock.runFor(10_000)
-    await expect(state).toContainText("couldn't check everything", { timeout: 500 })
+    await expect(state).toContainText("Some checks failed to load (cluster problems)", {
+      timeout: 500,
+    })
   }).toPass()
 })
 
 /** Opens a project whose backups fail and waits until all of its page is there. The line about the
  * backups comes last, and "Needs attention" is drawn anew with it: when the clock moved before, that
- * reads the project's problems again, and a check of a domain that is on its way times out. */
+ * reads the project's problems again, and a check of a domain that is on its way times out. Parts
+ * that load while the browser is idle come after that line, and read the project again too when the
+ * clock moved before them. */
 async function openWhole(page: Page, project: string) {
   await page.goto(`/projects/${project}`)
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible()
@@ -82,7 +96,7 @@ async function openWhole(page: Page, project: string) {
 async function countReads(
   page: Page,
   project: string,
-  change: () => Partial<Schemas.ProjectDocument>,
+  change: () => Partial<Schemas.ProjectWithStores>,
 ) {
   const reads = { project: 0, problems: 0 }
   const url = `/api/v1/projects/${project}`
@@ -99,79 +113,84 @@ async function countReads(
   return reads
 }
 
-test("a project's page reads again while something moves and stops when it is done", async ({
-  page,
-}) => {
-  await page.clock.install()
-  let moving = true
-  const reads = await countReads(page, "internal-tools", () => ({ inProgress: moving }))
-  await openWhole(page, "internal-tools")
-  const first = { ...reads }
-  await expect(async () => {
-    await page.clock.runFor(5_000)
-    expect(reads.project).toBeGreaterThan(first.project + 1)
-  }).toPass()
+const unavailable = { code: 503, reason: "ServiceUnavailable", message: "No answer" }
+const refused = { code: 403, reason: "Forbidden", message: "Refused" }
+for (const { title, inProgress, errors, finalErrors } of [
+  {
+    title: "a project's page reads again while something moves and stops when it is done",
+    inProgress: true,
+    errors: [],
+    finalErrors: [],
+  },
+  {
+    title: "a project's page reads on until the cluster answers in full",
+    inProgress: false,
+    errors: [unavailable],
+    finalErrors: [],
+  },
+  {
+    title: "a project's page reads on until the cluster refuses access",
+    inProgress: false,
+    errors: [unavailable],
+    finalErrors: [refused],
+  },
+]) {
+  test(title, async ({ page }) => {
+    await page.clock.install()
+    let project = { inProgress, errors }
+    const reads = await countReads(page, "internal-tools", () => project)
+    await openWhole(page, "internal-tools")
+    const first = reads.project
+    await expect(async () => {
+      await page.clock.runFor(5_000)
+      expect(reads.project).toBeGreaterThan(first + 1)
+    }).toPass()
 
-  // The read that finds it done also reads its problems again.
-  moving = false
-  await expect(async () => {
-    await page.clock.runFor(5_000)
-    expect(reads.problems).toBeGreaterThan(first.problems)
-  }).toPass()
-  const done = { ...reads }
-  await page.clock.runFor("02:00")
-  expect(reads).toEqual(done)
-})
-
-test("a project's page reads on until the cluster answers in full", async ({ page }) => {
-  await page.clock.install()
-  let errors: Schemas.Status[] = [{ code: 503, reason: "ServiceUnavailable", message: "No answer" }]
-  const reads = await countReads(page, "internal-tools", () => ({ errors }))
-  await openWhole(page, "internal-tools")
-  const first = { ...reads }
-  await expect(async () => {
-    await page.clock.runFor(5_000)
-    expect(reads.project).toBeGreaterThan(first.project + 1)
-  }).toPass()
-
-  // A refusal stays: another read says the same.
-  errors = [{ code: 403, reason: "Forbidden", message: "Refused" }]
-  const before = reads.problems
-  await expect(async () => {
-    await page.clock.runFor(5_000)
-    expect(reads.problems).toBeGreaterThan(before)
-  }).toPass()
-  const done = { ...reads }
-  await page.clock.runFor("02:00")
-  expect(reads).toEqual(done)
-})
+    const complete = page.waitForResponse(async (response) => {
+      if (!response.url().endsWith("/api/v1/projects/internal-tools")) return false
+      const body = (await response.json()) as Schemas.ProjectDocument
+      return !body.inProgress && body.errors[0]?.code === finalErrors[0]?.code
+    })
+    project = { inProgress: false, errors: finalErrors }
+    const before = reads.problems
+    await expect(async () => {
+      await page.clock.runFor(5_000)
+      expect(reads.problems).toBeGreaterThan(before)
+    }).toPass()
+    const response = await complete
+    expect(response.ok()).toBe(true)
+    expect((await response.json()).errors).toEqual(finalErrors)
+    const done = { ...reads }
+    await page.clock.runFor("02:00")
+    expect(reads).toEqual(done)
+  })
+}
 
 test("a database that could not be read shows once the cluster answers", async ({ page }) => {
   await page.clock.install()
-  const url = "**/api/v1/projects/internal-tools/databases"
-  let reads = 0
-  await page.route(url, async (route) => {
-    reads += 1
-    await route.abort()
-  })
-  await countReads(page, "internal-tools", () => ({}))
-  await page.goto("/projects/internal-tools")
-  await expect(page.getByRole("heading", { level: 1 })).toBeVisible()
-  // The first read and its retries.
-  await expect(async () => {
-    await page.clock.runFor(5_000)
-    expect(reads).toBeGreaterThan(3)
-  }).toPass()
-
-  await page.unroute(url)
-  const answered = page.waitForResponse(url)
+  await unreadDatabases(page, "shop", noAnswer)
+  await page.goto("/projects/shop?view=list")
+  const main = page.getByRole("main")
+  await expect(main).toContainText("PostgreSQL databases may be missing here")
+  await page.unrouteAll()
   await page.clock.runFor(30_000)
-  expect((await answered).ok()).toBe(true)
+  await expect(main.getByRole("link", { name: "orders" }).first()).toBeVisible()
+  await expect(main).not.toContainText("may be missing here")
 })
 
 test("a database restorable to any time does not keep an idle page reading", async ({ page }) => {
   await page.clock.install()
-  const reads = await countReads(page, "internal-tools", () => ({}))
+  const listed = (await (
+    await page.request.get("/api/v1/projects/shop")
+  ).json()) as Schemas.ProjectWithStores
+  const reads = await countReads(page, "internal-tools", () => ({
+    databases: {
+      ...listed.databases,
+      items: listed.databases.items
+        .slice(0, 1)
+        .map((d) => ({ ...d, status: { ...d.status, health: "ok" as const }, pods: [] })),
+    },
+  }))
   const path = "/api/v1/projects/internal-tools/databases"
   const list = (await (await page.request.get(path)).json()) as Schemas.ProjectDatabases
   const shop = (await (
@@ -193,13 +212,55 @@ test("a database restorable to any time does not keep an idle page reading", asy
     }))
     await route.fulfill({ json: { ...list, items } })
   })
-  await openWhole(page, "internal-tools")
-  await expect.poll(() => asked).toBeGreaterThan(0)
+  await page.goto("/projects/internal-tools/data?tab=backups")
+  await expect(page.getByRole("main")).toContainText("orders")
+  // A read still open when the person comes back is not made again.
+  await page.waitForLoadState("networkidle")
+  expect(asked).toBe(1)
   await comeBack(page)
   await expect.poll(() => reads.project).toBe(2)
   await page.clock.runFor("02:00")
   expect(asked).toBe(2)
   expect(reads.project).toBe(2)
+})
+
+test("a backup that ran on a page the person left does not keep the project reading", async ({
+  page,
+}) => {
+  await page.clock.install()
+  const reads = await countReads(page, "internal-tools", () => ({}))
+  const shop = (await (
+    await page.request.get("/api/v1/projects/shop/databases")
+  ).json()) as Schemas.ProjectDatabases
+  await page.route("**/api/v1/projects/internal-tools/databases", (route) =>
+    route.fulfill({
+      json: {
+        ...shop,
+        items: shop.items.slice(0, 1).map((database) => ({
+          ...database,
+          backups: {
+            ...database.backups,
+            runs: database.backups.runs
+              .slice(0, 1)
+              .map((run) => ({ ...run, outcome: "running" as const })),
+          },
+        })),
+      },
+    }),
+  )
+  await page.goto("/projects/internal-tools/data?tab=backups")
+  await expect(page.getByRole("main")).toContainText("orders")
+  await page.waitForLoadState("networkidle")
+  await page
+    .getByRole("navigation", { name: "Project sections" })
+    .getByRole("link", { name: "Overview" })
+    .click()
+  await expect(page).toHaveURL(/\/internal-tools$/)
+  await expect(page.getByRole("region", { name: "Needs attention" })).toBeVisible()
+  await page.waitForLoadState("networkidle")
+  const before = reads.project
+  await page.clock.runFor("02:00")
+  expect(reads.project).toBe(before)
 })
 
 test("a project's page where nothing moves reads again when the person comes back", async ({
@@ -209,8 +270,6 @@ test("a project's page where nothing moves reads again when the person comes bac
   const reads = await countReads(page, "internal-tools", () => ({}))
   await openWhole(page, "internal-tools")
   await expect.poll(() => reads.problems).toBe(1)
-  // A part that mounts later would read again by itself.
-  await page.waitForLoadState("networkidle")
   await page.clock.runFor("02:00")
   expect(reads).toEqual({ project: 1, problems: 1 })
 
@@ -265,7 +324,7 @@ test("a database that starts says so once", async ({ page }) => {
     status: { health: "progress", word: "rollingOut" },
   }))
   const main = page.getByRole("main")
-  await expect(main.getByText(/^Starting/)).toHaveCount(1)
+  await expect(main.getByText(/^Rolling out/)).toHaveCount(1)
 })
 
 test("a database whose backups have no storage does not deny the ones listed", async ({ page }) => {
@@ -294,10 +353,11 @@ const refuseCopies = (page: Page) =>
 test("a copy the browser refuses shows its text selected", async ({ page }) => {
   await refuseCopies(page)
   await page.goto("/projects/shop/services/Deployment/web")
-  await page.getByRole("button", { name: "More" }).last().click()
+  await page.locator("main").getByRole("button", { name: "More", exact: true }).click()
   await page.getByRole("menuitem", { name: "Copy name for kubectl" }).click()
   const field = page.getByRole("textbox", { name: "Text to copy" })
   await expect(field).toHaveValue("deployment/web")
+  await expect(page.getByRole("menu")).toHaveCount(0)
   await expect(field).toBeFocused()
   const selected = await field.evaluate((node: HTMLTextAreaElement) =>
     node.value.slice(node.selectionStart, node.selectionEnd),
@@ -309,7 +369,7 @@ test("an invitation whose copy the browser refuses is copied by hand", async ({ 
   await refuseCopies(page)
   await page.goto("/members")
   await page.getByRole("button", { name: "Invite member" }).click()
-  await page.getByRole("textbox", { name: "User name" }).fill("erin")
+  await page.getByRole("textbox", { name: "Username" }).fill("erin")
   await page.getByRole("button", { name: "Review changes" }).click()
   await page.getByRole("button", { name: "Invite erin" }).click()
   const invitation = page.getByRole("dialog", { name: "Link for erin" })

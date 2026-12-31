@@ -20,6 +20,7 @@ pub mod alertmanager;
 pub mod backups;
 pub mod blackbox_exporter;
 pub mod cert_manager;
+pub mod changes;
 pub mod cloudnative_pg;
 pub mod database_backups;
 pub mod database_restore;
@@ -61,22 +62,6 @@ pub struct Module {
     /// The HTTP APIs it reads from a Service, through kube-apiserver's service proxy. Which
     /// Service is a setting, not the module's.
     pub http: &'static [HttpApi],
-}
-
-impl Module {
-    /// The group versions whose presence in discovery means the component is installed: those
-    /// of the resources it reads.
-    #[must_use]
-    pub fn group_versions(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .reads
-            .iter()
-            .map(|r| r.resource().api_version())
-            .collect();
-        out.sort();
-        out.dedup();
-        out
-    }
 }
 
 /// A resource a module reads, and where.

@@ -1,6 +1,6 @@
 //! The whole namespace as a project.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::core::v1::{
     ConfigMap, PersistentVolumeClaim, PodSpec, Probe, ResourceRequirements, Secret,
@@ -13,14 +13,15 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use zeabur_model::adapters::provenance::{detect_tool, managed_by};
 use zeabur_model::adapters::{Conventions, error_pages, label, traefik};
 use zeabur_model::http_route::{
-    HttpRoute, HttpRouteRules, HttpRouteRulesBackendRefs, PathMatchType,
+    HttpRoute, HttpRouteRules, HttpRouteRulesBackendRefs, PathMatchType, maintenance_backend,
 };
-use zeabur_model::kernel::names::public_port_of;
+use zeabur_model::kernel::names::{LABEL_SERVICE, public_port_of};
 use zeabur_model::{
     Attribution, Container, ContainerResources, Endpoint, NamespaceAttribution, ObjectReference,
     OpenedPort, PageServer, PodSecurityLevel, ProbeHandler, ProbeSummary, Probes, Project,
     Provenance, Resource, ResourceKind, ResourceList, Route, RouteMiddleware, RouteRule, RouteTls,
-    RunAs, Service, ServiceRole, TransportProtocol, WorkloadRef, WorkloadSelector,
+    RunAs, Service, ServiceRole, StartCommand, TransportProtocol, WorkloadRef, WorkloadSelector,
+    tls_entry,
 };
 
 use crate::attribution::{attribution_of, ingress_backends, relations_of};
@@ -152,9 +153,30 @@ fn by_name<T>(items: impl Iterator<Item = T>, name: impl Fn(&T) -> &String) -> V
 /// Service selects every workload.
 struct Index<'a> {
     objects: ByName<'a>,
+    newest: BTreeMap<&'a str, Workload<'a>>,
     pods: WorkloadPods<'a>,
+    replaced: BTreeSet<&'a str>,
     endpoints: BTreeMap<&'a WorkloadRef, Vec<&'a str>>,
     routes: BTreeMap<&'a WorkloadRef, Vec<&'a str>>,
+}
+
+fn newest_runs(snapshot: &Snapshot) -> BTreeMap<&str, Workload<'_>> {
+    use crate::owners::{created, run_order};
+    let mut runs = BTreeMap::new();
+    for job in &snapshot.jobs {
+        let Some(owner) = crate::pods::controller(&job.metadata).filter(|o| o.kind == "CronJob")
+        else {
+            continue;
+        };
+        let run = Workload::Job(job);
+        let latest = runs.entry(owner.uid.as_str()).or_insert(run);
+        if run_order(created(run.meta()), run.name())
+            > run_order(created(latest.meta()), latest.name())
+        {
+            *latest = run;
+        }
+    }
+    runs
 }
 
 impl<'a> Index<'a> {
@@ -179,10 +201,46 @@ impl<'a> Index<'a> {
         }
         Self {
             objects: ByName::new(snapshot),
+            newest: newest_runs(snapshot),
             pods: WorkloadPods::new(snapshot),
+            replaced: crate::replaced_pods(snapshot),
             endpoints,
             routes,
         }
+    }
+
+    fn status(
+        &self,
+        snapshot: &Snapshot,
+        workload: Workload<'_>,
+        summary: &zeabur_model::WorkloadSummary,
+        pods: &[zeabur_model::PodSummary],
+    ) -> zeabur_model::ServiceStatus {
+        let stage = crate::workload::stage(snapshot, workload);
+        if let Workload::CronJob(cron) = workload
+            && let Some(job) = cron
+                .metadata
+                .uid
+                .as_deref()
+                .and_then(|uid| self.newest.get(uid))
+                .copied()
+        {
+            let run = crate::workload::stage(snapshot, job);
+            if run == crate::Stage::Completed {
+                return crate::health::status(summary, stage, &[], snapshot.now);
+            }
+            let current = summaries(snapshot, self.pods.of(job));
+            let stage = if run == crate::Stage::Failed {
+                run
+            } else {
+                stage
+            };
+            return crate::health::status(summary, stage, &current, snapshot.now);
+        }
+        let current = pods
+            .iter()
+            .filter(|pod| !self.replaced.contains(pod.name.as_str()));
+        crate::health::status(summary, stage, current, snapshot.now)
     }
 
     /// The names of the Services or Ingresses in `by_owner` that `owner` is an owner of, sorted,
@@ -260,10 +318,12 @@ fn lets_root_run(spec: &PodSpec) -> bool {
 
 /// The Service port that `object` opens to the internet, when it is a public port.
 ///
-/// A public port is a `LoadBalancer` Service with a [public name][public_port_of] and one port.
+/// A public port is a `LoadBalancer` Service with a [public name][public_port_of], one port
+/// and the workload label [`LABEL_SERVICE`].
 #[must_use]
 pub fn opened_port(object: &KubeService) -> Option<OpenedPort> {
     let (service, port) = public_port_of(name_of(&object.metadata))?;
+    label(object.metadata.labels.as_ref(), LABEL_SERVICE)?;
     let spec = object.spec.as_ref()?;
     let [only] = spec.ports.as_deref()? else {
         return None;
@@ -305,39 +365,37 @@ fn route(object: &Ingress, mut maintenance: Vec<String>) -> Route {
         .collect();
     backends.sort();
     backends.dedup();
-    let mut tls_hosts: Vec<String> = object
-        .spec
-        .iter()
-        .flat_map(|spec| spec.tls.iter().flatten())
-        .flat_map(|tls| tls.hosts.iter().flatten().cloned())
-        .collect();
-    tls_hosts.sort();
-    tls_hosts.dedup();
-    let mut tls: Vec<RouteTls> = object
-        .spec
-        .iter()
-        .flat_map(|spec| spec.tls.iter().flatten())
-        .flat_map(|entry| {
-            entry.hosts.iter().flatten().map(|host| RouteTls {
-                host: host.clone(),
-                secret_name: entry.secret_name.clone(),
-            })
-        })
-        .collect();
-    tls.sort_by(|a, b| a.host.cmp(&b.host));
-    tls.dedup_by(|a, b| a.host == b.host);
-    let issuer = object.metadata.annotations.as_ref().and_then(|a| {
-        a.get("cert-manager.io/cluster-issuer")
-            .or_else(|| a.get("cert-manager.io/issuer"))
-            .cloned()
-    });
-    let middlewares = traefik::middlewares(&object.metadata);
     let hostnames: Vec<String> = object
         .spec
         .iter()
         .flat_map(|spec| spec.rules.iter().flatten())
         .filter_map(|rule| rule.host.clone())
         .collect();
+    let entries = object
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.tls.as_deref())
+        .unwrap_or_default();
+    let tls_hosts: BTreeSet<&String> = entries
+        .iter()
+        .flat_map(|entry| entry.hosts.iter().flatten())
+        .chain(&hostnames)
+        .collect();
+    let tls: Vec<RouteTls> = tls_hosts
+        .into_iter()
+        .filter_map(|host| {
+            Some(RouteTls {
+                host: host.clone(),
+                secret_name: tls_entry(entries, host)?.1.secret_name.clone(),
+            })
+        })
+        .collect();
+    let issuer = object.metadata.annotations.as_ref().and_then(|a| {
+        a.get("cert-manager.io/cluster-issuer")
+            .or_else(|| a.get("cert-manager.io/issuer"))
+            .cloned()
+    });
+    let middlewares = traefik::middlewares(&object.metadata);
     let mut redirects: Vec<RouteMiddleware> = hostnames
         .iter()
         .filter_map(|host| {
@@ -381,7 +439,7 @@ fn route(object: &Ingress, mut maintenance: Vec<String>) -> Route {
         backends,
         class: ingress_class(object),
         rules: route_rules(object),
-        tls_hosts,
+        tls_hosts: tls.iter().map(|entry| entry.host.clone()).collect(),
         redirects,
         basic_auth,
         ip_allow,
@@ -403,11 +461,20 @@ fn route(object: &Ingress, mut maintenance: Vec<String>) -> Route {
 ///
 /// Each is named by the services whose Kubernetes Services it sends to. A route named as an Ingress
 /// is left out: the document names routes by name alone.
-pub fn with_http_routes(project: &mut Project, http_routes: &[HttpRoute]) {
-    let page = project.page_server.as_ref().map(|p| p.service.clone());
+pub fn with_http_routes(
+    project: &mut Project,
+    http_routes: &[HttpRoute],
+    services: &[KubeService],
+) {
+    let page = project.page_server.as_ref().and_then(|p| {
+        services
+            .iter()
+            .find(|s| name_of(&s.metadata) == p.service)
+            .and_then(error_pages::page_server)
+    });
     for route in http_routes
         .iter()
-        .filter_map(|r| http_route(r, page.as_deref()))
+        .filter_map(|r| http_route(r, page.as_ref()))
     {
         if project.route(&route.name).is_some() {
             continue;
@@ -431,26 +498,26 @@ pub fn with_http_routes(project: &mut Project, http_routes: &[HttpRoute]) {
 
 /// An `HTTPRoute` as a route. While it shows the maintenance page of page server `page`, its
 /// other `backendRefs` have weight 0 and still name the services it returns to.
-fn http_route(object: &HttpRoute, page: Option<&str>) -> Option<Route> {
+fn http_route(object: &HttpRoute, page: Option<&error_pages::PageServer>) -> Option<Route> {
     let meta = &object.metadata;
     let name = meta.name.clone()?;
     let hostnames = object.spec.hostnames.clone().unwrap_or_default();
     let rules = object.spec.rules.as_deref().unwrap_or_default();
-    let page_refs: Vec<&HttpRouteRulesBackendRefs> = rules
+    let maintenance =
+        |b: &HttpRouteRulesBackendRefs| maintenance_backend(b, meta.namespace.as_deref(), page);
+    let shown = rules
         .iter()
-        .flat_map(|rule| page_refs(rule.backend_refs.as_deref().unwrap_or_default(), page))
-        .collect();
-    let route_rules = http_route_rules(&name, &hostnames, rules, &|b| page_refs.contains(&b));
+        .flat_map(|rule| rule.backend_refs.iter().flatten())
+        .any(maintenance);
+    let route_rules = http_route_rules(&name, &hostnames, rules, &|b| {
+        maintenance(b) || !zeabur_model::http_route::is_local_service(b, meta.namespace.as_deref())
+    });
     let mut backends: Vec<String> = route_rules.iter().map(|r| r.service.clone()).collect();
     backends.sort();
     backends.dedup();
     let redirects = http_route_redirects(&name, &hostnames, rules);
     Some(Route {
-        maintenance: if page_refs.is_empty() {
-            Vec::new()
-        } else {
-            hostnames.clone()
-        },
+        maintenance: if shown { hostnames.clone() } else { Vec::new() },
         hostnames,
         backends,
         class: None,
@@ -467,30 +534,6 @@ fn http_route(object: &HttpRoute, page: Option<&str>) -> Option<Route> {
         origin: ObjectReference::object("HTTPRoute", &name),
         name,
     })
-}
-
-/// The `backendRefs` among `refs` that send to page server `page`. When the page server is not
-/// known, it is the one of weight 1 next to others of weight 0, as maintenance leaves them.
-fn page_refs<'v>(
-    refs: &'v [HttpRouteRulesBackendRefs],
-    page: Option<&str>,
-) -> Vec<&'v HttpRouteRulesBackendRefs> {
-    let weight = |b: &HttpRouteRulesBackendRefs| b.weight.unwrap_or(1);
-    page.map_or_else(
-        || {
-            let shown: Vec<&HttpRouteRulesBackendRefs> =
-                refs.iter().filter(|b| weight(b) != 0).collect();
-            match shown.as_slice() {
-                [one] if refs.len() > 1 && weight(one) == 1 => vec![*one],
-                _ => Vec::new(),
-            }
-        },
-        |page| {
-            refs.iter()
-                .filter(|b| b.name.as_deref() == Some(page))
-                .collect()
-        },
-    )
 }
 
 /// The rules of `HTTPRoute` `name` that send to a Service of its namespace, for each hostname and
@@ -527,11 +570,7 @@ fn http_route_rules(
             let Some(service) = backend.name.as_deref().filter(|n| !n.is_empty()) else {
                 continue;
             };
-            let local = !skipped(backend)
-                && backend.namespace.is_none()
-                && backend.group.as_deref().unwrap_or_default().is_empty()
-                && backend.kind.as_deref().unwrap_or("Service") == "Service";
-            if !local {
+            if skipped(backend) {
                 continue;
             }
             for host in &hosts {
@@ -608,6 +647,7 @@ fn service<'a>(
                 name: name.to_owned(),
                 image: view.image.map(str::to_owned),
                 init: view.is_init(),
+                start_command: StartCommand::of(view.command, view.args, view.env, view.env_from),
                 env: env(workload, name)?,
                 imported_env: env_from_in(
                     snapshot,
@@ -638,12 +678,7 @@ fn service<'a>(
         .and_then(|spec| security_profile(spec, &violations));
     let mut service = Service {
         id: zeabur_model::id::service(&snapshot.namespace, me.kind, &me.name),
-        status: crate::health::status(
-            &summary,
-            crate::workload::stage(snapshot, workload),
-            &pods,
-            snapshot.now,
-        ),
+        status: index.status(snapshot, workload, &summary, &pods),
         display_name: zeabur_model::display_name(workload.meta().annotations.as_ref(), conventions),
         app_name: label(workload.meta().labels.as_ref(), "app.kubernetes.io/name")
             .filter(|name| *name != workload.name())
@@ -651,6 +686,14 @@ fn service<'a>(
         workload: summary,
         pods,
         containers: projected,
+        image_pull_secrets: workload
+            .pod_spec()
+            .and_then(|spec| spec.image_pull_secrets.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|secret| secret.name.clone())
+            .collect(),
+        build_sources: BTreeMap::new(),
         endpoint_names: Index::names(&index.endpoints, &me),
         route_names: Index::names(&index.routes, &me),
         data_store: None,
@@ -757,35 +800,27 @@ fn probes([liveness, readiness, startup]: [Option<&Probe>; 3]) -> Option<Probes>
 
 /// What a probe checks; `None` for a probe with no handler, which Kubernetes rejects.
 fn probe(probe: &Probe) -> Option<ProbeSummary> {
-    let port = |port: &IntOrString| match port {
+    let written = |port: &IntOrString| match port {
         IntOrString::Int(number) => number.to_string(),
         IntOrString::String(name) => name.clone(),
     };
-    if let Some(http) = &probe.http_get {
-        return Some(ProbeSummary {
-            handler: ProbeHandler::Http,
-            port: Some(port(&http.port)),
-            path: http.path.clone(),
-        });
-    }
-    if let Some(tcp) = &probe.tcp_socket {
-        return Some(ProbeSummary {
-            handler: ProbeHandler::Tcp,
-            port: Some(port(&tcp.port)),
-            path: None,
-        });
-    }
-    if let Some(grpc) = &probe.grpc {
-        return Some(ProbeSummary {
-            handler: ProbeHandler::Grpc,
-            port: Some(grpc.port.to_string()),
-            path: None,
-        });
-    }
-    probe.exec.as_ref().map(|_| ProbeSummary {
-        handler: ProbeHandler::Exec,
-        port: None,
-        path: None,
+    let (handler, port) = if let Some(http) = &probe.http_get {
+        (ProbeHandler::HttpGet, Some(written(&http.port)))
+    } else if let Some(tcp) = &probe.tcp_socket {
+        (ProbeHandler::TcpSocket, Some(written(&tcp.port)))
+    } else if let Some(grpc) = &probe.grpc {
+        (ProbeHandler::Grpc, Some(grpc.port.to_string()))
+    } else {
+        probe.exec.as_ref()?;
+        (ProbeHandler::Exec, None)
+    };
+    Some(ProbeSummary {
+        handler,
+        port,
+        path: probe.http_get.as_ref().and_then(|http| http.path.clone()),
+        command: probe.exec.as_ref().and_then(|exec| exec.command.clone()),
+        period_seconds: probe.period_seconds,
+        failure_threshold: probe.failure_threshold,
     })
 }
 
@@ -859,7 +894,8 @@ mod tests {
     fn a_public_port_opens_one_protocol_of_its_number() {
         let opens = |name: &str, ports: serde_json::Value| {
             let service = serde_json::from_value(json!({
-                "metadata": {"name": name},
+                "metadata": {"name": name,
+                    "labels": {"app.kubernetes.io/name": "web", "zeabur.com/service": "web"}},
                 "spec": {"type": "LoadBalancer", "ports": ports},
             }))
             .unwrap();

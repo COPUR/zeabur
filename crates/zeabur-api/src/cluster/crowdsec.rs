@@ -31,8 +31,12 @@ use crate::pods::exec::{exec_refusal, exec_right};
 const NAMESPACE: &str = "crowdsec";
 /// Where Traefik runs: the catalog's, and the one that K3s or RKE2 packages.
 const TRAEFIK_NAMESPACES: [&str; 2] = ["traefik", "kube-system"];
-/// The allowlist Zeabur writes to.
-const ALLOWLIST: &str = "zeabur";
+/// The allowlists Zeabur writes to. CrowdSec lets an address through when any list holds it, and
+/// one list holds it once. So a renewal goes to the list without the address, and the old exception
+/// goes after it [allowlists].
+///
+/// [allowlists]: https://github.com/crowdsecurity/crowdsec/blob/v1.8.3/pkg/database/allowlists.go
+const ALLOWLISTS: [&str; 2] = ["zeabur", "zeabur-2"];
 /// The most alerts with a decision read; the newest come first.
 const MAX_BLOCKED: usize = 100;
 const MAX_ATTACKS: usize = 20;
@@ -41,6 +45,12 @@ const AT_ONCE: usize = 4;
 /// CrowdSec sends each alert with its log lines, up to some tens of KiB.
 const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// How far back the attacks on a project are read, and the most alerts read for it. Each comes with
+/// its events.
+const ATTACK_DAYS: i64 = 7;
+const MAX_ALERTS: usize = 100;
+/// A longer name is not a host. The client of an attack writes it.
+const MAX_HOST: usize = 253;
 /// The bouncer whose pulls count, by the name it gives in its `User-Agent`. The others, such as a
 /// firewall's, block nobody at Traefik.
 const TRAEFIK_BOUNCER: &str = "Crowdsec-Bouncer-Traefik-Plugin";
@@ -66,6 +76,8 @@ pub enum ProtectionState {
     Waiting,
     /// It does not run, or stopped.
     Stopped,
+    /// The agents parsed none of the lines they read.
+    NotUnderstood,
     /// The component's settings turn it off.
     Off,
     /// It could not be read.
@@ -192,6 +204,32 @@ struct Decision {
     simulated: bool,
 }
 
+/// An [`Alert`] with its events.
+#[derive(Deserialize)]
+struct EventfulAlert {
+    #[serde(default)]
+    decisions: Option<Vec<Decision>>,
+    #[serde(default)]
+    events: Option<Vec<Event>>,
+    scenario: String,
+    source: Source,
+    created_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+struct Event {
+    #[serde(default)]
+    meta: Option<Vec<EventMeta>>,
+}
+
+#[derive(Deserialize)]
+struct EventMeta {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    value: String,
+}
+
 #[derive(Deserialize)]
 struct Bouncer {
     #[serde(rename = "type", default)]
@@ -209,11 +247,29 @@ struct Metrics {
 struct SourceMetrics {
     #[serde(default)]
     reads: u64,
+    #[serde(default)]
+    parsed: u64,
 }
 
 #[derive(Deserialize)]
 struct Allowlist {
     name: String,
+    items: Option<Vec<Exception>>,
+}
+
+#[derive(Deserialize)]
+struct Exception {
+    value: String,
+    expiration: Option<Timestamp>,
+}
+
+impl Exception {
+    /// Go's zero time means that it never ends.
+    fn ends(&self) -> Timestamp {
+        self.expiration
+            .filter(|t| *t != Timestamp::constant(-62_135_596_800, 0))
+            .unwrap_or(Timestamp::MAX)
+    }
 }
 
 #[derive(Deserialize)]
@@ -279,10 +335,15 @@ async fn cscli(
     place: &Place,
     arguments: &[&str],
 ) -> Result<Vec<u8>, ApiError> {
-    let command: Vec<String> = std::iter::once("cscli")
+    let command: Vec<&str> = std::iter::once("cscli")
         .chain(arguments.iter().copied())
-        .map(ToOwned::to_owned)
         .collect();
+    run(cluster, place, &command).await
+}
+
+/// What `command` writes in CrowdSec's Pod. It fails when it does not write all of it in time.
+async fn run(cluster: &dyn Cluster, place: &Place, command: &[&str]) -> Result<Vec<u8>, ApiError> {
+    let command: Vec<String> = command.iter().copied().map(ToOwned::to_owned).collect();
     let run = async {
         let ExecStream {
             input,
@@ -301,12 +362,24 @@ async fn cscli(
             })?;
         drop(input);
         let mut out = Vec::new();
-        let mut output = output.take(MAX_OUTPUT);
-        let (read, words) = tokio::join!(output.read_to_end(&mut out), read_error(error));
-        read.map_err(|e| failed(&e.to_string()))?;
+        // One more, to tell a cut answer from a whole one.
+        let mut output = output.take(MAX_OUTPUT + 1);
+        let whole = async {
+            match output.read_to_end(&mut out).await {
+                Ok(_) if out.len() as u64 > MAX_OUTPUT => {
+                    Err(failed("CrowdSec's answer is over 16 MiB."))
+                }
+                Ok(_) => Ok(()),
+                Err(error) => Err(failed(&error.to_string())),
+            }
+        };
+        let ((), words) = futures_util::try_join!(whole, async { Ok(read_error(error).await) })?;
         match exit.await {
             ExitStatus::Exited(0) => Ok(out),
-            ExitStatus::CommandNotFound => Err(failed("The container has no cscli.")),
+            ExitStatus::CommandNotFound => Err(failed(&format!(
+                "The container has no {}.",
+                command.first().map_or("command", String::as_str)
+            ))),
             ExitStatus::Exited(_) | ExitStatus::Failed(_) => {
                 Err(failed(String::from_utf8_lossy(&words).trim()))
             }
@@ -364,7 +437,11 @@ fn blocked(alerts: Vec<Alert>, now: Timestamp) -> Vec<BlockedAddress> {
     all
 }
 
-async fn decisions(cluster: &dyn Cluster, lapi: &Place) -> Result<Decisions, ApiError> {
+async fn decisions(
+    cluster: &dyn Cluster,
+    lapi: &Place,
+    clock: fn() -> Timestamp,
+) -> Result<Decisions, ApiError> {
     let (most, latest) = (MAX_BLOCKED.to_string(), MAX_ATTACKS.to_string());
     let active = ["decisions", "list", "--limit", &most];
     let seen = ["alerts", "list", "--limit", &latest];
@@ -374,7 +451,7 @@ async fn decisions(cluster: &dyn Cluster, lapi: &Place) -> Result<Decisions, Api
     )?;
     Ok(Decisions {
         more: active.len() >= MAX_BLOCKED,
-        blocked: blocked(active, Timestamp::now()),
+        blocked: blocked(active, clock()),
         attacks: seen
             .into_iter()
             .map(|alert| SeenAttack {
@@ -417,16 +494,18 @@ async fn reading(cluster: &dyn Cluster, all: &[Pod]) -> Result<LogReading, ApiEr
         .collect()
         .await;
     let answered = answers.iter().flatten().count();
-    let lines = answers
+    let (lines, understood) = answers
         .iter()
         .flatten()
         .flat_map(|metrics| metrics.acquisition.values())
-        .map(|source| source.reads)
-        .sum();
+        .fold((0, false), |(lines, understood), source| {
+            (lines + source.reads, understood || source.parsed > 0)
+        });
     let state = match lines {
         _ if stopped => ProtectionState::Stopped,
         _ if answered < answers.len() => ProtectionState::Unknown,
         0 => ProtectionState::Waiting,
+        _ if !understood => ProtectionState::NotUnderstood,
         _ => ProtectionState::Works,
     };
     Ok(LogReading {
@@ -458,23 +537,32 @@ async fn enabled(cluster: &dyn Cluster) -> Result<Option<bool>, ApiError> {
     }))
 }
 
-async fn blocking(cluster: &dyn Cluster, lapi: Option<&Place>) -> Result<Blocking, ApiError> {
-    let enabled = enabled(cluster).await?;
-    let bouncers: Vec<Bouncer> = match lapi {
-        Some(lapi) => read(cluster, lapi, &["bouncers", "list"]).await?,
-        None => Vec::new(),
-    };
-    let last_pull = bouncers
+/// When Traefik last asked CrowdSec whom to block.
+async fn last_pull(cluster: &dyn Cluster, lapi: &Place) -> Result<Option<Timestamp>, ApiError> {
+    let bouncers: Vec<Bouncer> = read(cluster, lapi, &["bouncers", "list"]).await?;
+    Ok(bouncers
         .into_iter()
         .filter(|bouncer| !bouncer.revoked && bouncer.program == TRAEFIK_BOUNCER)
         .filter_map(|bouncer| bouncer.last_pull)
-        .max();
+        .max())
+}
+
+async fn blocking(
+    cluster: &dyn Cluster,
+    lapi: Option<&Place>,
+    clock: fn() -> Timestamp,
+) -> Result<Blocking, ApiError> {
+    let enabled = enabled(cluster).await?;
+    let last_pull = match lapi {
+        Some(lapi) => last_pull(cluster, lapi).await?,
+        None => None,
+    };
     let state = match (enabled, last_pull) {
         (Some(false), _) => ProtectionState::Off,
         (None, _) => ProtectionState::Stopped,
         (Some(true), _) if lapi.is_none() => ProtectionState::Unknown,
         (Some(true), None) => ProtectionState::Waiting,
-        (Some(true), Some(at)) if Timestamp::now().duration_since(at) > PULL_LATE => {
+        (Some(true), Some(at)) if clock().duration_since(at) > PULL_LATE => {
             ProtectionState::Stopped
         }
         (Some(true), Some(_)) => ProtectionState::Works,
@@ -491,12 +579,108 @@ fn lapi(pods: &[Pod]) -> Result<Option<Place>, ApiError> {
     Ok(of_part(pods, "lapi").find_map(place))
 }
 
+/// An attack with the hosts it was on.
+pub(crate) struct Attack {
+    /// The address it came from.
+    pub(crate) address: String,
+    /// The scenario it matched.
+    pub(crate) scenario: String,
+    /// When CrowdSec reported it.
+    pub(crate) at: Timestamp,
+    /// The hosts its requests named, in lower case. The client writes them.
+    pub(crate) targets: BTreeSet<String>,
+    /// Whether CrowdSec decided to block the address and Traefik, which follows, has asked since.
+    /// A simulated decision blocks nobody.
+    pub(crate) blocked: bool,
+}
+
+/// The latest attacks.
+pub(crate) struct Attacks {
+    pub(crate) newest_first: Vec<Attack>,
+    /// When the oldest of them was, when older ones of the same days were left out.
+    pub(crate) since: Option<Timestamp>,
+}
+
+/// The attacks of the last [`ATTACK_DAYS`] days, at most the newest [`MAX_ALERTS`].
+///
+/// `timeout` ends the command in the Pod too: it goes on when only the connection ends. It is
+/// BusyBox's or coreutils', by the image's variant [image].
+///
+/// [image]: https://github.com/crowdsecurity/crowdsec/blob/v1.8.3/build/docker/Dockerfile
+///
+/// # Errors
+///
+/// When CrowdSec is not installed, does not run or does not give a whole answer, or when the person
+/// may not run a command in its Pod.
+pub(crate) async fn attacks(cluster: &dyn Cluster, now: Timestamp) -> Result<Attacks, ApiError> {
+    let lapi = lapi(&pods(cluster, NAMESPACE).await?)?
+        .ok_or_else(|| failed("CrowdSec's local API does not run."))?;
+    let (time, days, most) = (
+        TIMEOUT.as_secs().to_string(),
+        format!("{ATTACK_DAYS}d"),
+        MAX_ALERTS.to_string(),
+    );
+    let command = [
+        "timeout", "-s", "KILL", &time, "cscli", "alerts", "list", "--since", &days, "--limit",
+        &most, "-o", "json",
+    ];
+    let (out, enabled, last_pull) = futures_util::try_join!(
+        run(cluster, &lapi, &command),
+        enabled(cluster),
+        last_pull(cluster, &lapi),
+    )?;
+    let followed = last_pull.filter(|_| enabled == Some(true));
+    let alerts: Option<Vec<EventfulAlert>> =
+        serde_json::from_slice(&out).map_err(|e| failed(&e.to_string()))?;
+    let newest_first: Vec<Attack> = alerts
+        .unwrap_or_default()
+        .into_iter()
+        .map(|alert| attack(alert, followed))
+        .collect();
+    let start = now - SignedDuration::from_hours(24 * ATTACK_DAYS);
+    Ok(Attacks {
+        since: newest_first
+            .last()
+            .filter(|_| newest_first.len() >= MAX_ALERTS)
+            .map(|oldest| oldest.at)
+            .filter(|at| *at > start),
+        newest_first,
+    })
+}
+
+/// `alert` as an attack; `followed` is when Traefik, which follows CrowdSec's decisions now, last
+/// asked for them.
+fn attack(alert: EventfulAlert, followed: Option<Timestamp>) -> Attack {
+    let targets = alert
+        .events
+        .into_iter()
+        .flatten()
+        .filter_map(|event| event.meta)
+        .flatten()
+        .filter(|meta| meta.key == "target_fqdn")
+        .map(|meta| meta.value.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|host| !host.is_empty() && host.len() <= MAX_HOST)
+        .collect();
+    Attack {
+        address: alert.source.value,
+        scenario: alert.scenario,
+        at: alert.created_at,
+        targets,
+        blocked: followed.is_some_and(|at| at >= alert.created_at)
+            && alert
+                .decisions
+                .iter()
+                .flatten()
+                .any(|decision| !decision.simulated),
+    }
+}
+
 /// Whether CrowdSec works, whom it blocks and why, read as the person.
 #[utoipa::path(get, path = "/api/v1/cluster/components/crowdsec/state", tag = "cluster",
     operation_id = "getCrowdSec",
     responses((status = 200, body = CrowdSec), Problems<403>, Problems<404>, Problems<409>))]
 pub(crate) async fn get(
-    State(_): State<AppState>,
+    State(state): State<AppState>,
     Person(cluster): Person,
 ) -> Result<Json<CrowdSec>, ApiError> {
     let cluster = cluster.as_ref();
@@ -504,13 +688,13 @@ pub(crate) async fn get(
     let lapi = lapi(&pods)?;
     let decided = async {
         match &lapi {
-            Some(lapi) => decisions(cluster, lapi).await.map(Some),
+            Some(lapi) => decisions(cluster, lapi, state.clock).await.map(Some),
             None => Ok(None),
         }
     };
     let (reading, blocking, decisions) = futures_util::try_join!(
         reading(cluster, &pods),
-        blocking(cluster, lapi.as_ref()),
+        blocking(cluster, lapi.as_ref(), state.clock),
         decided,
     )?;
     Ok(Json(CrowdSec {
@@ -541,7 +725,6 @@ fn parse(address: &str) -> Option<(String, bool)> {
     responses((status = 204, description = "CrowdSec lets the address through"),
               Problems<400>, Problems<403>, Problems<404>, Problems<409>))]
 pub(crate) async fn allow(
-    State(_): State<AppState>,
     Person(cluster): Person,
     Json(request): Json<AllowAddress>,
 ) -> Result<StatusCode, ApiError> {
@@ -562,31 +745,38 @@ pub(crate) async fn allow(
     let lapi = lapi(&pods(cluster, NAMESPACE).await?)?
         .ok_or_else(|| failed("CrowdSec's local API does not run."))?;
     let lists: Option<Vec<Allowlist>> = read(cluster, &lapi, &["allowlists", "list"]).await?;
-    if lists.iter().flatten().any(|list| list.name == ALLOWLIST) {
-        // `add` skips an address the list already holds, also one whose time is over.
-        cscli(
-            cluster,
-            &lapi,
-            &["allowlists", "remove", ALLOWLIST, &address],
-        )
-        .await?;
+    let existing = |name: &str| lists.iter().flatten().find(|list| list.name == name);
+    let old = ALLOWLISTS
+        .into_iter()
+        .filter_map(|name| {
+            let items = existing(name)?.items.iter().flatten();
+            let ends = items
+                .filter(|item| item.value == address)
+                .map(Exception::ends);
+            Some((ends.max()?, name))
+        })
+        .max()
+        .map(|(_, name)| name);
+    let [first, second] = ALLOWLISTS;
+    let new = if old == Some(first) { second } else { first };
+    if existing(new).is_some() {
+        // `add` skips an address the list holds, also one whose time is over, which `list` hides.
+        cscli(cluster, &lapi, &["allowlists", "remove", new, &address]).await?;
     } else {
         let about = "Addresses let through in Zeabur";
-        cscli(
-            cluster,
-            &lapi,
-            &["allowlists", "create", ALLOWLIST, "-d", about],
-        )
-        .await?;
+        cscli(cluster, &lapi, &["allowlists", "create", new, "-d", about]).await?;
     }
     let time = request
         .days
         .map(|days| format!("{}h", days.saturating_mul(24)));
-    let mut add = vec!["allowlists", "add", ALLOWLIST, &address, "-d", comment];
+    let mut add = vec!["allowlists", "add", new, &address, "-d", comment];
     if let Some(time) = &time {
         add.extend(["-e", time]);
     }
     cscli(cluster, &lapi, &add).await?;
+    if let Some(old) = old {
+        cscli(cluster, &lapi, &["allowlists", "remove", old, &address]).await?;
+    }
     let which = if range { "--range" } else { "--ip" };
     cscli(cluster, &lapi, &["decisions", "delete", which, &address]).await?;
     Ok(StatusCode::NO_CONTENT)

@@ -1,10 +1,12 @@
 // A service from a container image: the "Docker image" form, sent as one `createImageService`
 // change. The server makes its objects.
+import { registryPath } from "@/model/builds"
 import { parseDotenv } from "@/model/env-edit"
 import type { Schemas } from "@/api/client"
 import { rules } from "@/api/rules"
 import { type Profile } from "@/model/pod-security"
 import { textProblem } from "@/model/rules"
+import { startField, startText, type StartText } from "@/model/start-command"
 
 type Change = Schemas.Change
 
@@ -28,8 +30,9 @@ export interface ImageService {
   volumes?: ServiceVolume[]
   replicas: number
   /** The private registry's login: typed in, or a Secret of the project. */
-  pull?: Pick<Schemas.ImageServiceChange, "registry" | "pullSecret">
+  pull?: Schemas.ImagePull
   security: Profile
+  start: StartText
 }
 
 export const newImageService = (): ImageService => ({
@@ -43,18 +46,18 @@ export const newImageService = (): ImageService => ({
   secretVariables: true,
   replicas: 1,
   security: "baseline",
+  start: startText(undefined),
 })
 
 const NAME = rules["ImageServiceChange.name"]
 const IMAGE = new RegExp(rules["ImageServiceChange.image"].pattern)
+const COMPONENT = /^[a-z0-9]+(?:(?:[.]|_{1,2}|-+)[a-z0-9]+)*$/
 const HOST = /^(?=.{1,253}$)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]([-a-z0-9]{0,61}[a-z0-9])?$/
 const VARIABLE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 /** The repository's last path segment, without tag or digest. */
 function repository(image: string): string {
-  const withoutDigest = image.split("@")[0] ?? ""
-  const last = withoutDigest.split("/").at(-1) ?? ""
-  return last.split(":")[0] ?? ""
+  return registryPath(image).path.split("/").at(-1) ?? ""
 }
 
 /** Whether the reference pins a tag or a digest; without one the registry serves `latest`. */
@@ -80,7 +83,12 @@ export type FieldProblem = "empty" | "invalid" | "long" | "taken"
 export function imageProblem(image: string): "empty" | "invalid" | undefined {
   const value = image.trim()
   if (value === "") return "empty"
-  return IMAGE.test(value) ? undefined : "invalid"
+  if (!IMAGE.test(value)) return "invalid"
+  return registryPath(value)
+    .path.split("/")
+    .every((part) => COMPONENT.test(part))
+    ? undefined
+    : "invalid"
 }
 
 export function serviceNameProblem(
@@ -104,8 +112,22 @@ export function portProblem(port: string): "invalid" | undefined {
 export const servedPortProblem = (
   port: string,
   publicUrl: boolean,
-): "missing" | "invalid" | undefined =>
-  publicUrl && port.trim() === "" ? "missing" : portProblem(port)
+  variables: readonly ServiceVariable[] = [],
+): "missing" | "invalid" | "mismatch" | undefined => {
+  if (!port.trim()) return publicUrl ? "missing" : undefined
+  if (portProblem(port)) return "invalid"
+  if (
+    variables.some(
+      (v) =>
+        v.name === "PORT" &&
+        "value" in v &&
+        !v.expands &&
+        (!/^\+?\d+$/.test(v.value) || Number(v.value) !== Number(port)),
+    )
+  )
+    return "mismatch"
+  return undefined
+}
 
 export function hostProblem(host: string): "empty" | "invalid" | undefined {
   const value = host.trim()
@@ -163,7 +185,8 @@ export function imageChange(form: ImageService): Schemas.ImageServiceChange {
     secretVariables: form.secretVariables,
     volumes: form.volumes ?? [],
     replicas: form.replicas,
-    ...form.pull,
+    ...(form.pull ? { pull: form.pull } : {}),
+    ...startField(form.start),
     security: form.security,
   }
 }

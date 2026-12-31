@@ -11,23 +11,20 @@ import {
   type ImageService,
 } from "@/model/image-service"
 import type { Profile } from "@/model/pod-security"
+import { startField, startInvalid, startText } from "@/model/start-command"
 import { isNotInstalled } from "@/lib/status"
 
 type Change = Schemas.Change
 
 export type BuildMethod = Schemas.BuildMethod
-const buildMethods: BuildMethod[] = ["railpack", "dockerfile"]
-
-/** The methods to offer: the agent's only while its builder is ready, or when `current` is it. */
-export const offeredMethods = (agentReady: boolean, current?: BuildMethod): BuildMethod[] =>
-  agentReady || current === "agent" ? [...buildMethods, "agent"] : buildMethods
+export const buildMethods: BuildMethod[] = ["railpack", "dockerfile", "agent"]
 
 /** `githubApp`: the cluster's GitHub App, through an installation granted to the project. */
 export type Access = "public" | "deployKey" | "token" | "githubApp"
 
 export interface GitService extends Pick<
   ImageService,
-  "name" | "port" | "publicUrl" | "host" | "security"
+  "name" | "port" | "publicUrl" | "host" | "security" | "start"
 > {
   variables: Schemas.NameValue[]
   url: string
@@ -84,6 +81,7 @@ export const newGitService = (): GitService => ({
   host: "",
   variables: [],
   security: "restricted",
+  start: startText(undefined),
 })
 
 /** The profile a build's image suits: Railpack's images run as user 1000, and a Dockerfile's as
@@ -149,12 +147,13 @@ export function builtProblems(
 ) {
   return {
     name: serviceNameProblem(form.name, taken),
-    port: servedPortProblem(form.port, form.publicUrl),
+    port: servedPortProblem(form.port, form.publicUrl, form.variables),
     host: form.publicUrl ? hostProblem(form.host) : undefined,
     directory: pathProblem(form.directory),
     dockerfile: pathProblem(form.dockerfile),
     env: badEnv,
     buildEnv: badBuildEnv,
+    start: startInvalid(form.start),
   }
 }
 
@@ -181,6 +180,7 @@ export type BuiltService = Pick<
   | "host"
   | "variables"
   | "security"
+  | "start"
   | "method"
   | "buildVariables"
   | "directory"
@@ -263,6 +263,7 @@ export function builtServiceChange(
     ...(port && form.publicUrl ? { host: form.host.trim() } : {}),
     variables: form.variables,
     security: form.security,
+    ...startField(form.start),
     build: { ...build, buildVariables: form.buildVariables },
   }
 }
@@ -295,6 +296,10 @@ export const methodOf = (build: Build): BuildMethod =>
 const branchField = (ref: string | null | undefined) =>
   !ref || ref === "HEAD" ? "" : ref.replace(/^refs\/(heads|tags)\//, "")
 
+export function gitInstallation(current: GitSource | undefined, url: string, listed?: number) {
+  return current?.access === "githubApp" && url === current.url ? current.installationId : listed
+}
+
 /** The form for a Build as it is: its repository, branch, paths and method. Credentials stay in
  * their Secret: an SSH address reads with its deploy key, credentials over HTTPS with a token typed
  * again; a repository the GitHub App reads resolves to the App as in "Deploy from Git". */
@@ -309,6 +314,7 @@ export function gitSourceOf(build: Build | undefined): GitSource {
     directory: build.contextDir ?? "",
     dockerfile: build.dockerfile ?? "",
     access,
+    installationId: build.installationId ?? undefined,
   }
 }
 
@@ -346,6 +352,25 @@ export const buildOptionsOf = (build: Build): BuildOptions => ({
   removed: [],
   set: [],
 })
+
+/** The change that gives `build` the options of the form; none when it has them already. */
+export function buildOptionsChange(
+  build: Build,
+  { directory, dockerfile, removed, set }: BuildOptions,
+): Extract<Change, { op: "buildOptions" }> | undefined {
+  const paths = { contextDir: cleanPath(directory), dockerfile: cleanPath(dockerfile) }
+  const env: Schemas.EnvEditSecretValueFrom[] = [
+    ...removed
+      .filter((name) => !set.some((v) => v.name === name))
+      .map((name) => ({ op: "remove" as const, name })),
+    ...set.map((v) => ({ op: "set" as const, ...v })),
+  ]
+  const same =
+    paths.contextDir === (build.contextDir ?? "") && paths.dockerfile === (build.dockerfile ?? "")
+  return same && env.length === 0
+    ? undefined
+    : { op: "buildOptions", build: build.name, ...paths, env }
+}
 
 /** What "Deploy from Git" lacks in this cluster: components to install, whether Keel is missing
  * with nothing that installs it here, and whether Zeabur's chart names no registry. Unknown counts

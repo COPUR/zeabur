@@ -28,7 +28,8 @@ the in-cluster server a client per request, tests an in-memory cluster.
   reads an image's declared ports and user anonymously, with credentials the person typed, or
   with a pull Secret read as the person; credentials go only to the registry they name. The
   in-cluster server does not connect to loopback, link-local, multicast or unspecified
-  addresses, which its pod may reach and a person may not. Answers are kept in memory for five
+  addresses, which its pod may reach and a person may not, and to a private address only when an
+  administrator allows the host (`allowedPrivateHosts`). Answers are kept in memory for five
   minutes, per credential; a registry that cannot be read is an answer (`unreadable`), so
   deploying never waits on one.
 - **Secret values are an explicit action.** Listings never include them; `POST
@@ -51,8 +52,9 @@ Level 4: may depend on every layer below it.
 ## OpenAPI from the code
 
 The OpenAPI document is generated from the handlers and committed as `openapi.yaml`; a test
-regenerates it and fails on any difference, so the document cannot drift from the server
-(`cargo xtask openapi` rewrites it and the web interface's API client, which is generated from it).
+regenerates it and fails on any difference, so the document cannot drift from the server.
+Run `cargo xtask openapi` to update it. The web scripts run `bun run gen:api` to generate the
+API client and field rules from that document. Git ignores both TypeScript files.
 The API is internal, so the server neither builds nor serves the document.
 
 The generator is utoipa with utoipa-axum [utoipa]. Handlers stay plain axum handlers; a

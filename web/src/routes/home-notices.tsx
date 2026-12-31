@@ -7,15 +7,15 @@ import { isStatus, type Schemas } from "@/api/client"
 import { membersQuery } from "@/api/members"
 import { clusterBackupsQuery } from "@/api/queries"
 import { useT, type Translate } from "@/i18n"
+import { verdictWords } from "@/model/backup-verdict"
 import { accessToFix } from "@/model/home-access"
-import { useUrgentVersions, type ClusterItem } from "@/routes/cluster/attention"
+import { useUrgentVersions, type ClusterItem } from "@/components/cluster-attention"
 import { buttonVariants } from "@zeabur-oss/design-system/components/button"
 
 export interface Notices {
   items: ClusterItem[]
   pending: boolean
-  /** Some could not be read, so one may be missing. */
-  partial: boolean
+  partial: string[]
 }
 
 const button = buttonVariants({ variant: "outline", size: "sm" })
@@ -23,24 +23,29 @@ const button = buttonVariants({ variant: "outline", size: "sm" })
 export function useNotices(): Notices {
   const t = useT()
   const versions = useUrgentVersions()
-  const backups = useQuery({ ...clusterBackupsQuery, refetchInterval: false })
+  const backups = useQuery({
+    ...clusterBackupsQuery,
+    refetchInterval: false,
+    refetchOnWindowFocus: false,
+  })
   const members = useQuery(membersQuery)
   const verdict = backups.data?.verdict
   const access = members.data && accessToFix(members.data, Date.now())
   return {
     items: [
       ...versions.items.map((item) => ({ ...item, link: item.link ?? <ClusterLink /> })),
-      ...(verdict?.health === "fail" ? [backupItem(t, verdict)] : []),
+      ...backupItems(t, verdict),
       ...(access ? accessItems(t, access) : []),
     ],
     pending: versions.pending || backups.isPending || members.isPending,
     // What a person may not read is not theirs to act on.
-    partial:
-      versions.failed ||
-      failed(backups.error) ||
-      failed(members.error) ||
-      (access?.unread ?? false) ||
-      (verdict?.state === "unknown" && verdict.error?.code !== 403),
+    partial: [
+      versions.failed ? t("cluster.whatUpgrades") : "",
+      failed(backups.error) || (verdict?.state === "unknown" && verdict.error?.code !== 403)
+        ? t("cluster.backups")
+        : "",
+      failed(members.error) || access?.unread ? t("members.title") : "",
+    ].filter(Boolean),
   }
 }
 
@@ -55,17 +60,22 @@ function ClusterLink() {
   )
 }
 
-const backupItem = (t: Translate, verdict: Schemas.BackupVerdict): ClusterItem => ({
-  key: "backups",
-  health: "warn",
-  text: t(`clusterBackups.verdict.${verdict.state as "failed"}`),
-  detail: verdict.backup ?? undefined,
-  link: (
-    <Link to="/cluster/backups" className={button}>
-      {t("home.openBackups")}
-    </Link>
-  ),
-})
+function backupItems(t: Translate, verdict?: Schemas.BackupVerdict): ClusterItem[] {
+  if (verdict?.health !== "fail" && verdict?.state !== "partial") return []
+  return [
+    {
+      key: "backups",
+      health: verdict.health,
+      text: verdictWords(t, verdict),
+      detail: verdict.backup ?? undefined,
+      link: (
+        <Link to="/cluster/backups" className={button}>
+          {t("home.openBackups")}
+        </Link>
+      ),
+    },
+  ]
+}
 
 function accessItems(
   t: Translate,

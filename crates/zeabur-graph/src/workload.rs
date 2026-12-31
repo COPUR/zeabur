@@ -1,10 +1,10 @@
 //! The five workload kinds behind one shape.
 
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
-use k8s_openapi::api::batch::v1::{CronJob, Job};
+use k8s_openapi::api::batch::v1::{CronJob, CronJobSpec, Job};
 use k8s_openapi::api::core::v1::{
-    Container, ContainerPort, EnvFromSource, EnvVar, PodSpec, PodTemplateSpec, Probe,
-    ResourceRequirements, VolumeMount,
+    Container, ContainerPort, EnvFromSource, EnvVar, PersistentVolumeClaim, PodSpec,
+    PodTemplateSpec, Probe, ResourceRequirements, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use serde::Serialize;
@@ -12,8 +12,8 @@ use zeabur_model::adapters::group::group_with;
 use zeabur_model::adapters::{Conventions, documentation};
 use zeabur_model::readiness::{self, Condition, GenericStatus, Readiness, Reason, Status};
 use zeabur_model::{
-    Classification, ObjectReference, Replicas, TaskConcurrency, TaskSchedule, WorkloadKind,
-    WorkloadRef, WorkloadSummary,
+    Classification, ObjectReference, Replicas, StartCommand, TaskConcurrency, TaskSchedule,
+    WorkloadKind, WorkloadRef, WorkloadSummary,
 };
 
 use crate::ownership::ObjectKey;
@@ -121,6 +121,16 @@ impl<'a> Workload<'a> {
             .and_then(|template| template.spec.as_ref())
     }
 
+    /// The claim templates of a StatefulSet; none for the other kinds.
+    #[must_use]
+    pub fn claim_templates(self) -> &'a [PersistentVolumeClaim] {
+        let Self::StatefulSet(StatefulSet { spec, .. }) = self else {
+            return &[];
+        };
+        let templates = (spec.as_ref()).and_then(|spec| spec.volume_claim_templates.as_deref());
+        templates.unwrap_or_default()
+    }
+
     /// The field path of the pod spec inside the workload (`spec.template.spec`).
     pub(crate) fn pod_spec_path(self) -> String {
         let mut path = self.kind().pod_template_path().join(".");
@@ -143,7 +153,17 @@ pub fn workloads(snapshot: &Snapshot) -> Vec<Workload<'_>> {
         .map(Workload::CronJob)
         .chain(snapshot.daemon_sets.iter().map(Workload::DaemonSet))
         .chain(snapshot.deployments.iter().map(Workload::Deployment))
-        .chain(snapshot.jobs.iter().map(Workload::Job))
+        .chain(
+            snapshot
+                .jobs
+                .iter()
+                .filter(|job| {
+                    !job.metadata.labels.as_ref().is_some_and(|labels| {
+                        labels.contains_key(zeabur_model::kernel::names::LABEL_NOTIFICATION_TEST)
+                    })
+                })
+                .map(Workload::Job),
+        )
         .chain(snapshot.stateful_sets.iter().map(Workload::StatefulSet))
         .collect();
     out.sort_by(|a, b| (a.kind(), a.name()).cmp(&(b.kind(), b.name())));
@@ -160,6 +180,8 @@ pub(crate) struct ContainerView<'a> {
     pub(crate) env: &'a [EnvVar],
     pub(crate) env_from: &'a [EnvFromSource],
     pub(crate) volume_mounts: &'a [VolumeMount],
+    pub(crate) command: &'a [String],
+    pub(crate) args: &'a [String],
     pub(crate) resources: Option<&'a ResourceRequirements>,
     pub(crate) ports: &'a [ContainerPort],
     /// Liveness, readiness and startup, in that order.
@@ -175,6 +197,8 @@ impl ContainerView<'_> {
             env: container.env.as_deref().unwrap_or_default(),
             env_from: container.env_from.as_deref().unwrap_or_default(),
             volume_mounts: container.volume_mounts.as_deref().unwrap_or_default(),
+            command: container.command.as_deref().unwrap_or_default(),
+            args: container.args.as_deref().unwrap_or_default(),
             resources: container.resources.as_ref(),
             ports: container.ports.as_deref().unwrap_or_default(),
             probes: [
@@ -224,6 +248,8 @@ pub(crate) fn containers(spec: &PodSpec) -> impl Iterator<Item = ContainerView<'
             env: container.env.as_deref().unwrap_or_default(),
             env_from: container.env_from.as_deref().unwrap_or_default(),
             volume_mounts: container.volume_mounts.as_deref().unwrap_or_default(),
+            command: container.command.as_deref().unwrap_or_default(),
+            args: container.args.as_deref().unwrap_or_default(),
             // Ephemeral containers may not set resources, ports or probes.
             resources: None,
             ports: &[],
@@ -264,7 +290,7 @@ pub enum Stage {
     Progressing,
     /// Nothing is ready although no rollout is pending.
     Degraded,
-    /// Paused, or scaled to zero.
+    /// An explicitly paused rollout.
     Paused,
     /// A suspended Job or CronJob.
     Suspended,
@@ -292,7 +318,7 @@ pub fn deployment_stage(deployment: &Deployment) -> Stage {
         return Stage::Failed;
     }
     if desired_replicas(spec.and_then(|spec| spec.replicas)) == 0 {
-        return Stage::Paused;
+        return Stage::Running;
     }
     if readiness.is_current() {
         return Stage::Running;
@@ -414,7 +440,7 @@ pub fn stalled(snapshot: &Snapshot, workload: Workload<'_>) -> bool {
 ///
 /// A StatefulSet or DaemonSet fails once [`stalled`], and runs once [`rolled_out`]; with
 /// `OnDelete`, once every pod is ready, whichever template it runs. One that does not run is
-/// degraded with no pod ready, and progresses otherwise. A StatefulSet scaled to zero is paused.
+/// degraded with no pod ready, and progresses otherwise.
 #[must_use]
 pub fn stage(snapshot: &Snapshot, workload: Workload<'_>) -> Stage {
     match workload {
@@ -425,7 +451,7 @@ pub fn stage(snapshot: &Snapshot, workload: Workload<'_>) -> Stage {
             };
             if desired == 0 {
                 return if matches!(workload, Workload::StatefulSet(_)) {
-                    Stage::Paused
+                    Stage::Running
                 } else {
                     Stage::Unknown
                 };
@@ -457,31 +483,19 @@ pub fn stage(snapshot: &Snapshot, workload: Workload<'_>) -> Stage {
     }
 }
 
-/// The stage of a Job: [`readiness::job`] and its pod counts.
+/// The stage of a Job. Its `Complete` and `Failed` conditions say when it has ended
+/// ([`readiness::job`]). Until then it is in progress unless suspended, also before its first
+/// pod and between two tries.
 fn job_stage(job: &Job) -> Stage {
-    let status = job.status.as_ref();
-    let count = |field: fn(&k8s_openapi::api::batch::v1::JobStatus) -> Option<i32>| {
-        status.and_then(field).unwrap_or_default()
-    };
-    let desired = job
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.completions)
-        .unwrap_or(1);
-    let readiness = readiness::job(job);
-    if job.spec.as_ref().and_then(|spec| spec.suspend) == Some(true) {
-        Stage::Suspended
-    } else if readiness.reason == Reason::JobComplete || count(|status| status.succeeded) >= desired
-    {
+    let reason = readiness::job(job).reason;
+    if reason == Reason::JobComplete {
         Stage::Completed
-    } else if readiness.status == Status::Failed {
+    } else if reason == Reason::JobFailed {
         Stage::Failed
-    } else if count(|status| status.active) > 0 {
-        Stage::Progressing
-    } else if count(|status| status.failed) > 0 {
-        Stage::Failed
+    } else if job.spec.as_ref().and_then(|spec| spec.suspend) == Some(true) {
+        Stage::Suspended
     } else {
-        Stage::Unknown
+        Stage::Progressing
     }
 }
 
@@ -513,6 +527,7 @@ macro_rules! conditions_of {
                 reason: condition.reason.clone(),
                 message: condition.message.clone(),
                 last_transition_time: condition.last_transition_time.as_ref().map(|time| time.0),
+                observed_generation: None,
             })
             .collect()
     };
@@ -613,7 +628,10 @@ pub fn summarise_with(
         provenance: provenance(workload.meta()),
         documentation: documentation(workload.meta().annotations.as_ref()).map(str::to_owned),
         schedule: schedule(workload),
-        origin: ObjectReference::object(workload.kind().as_str(), workload.name()),
+        origin: ObjectReference {
+            uid: workload.meta().uid.clone(),
+            ..ObjectReference::object(workload.kind().as_str(), workload.name())
+        },
         owner_references: workload.meta().owner_references.clone().unwrap_or_default(),
     }
 }
@@ -636,31 +654,22 @@ fn schedule(workload: Workload<'_>) -> Option<TaskSchedule> {
         concurrency: TaskConcurrency::from_kubernetes(spec.concurrency_policy.as_deref()),
         keep_succeeded: spec.successful_jobs_history_limit.unwrap_or(3),
         keep_failed: spec.failed_jobs_history_limit.unwrap_or(1),
-        command: shell_command(cron_job),
+        command: command(spec),
     })
 }
 
-/// The command of a CronJob whose only container runs `/bin/sh -c <command>`.
-fn shell_command(cron_job: &CronJob) -> Option<String> {
-    let pod = cron_job
-        .spec
-        .as_ref()?
-        .job_template
-        .spec
-        .as_ref()?
-        .template
-        .spec
-        .as_ref()?;
+/// The command of a CronJob's only container.
+fn command(spec: &CronJobSpec) -> Option<StartCommand> {
+    let pod = spec.job_template.spec.as_ref()?.template.spec.as_ref()?;
     let [container] = pod.containers.as_slice() else {
         return None;
     };
-    if container.args.as_ref().is_some_and(|a| !a.is_empty()) {
-        return None;
-    }
-    match container.command.as_deref()? {
-        [shell, flag, command] if shell == "/bin/sh" && flag == "-c" => Some(command.clone()),
-        _ => None,
-    }
+    StartCommand::of(
+        container.command.as_deref().unwrap_or_default(),
+        container.args.as_deref().unwrap_or_default(),
+        container.env.as_deref().unwrap_or_default(),
+        container.env_from.as_deref().unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]
@@ -712,6 +721,24 @@ mod tests {
                 "readyReplicas": 2, "availableReplicas": 2, "conditions": conditions,
             }),
         ))
+    }
+
+    #[test]
+    fn zero_replicas_are_distinct_from_a_paused_rollout() {
+        use zeabur_model::StatusWord;
+        let mut deploy = deployment(&json!([]));
+        deploy.spec.as_mut().unwrap().replicas = Some(0);
+        let mut set = stateful_set(0, &json!([]));
+        set.spec.as_mut().unwrap().replicas = Some(0);
+        let snapshot = Snapshot::default();
+        let word = |w| crate::health::status(&summary(w), stage(&snapshot, w), &[], None).word;
+        assert_eq!(word(Workload::StatefulSet(&set)), StatusWord::ScaledToZero);
+        assert_eq!(
+            word(Workload::Deployment(&deploy)),
+            StatusWord::ScaledToZero
+        );
+        deploy.spec.as_mut().unwrap().paused = Some(true);
+        assert_eq!(deployment_stage(&deploy), Stage::Paused);
     }
 
     #[test]
@@ -834,6 +861,86 @@ mod tests {
             &json!({}),
             &json!({"startTime": "2026-12-01T00:00:00Z", "conditions": conditions}),
         ))
+    }
+
+    #[test]
+    fn a_job_has_ended_only_when_its_conditions_say_so() {
+        let of = |spec: Value, status: Value| {
+            let job: Job = typed(object("batch/v1", "Job", &spec, &status));
+            stage(&Snapshot::default(), Workload::Job(&job))
+        };
+        let ended = |type_: &str| json!([{"type": type_, "status": "True"}]);
+        let cases = [
+            ("no status yet", json!({}), json!({}), Stage::Progressing),
+            (
+                "between two tries",
+                json!({"backoffLimit": 6}),
+                json!({"startTime": "2026-12-01T00:00:00Z", "failed": 1}),
+                Stage::Progressing,
+            ),
+            (
+                "between two indexes",
+                json!({"completionMode": "Indexed", "completions": 3}),
+                json!({"startTime": "2026-12-01T00:00:00Z", "succeeded": 1,
+                    "completedIndexes": "0"}),
+                Stage::Progressing,
+            ),
+            (
+                "succeeded while its pods end",
+                json!({"completions": 1}),
+                json!({"succeeded": 1, "conditions": ended("SuccessCriteriaMet")}),
+                Stage::Progressing,
+            ),
+            (
+                "failed while its pods end",
+                json!({}),
+                json!({"failed": 1, "conditions": ended("FailureTarget")}),
+                Stage::Progressing,
+            ),
+            (
+                "suspended",
+                json!({"suspend": true}),
+                json!({"failed": 1}),
+                Stage::Suspended,
+            ),
+            (
+                "complete",
+                json!({}),
+                json!({"conditions": ended("Complete")}),
+                Stage::Completed,
+            ),
+            (
+                "failed",
+                json!({}),
+                json!({"failed": 7, "conditions": ended("Failed")}),
+                Stage::Failed,
+            ),
+        ];
+        for (name, spec, status, expected) in cases {
+            assert_eq!(of(spec, status), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_regular_jobs_appear_as_services() {
+        let mut check = job(&json!([]));
+        check.metadata.name = Some("check".into());
+        check.metadata.labels = Some(std::collections::BTreeMap::from([(
+            "zeabur.com/notification-test".into(),
+            "ops".into(),
+        )]));
+        let snapshot = Snapshot {
+            jobs: vec![check, job(&json!([]))],
+            ..Snapshot::default()
+        };
+        let project = crate::project(&snapshot);
+        assert!(
+            project
+                .services
+                .iter()
+                .any(|s| s.workload.kind == WorkloadKind::Job)
+        );
+        assert!(!project.services.iter().any(|s| s.workload.name == "check"));
     }
 
     #[test]

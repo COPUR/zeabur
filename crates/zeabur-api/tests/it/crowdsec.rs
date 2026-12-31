@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     use axum::http::StatusCode;
@@ -11,7 +12,8 @@ mod tests {
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{NamespaceObjects, ServedResource};
 
-    use crate::common::{app, send};
+    use crate::common::send;
+    use crate::support::{fixed_app as app, now as clock};
 
     const DECISIONS: &str = "crowdsec/crowdsec-lapi-1 cscli decisions list --limit 100 -o json";
     const ALERTS: &str = "crowdsec/crowdsec-lapi-1 cscli alerts list --limit 20 -o json";
@@ -106,7 +108,7 @@ mod tests {
                     {"name": "traefik", "type": "Crowdsec-Bouncer-Traefik-Plugin", "revoked": false,
                         "last_pull": pulled},
                     {"name": "firewall", "type": "crowdsec-firewall-bouncer", "revoked": false,
-                        "last_pull": Timestamp::now().to_string()},
+                        "last_pull": clock().to_string()},
                     {"name": "new", "type": "", "revoked": false, "last_pull": null}]).to_string().into_bytes()),
                 (METRICS.to_owned(), json!({"acquisition":
                     {"file:/var/log/containers/traefik.log": {"reads": reads, "parsed": reads}}})
@@ -134,7 +136,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_address_is_blocked_once_with_every_reason_and_its_longest_time() {
-        let now = Timestamp::now();
+        let now = clock();
         let (status, answer) = state(&cluster(true, true, 42, &now.to_string())).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(
@@ -154,7 +156,10 @@ mod tests {
             ])
         );
         let until: Timestamp = blocked[0]["until"].as_str().unwrap().parse().unwrap();
-        assert!(until > now + SignedDuration::from_hours(3), "{until}");
+        assert_eq!(
+            until,
+            now + SignedDuration::from_secs(3 * 3600 + 59 * 60 + 12)
+        );
         assert_eq!(
             answer["decisions"]["attacks"][0]["at"],
             "2026-12-20T08:00:00Z"
@@ -162,12 +167,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_parsed_line_is_enough() {
+        let cluster = cluster(true, true, 145, &clock().to_string());
+        for (parsed, expected) in [(0, "notUnderstood"), (1, "works")] {
+            let metrics = json!({"acquisition": {"traefik": {"reads": 145, "parsed": parsed}}});
+            cluster.update(|s| {
+                s.stream_output
+                    .insert(METRICS.to_owned(), metrics.to_string().into_bytes());
+            });
+            assert_eq!(state(&cluster).await.1["reading"]["state"], expected);
+        }
+    }
+
+    fn add_traefik(s: &mut State, node: &str) {
+        let traefik = s.objects.get_mut("traefik").unwrap();
+        let mut second = traefik.pods[0].clone();
+        second.metadata.name = Some("traefik-2".to_owned());
+        second.spec.as_mut().unwrap().node_name = Some(node.to_owned());
+        traefik.pods.push(second);
+    }
+
+    #[tokio::test]
+    async fn only_one_of_two_agents_parses_a_line() {
+        let cluster = cluster(true, true, 1, &clock().to_string());
+        cluster.update(|s| {
+            add_traefik(s, "b");
+            let second = pod("crowdsec-agent-2", "agent", "b", true);
+            s.objects.get_mut("crowdsec").unwrap().pods[2] =
+                serde_json::from_value(second).unwrap();
+            let metrics = json!({"acquisition": {"traefik": {"reads": 145}}});
+            s.stream_output.insert(
+                METRICS.replace("agent-1", "agent-2"),
+                metrics.to_string().into_bytes(),
+            );
+        });
+        assert_eq!(state(&cluster).await.1["reading"]["state"], "works");
+    }
+
+    #[tokio::test]
     async fn every_agent_is_asked_and_the_answer_says_how_many_did() {
         let agents: Vec<_> = (1..=13).map(|n| (n, format!("node-{n}"))).collect();
-        let cluster = cluster(true, true, 1, &Timestamp::now().to_string());
+        let cluster = cluster(true, true, 1, &clock().to_string());
         let answer = |pod: i32| {
             let command = format!("crowdsec/agent-{pod} cscli metrics show acquisition -o json");
-            let metrics = json!({"acquisition": {"traefik": {"reads": 1}}});
+            let metrics = json!({"acquisition": {"traefik": {"reads": 1, "parsed": 1}}});
             (command, metrics.to_string().into_bytes())
         };
         cluster.update(|s| {
@@ -202,12 +245,20 @@ mod tests {
 
     #[tokio::test]
     async fn the_step_that_stopped_is_named() {
-        let now = Timestamp::now();
+        let now = clock();
         let old = (now - SignedDuration::from_mins(30)).to_string();
         let now = now.to_string();
         let quiet = state(&cluster(true, true, 0, &old)).await.1;
         assert_eq!(quiet["reading"]["state"], "waiting");
         assert_eq!(quiet["blocking"]["state"], "stopped");
+        let first = cluster(true, true, 1, &now);
+        first.update(|s| {
+            let bouncers = json!([{"name": "traefik", "type": "Crowdsec-Bouncer-Traefik-Plugin",
+                "revoked": false, "last_pull": null}]);
+            s.stream_output
+                .insert(BOUNCERS.to_owned(), bouncers.to_string().into_bytes());
+        });
+        assert_eq!(state(&first).await.1["blocking"]["state"], "waiting");
         let recording = state(&cluster(true, false, 1, &now)).await.1;
         assert_eq!(recording["blocking"]["state"], "off");
         let (status, down) = state(&cluster(false, true, 1, &now)).await;
@@ -218,20 +269,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_traefik_without_an_agent_on_its_node_is_not_read() {
-        let cluster = cluster(true, true, 42, &Timestamp::now().to_string());
-        cluster.update(|s| {
-            let traefik = s.objects.get_mut("traefik").unwrap();
-            let mut second = traefik.pods[0].clone();
-            second.metadata.name = Some("traefik-2".to_owned());
-            second.spec.as_mut().unwrap().node_name = Some("c".to_owned());
-            traefik.pods.push(second);
-        });
+        let cluster = cluster(true, true, 42, &clock().to_string());
+        cluster.update(|s| add_traefik(s, "c"));
         assert_eq!(state(&cluster).await.1["reading"]["state"], "stopped");
     }
 
     #[tokio::test]
     async fn without_exec_the_answer_names_the_right_not_an_empty_list() {
-        let cluster = cluster(true, true, 1, &Timestamp::now().to_string());
+        let cluster = cluster(true, true, 1, &clock().to_string());
         cluster.update(|s| {
             s.exec_refused.insert("crowdsec/crowdsec-lapi-1".to_owned());
         });
@@ -242,7 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_that_fails_with_a_long_error_is_answered_with_it() {
-        let cluster = cluster(true, true, 1, &Timestamp::now().to_string());
+        let cluster = cluster(true, true, 1, &clock().to_string());
         cluster.update(|s| {
             let error = b"level=fatal msg=\"unable to open database file\"\n".repeat(4000);
             s.stream_error.insert(DECISIONS.to_owned(), error);
@@ -256,9 +301,104 @@ mod tests {
         );
     }
 
+    /// `cscli allowlists` on `lists` (its name, then its address and when that ends). As in
+    /// CrowdSec v1.8.3, `add` skips an address the list holds, also one whose time is over.
+    fn follow(lists: &mut BTreeMap<String, BTreeMap<String, Timestamp>>, command: &[String]) {
+        let words: Vec<&str> = command.iter().map(String::as_str).collect();
+        match words.as_slice() {
+            ["cscli", "allowlists", "create", name, ..] => {
+                assert!(lists.insert((*name).to_owned(), BTreeMap::new()).is_none());
+            }
+            ["cscli", "allowlists", "remove", name, address] => {
+                lists.get_mut(*name).unwrap().remove(*address);
+            }
+            ["cscli", "allowlists", "add", name, address, rest @ ..] => {
+                let ends = rest
+                    .iter()
+                    .skip_while(|word| **word != "-e")
+                    .nth(1)
+                    .map_or(Timestamp::MAX, |time| {
+                        clock() + time.parse::<SignedDuration>().unwrap()
+                    });
+                let list = lists.get_mut(*name).unwrap();
+                list.entry((*address).to_owned()).or_insert(ends);
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewed_exception_holds_after_every_step() {
+        const ADDRESS: &str = "203.0.113.7";
+        let (over, soon, later) = (
+            clock() - SignedDuration::from_hours(1),
+            clock() + SignedDuration::from_hours(1),
+            clock() + SignedDuration::from_hours(48),
+        );
+        let never = Timestamp::MAX;
+        for before in [
+            vec![("zeabur", soon)],
+            vec![("zeabur", never)],
+            vec![("zeabur", over), ("zeabur-2", soon)],
+            // An earlier renewal stopped halfway.
+            vec![("zeabur", soon), ("zeabur-2", later)],
+            vec![("zeabur", never), ("zeabur-2", later)],
+        ] {
+            let mut lists: BTreeMap<String, BTreeMap<String, Timestamp>> = before
+                .iter()
+                .map(|(name, ends)| ((*name).to_owned(), [(ADDRESS.to_owned(), *ends)].into()))
+                .collect();
+            // CrowdSec leaves out what is over, and writes Go's zero time for never.
+            let answer: Vec<Value> = before
+                .iter()
+                .map(|(name, ends)| {
+                    let expiration = if *ends == never {
+                        "0001-01-01T00:00:00.000Z".to_owned()
+                    } else {
+                        ends.to_string()
+                    };
+                    let item =
+                        json!({"value": ADDRESS, "description": "", "expiration": expiration});
+                    let items = if *ends == over { vec![] } else { vec![item] };
+                    json!({"name": name, "items": items})
+                })
+                .collect();
+            let cluster = cluster(true, true, 1, &clock().to_string());
+            cluster.update(|s| {
+                s.stream_output.insert(
+                    "crowdsec/crowdsec-lapi-1 cscli allowlists list -o json".to_owned(),
+                    json!(answer).to_string().into_bytes(),
+                );
+            });
+            let body = json!({"address": ADDRESS, "days": 30});
+            assert_eq!(allow(&cluster, &body).await, StatusCode::NO_CONTENT);
+            let mut ran = Vec::new();
+            cluster.update(|s| ran = s.streams.iter().map(|(_, c)| c.clone()).collect());
+            for command in ran {
+                follow(&mut lists, &command);
+                assert!(
+                    lists
+                        .values()
+                        .filter_map(|list| list.get(ADDRESS))
+                        .any(|ends| *ends > clock()),
+                    "{before:?}: blocked again after {command:?}"
+                );
+            }
+            let left: Vec<Timestamp> = lists
+                .into_values()
+                .flat_map(BTreeMap::into_values)
+                .collect();
+            assert_eq!(
+                left,
+                [clock() + SignedDuration::from_hours(720)],
+                "{before:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_address_let_through_is_allowlisted_before_its_decisions_go() {
-        let cluster = cluster(true, true, 1, &Timestamp::now().to_string());
+        let cluster = cluster(true, true, 1, &clock().to_string());
         let body = json!({"address": "203.0.113.7", "comment": "-e the office", "days": 30});
         assert_eq!(allow(&cluster, &body).await, StatusCode::NO_CONTENT);
         let mut ran = Vec::new();

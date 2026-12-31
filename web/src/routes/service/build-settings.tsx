@@ -2,21 +2,20 @@ import { useQuery } from "@tanstack/react-query"
 import { Fragment, useState } from "react"
 
 import { creatableQuery } from "@/api/queries"
-import * as zeabur from "@/api/zeabur"
 import { FormField } from "@/components/form-field"
 import { useGate } from "@/components/gate"
 import { PlanDrawer, ReviewFooter, ReviewForm } from "@/components/plan/plan-drawer"
 import { usePlanner, usePlanStep } from "@/components/plan/planner"
-import { Problem } from "@/components/problem"
 import { ReadOnlySettings, SettingButton, SettingRow, useReadOnly } from "@/components/setting-rows"
 import { useT } from "@/i18n"
 import { cn } from "@/lib/utils"
-import { sourceContainer, type Build } from "@/model/builds"
-import { buildOptionsOf, pathProblem, type BuildOptions } from "@/model/git-service"
+import { buildChoices, reasonKey, sourceContainer, type Build } from "@/model/builds"
+import { buildOptionsChange, buildOptionsOf, pathProblem } from "@/model/git-service"
 import { imageOptions, envVariables, rightsOf } from "@/model/image-service"
 import type { Service } from "@/model/service"
 import { BuildSource } from "@/routes/service/build-source"
-import { BuildSwitches } from "@/routes/service/build-switches"
+import { ChooseSource, SourceRow } from "@/routes/service/choose-source"
+import { AutoDeploy } from "@/routes/service/auto-deploy"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Input } from "@zeabur-oss/design-system/components/input"
 import { Textarea } from "@zeabur-oss/design-system/components/textarea"
@@ -40,32 +39,54 @@ export function BuildRows({
   // `setBuild` writes the Build named after the service; a service built by another Build, by
   // several, or only for its init containers keeps its sources.
   const own = builds.find((b) => b.name === service.name)
+  const choices = buildChoices(service)
+  const editable = builds.length === 1 && own ? sourceContainer(service, own) : undefined
+  const alternative = choices.find(
+    (c) => c.container === editable && c.build === own?.name && gate.open,
+  )
   const sourced =
-    builds.length === 0 ||
-    (builds.length === 1 && own && sourceContainer(service, own) !== undefined)
+    (!!editable && (choices.length === 0 || !!alternative)) ||
+    (builds.length === 0 && choices.length === 0)
   const name = (build: Build) => (builds.length > 1 ? build.name : undefined)
   return (
     // A Build is its own object: the person may change it when another tool manages the service.
-    <ReadOnlySettings value={!gate.open}>
-      {sourced ? (
-        <BuildSource project={project} service={service} build={own} secrets={secrets} />
-      ) : null}
-      {builds.map((build) => (
-        <Fragment key={build.name}>
-          <BuildOptionsRow project={project} build={build} name={name(build)} />
-          <BuildSwitches
+    <>
+      {choices
+        .filter((c) => c !== alternative)
+        .map((choice) => (
+          <SourceRow key={choice.container} project={project} service={service} choice={choice} />
+        ))}
+      <ReadOnlySettings value={!gate.open}>
+        {sourced ? (
+          <BuildSource
+            project={project}
             service={service}
-            build={build}
-            name={name(build)}
-            keelWebhook={keelWebhook}
-            managed={managed || !gate.open}
+            build={own}
+            secrets={secrets}
+            alternative={
+              alternative ? (
+                <ChooseSource project={project} service={service} choice={alternative} />
+              ) : null
+            }
           />
-          {build.name === service.name ? (
-            <StopBuilding project={project} service={service} />
-          ) : null}
-        </Fragment>
-      ))}
-    </ReadOnlySettings>
+        ) : null}
+        {builds.map((build) => (
+          <Fragment key={build.name}>
+            <BuildOptionsRow project={project} build={build} name={name(build)} />
+            <AutoDeploy
+              service={service}
+              build={build}
+              name={name(build)}
+              keelWebhook={keelWebhook}
+              managed={managed || !gate.open}
+            />
+            {build.name === service.name ? (
+              <StopBuilding project={project} service={service} />
+            ) : null}
+          </Fragment>
+        ))}
+      </ReadOnlySettings>
+    </>
   )
 }
 
@@ -90,7 +111,12 @@ function StopBuilding({ project, service }: { project: string; service: Service 
                 workload: { kind: service.kind, name: service.name },
               },
             ],
-            notes: [t("stopBuilding.note", service.name)],
+            notes: [
+              t(
+                buildChoices(service).length ? "stopBuilding.noteOthers" : "stopBuilding.note",
+                service.name,
+              ),
+            ],
           })
         }
       >
@@ -119,7 +145,23 @@ function BuildOptionsRow({
     build.env.length > 0 && t("buildOptions.variables", build.env.length),
   ].filter(Boolean) as string[]
   return (
-    <SettingRow label={t("buildOptions.title")} container={name} hint={facts.join(t("common.sep"))}>
+    <SettingRow
+      label={t("buildOptions.title")}
+      container={name}
+      hint={
+        <>
+          {facts.join(t("common.sep"))}
+          {build.problem ? (
+            <span className="line-clamp-3 wrap-anywhere text-fail-strong">
+              {build.problem.reason === "ModelKeyMissing" ||
+              build.problem.reason === "NamespaceNotAllowed"
+                ? t(reasonKey(build.problem.reason))
+                : (build.problem.message ?? build.problem.reason)}
+            </span>
+          ) : null}
+        </>
+      }
+    >
       <SettingButton
         label={[t("common.edit"), t("buildOptions.title"), name].filter(Boolean).join(" ")}
         onClick={() => setOpen(true)}
@@ -130,16 +172,6 @@ function BuildOptionsRow({
         <BuildOptionsDrawer project={project} build={build} onClose={() => setOpen(false)} />
       ) : null}
     </SettingRow>
-  )
-}
-
-function isEdited(build: Build, options: BuildOptions, set: BuildOptions["set"]) {
-  const initial = buildOptionsOf(build)
-  return (
-    options.directory !== initial.directory ||
-    options.dockerfile !== initial.dockerfile ||
-    options.removed.length > 0 ||
-    set.length > 0
   )
 }
 
@@ -156,26 +188,18 @@ function BuildOptionsDrawer({
   const [options, setOptions] = useState(() => buildOptionsOf(build))
   const [added, setAdded] = useState("")
   const [tried, setTried] = useState(false)
-  const [failure, setFailure] = useState<unknown>(undefined)
   const step = usePlanStep(project, onClose)
   const parsed = envVariables(added)
-  const set = parsed.variables
   const problems = {
     directory: pathProblem(options.directory),
     dockerfile: pathProblem(options.dockerfile),
     env: parsed.bad.length > 0,
   }
-  const edited = isEdited(build, options, set)
+  const change = buildOptionsChange(build, { ...options, set: parsed.variables })
   const review = () => {
     setTried(true)
-    if (Object.values(problems).some(Boolean) || !edited) return
-    setFailure(undefined)
-    void zeabur
-      .previewBuildOptions(project, build.name, { ...options, set })
-      .then(({ changes }) => {
-        if (changes.length > 0) step.plan({ title: t("title.buildOptions", build.name), changes })
-      })
-      .catch(setFailure)
+    if (Object.values(problems).some(Boolean) || !change) return
+    step.plan({ title: t("title.buildOptions", build.name), changes: [change] })
   }
   const shown = (problem: unknown, text: string) => (tried && problem ? [text] : [])
   const path = (key: "directory" | "dockerfile", placeholder: string) => (
@@ -201,7 +225,7 @@ function BuildOptionsDrawer({
       onClose={onClose}
       title={t("buildOptions.title")}
       description={t("buildOptions.hint")}
-      footer={<ReviewFooter onCancel={onClose} onReview={review} disabled={!edited} />}
+      footer={<ReviewFooter onCancel={onClose} onReview={review} disabled={!change} />}
     >
       <ReviewForm onReview={review}>
         {path("directory", "apps/web")}
@@ -234,7 +258,6 @@ function BuildOptionsDrawer({
             onChange={(event) => setAdded(event.target.value)}
           />
         </FormField>
-        {failure ? <Problem error={failure} /> : null}
       </ReviewForm>
     </PlanDrawer>
   )

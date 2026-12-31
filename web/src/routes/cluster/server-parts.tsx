@@ -1,6 +1,6 @@
 // What a server's card, its row in the list and its page have in common.
+import { NotMeasured, ROOMS, useFillText } from "@/components/server-parts"
 import { useQuery } from "@tanstack/react-query"
-import { Link } from "@tanstack/react-router"
 import { useState } from "react"
 
 import { isUnread, type Schemas } from "@/api/client"
@@ -12,9 +12,8 @@ import { Problem } from "@/components/problem"
 import { YamlBlock } from "@/components/yaml"
 import { useT } from "@/i18n"
 import { useCopied } from "@/lib/copy"
-import { useQuantityFormat } from "@/lib/quantity"
 import { cn } from "@/lib/utils"
-import { BAR_LIMITS, nodeFill, type Fill } from "@/model/node-health"
+import { nodeFill } from "@/model/node-health"
 import {
   MaintainButton,
   NodeDialog,
@@ -28,23 +27,6 @@ import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
 type NodeView = Schemas.NodeView
 
 export const managesCluster = (node: NodeView) => node.roles.includes("control-plane")
-
-/** The name; its link covers the whole card or row. */
-export function ServerLink({ name, className }: { name: string; className?: string }) {
-  return (
-    <Link
-      to="/cluster/servers/$server"
-      params={{ server: name }}
-      className={cn(
-        "min-w-0 truncate font-medium text-main outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring",
-        className,
-      )}
-      translate="no"
-    >
-      {name}
-    </Link>
-  )
-}
 
 /** The terminal and the menu, over the link that covers the card or row. The server's own page
  * also has the main action as a button. */
@@ -123,29 +105,6 @@ export function CopyAddress({ address }: { address: string }) {
   )
 }
 
-export const ROOMS = ["cpu", "memory", "disk"] as const
-type Room = (typeof ROOMS)[number]
-
-export function useFillText() {
-  const t = useT()
-  const { cores, memoryPair, percent } = useQuantityFormat()
-  const amounts = (room: Room, { amount, whole }: Fill) =>
-    room === "cpu"
-      ? t("node.cpuOf", cores(amount), cores(whole))
-      : t("node.bytesOf", ...memoryPair(amount, whole))
-  const share = ({ basis, share: of }: Fill) =>
-    basis === "used" ? percent(of) : t("cluster.reservedShare", percent(of))
-  return { amounts, share }
-}
-
-/** The colour of a share in text. */
-export const fullTone = ({ share }: Fill) =>
-  share >= BAR_LIMITS.severe
-    ? "text-fail-strong"
-    : share >= BAR_LIMITS.warning
-      ? "text-warn-strong"
-      : undefined
-
 /** CPU, memory and disk as bars. A figure nobody measured is a dash, never zero. */
 export function ServerMeters({ node }: { node: NodeView }) {
   const t = useT()
@@ -158,12 +117,7 @@ export function ServerMeters({ node }: { node: NodeView }) {
           <div key={room} className="contents">
             <dt className="text-secondary">{t(`cluster.${room}`)}</dt>
             <dd>
-              <SegmentedBar
-                value={fill?.share ?? 0}
-                segments={32}
-                warning={BAR_LIMITS.warning}
-                severe={BAR_LIMITS.severe}
-              />
+              <SegmentedBar value={fill?.share ?? 0} segments={32} {...text.limits(room, fill)} />
             </dd>
             <dd className="text-right text-main tabular-nums">
               {fill ? (
@@ -182,15 +136,5 @@ export function ServerMeters({ node }: { node: NodeView }) {
         )
       })}
     </dl>
-  )
-}
-
-export function NotMeasured() {
-  const t = useT()
-  return (
-    <span className="text-secondary">
-      <span aria-hidden="true">—</span>
-      <span className="sr-only">{t("node.notRead")}</span>
-    </span>
   )
 }

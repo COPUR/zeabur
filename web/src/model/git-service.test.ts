@@ -1,13 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { Schemas } from "@/api/client"
-import {
-  branchOf,
-  buildProblem,
-  builtContainers,
-  sourceContainer,
-  type Build,
-} from "@/model/builds"
+import { branchOf, sourceContainer, type Build } from "@/model/builds"
 import {
   branchProblem,
   buildProfile,
@@ -18,10 +12,12 @@ import {
   gitChange,
   gitNeeds,
   gitSourceChange,
+  gitInstallation,
   gitSourceOf,
+  buildOptionsChange,
+  buildOptionsOf,
   newGitService,
   newGitSource,
-  offeredMethods,
   pathProblem,
   repositoryProblems,
   urlProblem,
@@ -29,7 +25,7 @@ import {
   type GitNeeds,
   type GitService,
 } from "@/model/git-service"
-import { build as buildOf, buildRun, capability } from "@/test/fixtures"
+import { build as buildOf, capability, container, service as serviceOf } from "@/test/fixtures"
 
 /** The repository a change's Build reads. */
 const source = (change: Schemas.BuiltServiceChange) =>
@@ -84,6 +80,37 @@ describe("the branch and folders of a repository", () => {
   })
 })
 
+describe("a Build's options", () => {
+  const build = buildOf({ name: "site", contextDir: "apps/web" })
+  const options = buildOptionsOf(build)
+
+  test("the values the Build has make no change", () => {
+    expect(buildOptionsChange(build, options)).toBeUndefined()
+    expect(buildOptionsChange(build, { ...options, directory: "./apps/web/" })).toBeUndefined()
+  })
+
+  test("a removed variable that is set again is only set", () => {
+    const set = [{ name: "A", value: "new" }]
+    expect(
+      buildOptionsChange(build, {
+        ...options,
+        dockerfile: "/a/Dockerfile",
+        removed: ["A", "B"],
+        set,
+      }),
+    ).toEqual({
+      op: "buildOptions",
+      build: "site",
+      contextDir: "apps/web",
+      dockerfile: "a/Dockerfile",
+      env: [
+        { op: "remove", name: "B" },
+        { op: "set", name: "A", value: "new" },
+      ],
+    })
+  })
+})
+
 describe("a Git source for a running service", () => {
   test("names the workload and reads the repository as a new Git service does", () => {
     const change = gitSourceChange(
@@ -125,6 +152,17 @@ describe("changing a Git service's source", () => {
       ...patch,
     })
   const workload = { kind: "Deployment", name: "site" } as const
+
+  test("a branch change keeps the App installation without a grant list", () => {
+    const current = gitSourceOf(build({ access: "githubApp", installationId: 42 }))
+    const installationId = gitInstallation(current, current.url)
+    expect(
+      gitSourceChange({ ...current, branch: "dev", installationId }, workload, "site"),
+    ).toMatchObject({
+      build: { source: { branch: "dev", access: { type: "githubApp", installationId: 42 } } },
+    })
+    expect(gitInstallation(current, "https://github.com/acme/other")).toBeUndefined()
+  })
 
   test("the form starts from the Build, and sent unchanged reads the same repository", () => {
     const current = build({
@@ -221,24 +259,26 @@ describe("changing a Git service's source", () => {
   })
 
   test("the change goes to the container that runs the Build's image", () => {
-    const service = {
+    const service = serviceOf({
+      buildSources: { site: { build: "site", candidates: ["site"], reason: "repository" } },
       containers: [
-        { name: "migrate", image: "zot:5000/shop/site:1", init: true },
-        { name: "proxy", image: "nginx:1" },
-        { name: "site", image: "zot:5000/shop/site:1" },
+        container({ name: "migrate", image: "zot:5000/shop/site:1", init: true }),
+        container({ name: "proxy", image: "nginx:1" }),
+        container({ name: "site", image: "zot:5000/shop/site:1" }),
       ],
-    } as Parameters<typeof sourceContainer>[0]
+    })
     expect(sourceContainer(service, build({ repository: "zot:5000/shop/site" }))).toBe("site")
     expect(sourceContainer(service, undefined)).toBe("proxy")
   })
 
   test("a Build that only an init container runs offers no source change", () => {
-    const service = {
+    const service = serviceOf({
+      buildSources: { migrate: { build: "site", candidates: ["site"], reason: "repository" } },
       containers: [
-        { name: "migrate", image: "zot:5000/shop/migrate:1", init: true },
-        { name: "proxy", image: "nginx:1" },
+        container({ name: "migrate", image: "zot:5000/shop/migrate:1", init: true }),
+        container({ name: "proxy", image: "nginx:1" }),
       ],
-    } as Parameters<typeof sourceContainer>[0]
+    })
     expect(sourceContainer(service, build({ repository: "zot:5000/shop/migrate" }))).toBeUndefined()
   })
 })
@@ -261,17 +301,6 @@ describe("the change", () => {
       },
     })
     expect(source(gitChange(form({ branch: " release/1.2 " }))).branch).toBe("release/1.2")
-  })
-
-  test("the Builds tab finds the service's Build by repository, as for any built image", () => {
-    const service = {
-      containers: [{ name: "site", image: "zot.zot.svc:5000/shop/site:pending" }],
-    } as Parameters<typeof builtContainers>[0]
-    const build = {
-      name: "site",
-      repository: "zot.zot.svc:5000/shop/site",
-    } as Parameters<typeof builtContainers>[1][number]
-    expect(builtContainers(service, [build]).map((b) => b.build.name)).toEqual(["site"])
   })
 
   test("a token is trimmed; paths are cleaned; a Dockerfile only for a Dockerfile build", () => {
@@ -338,6 +367,16 @@ describe("the change", () => {
     const background = gitChange({ ...fresh, port: "", publicUrl: false })
     expect(background.port).toBeUndefined()
     expect(background.host).toBeUndefined()
+  })
+
+  test("a start command goes along when one is typed", () => {
+    expect(gitChange(form({}))).not.toHaveProperty("startCommand")
+    const start = { ...newGitService().start, type: "program" as const, args: "--title 'My shop'" }
+    expect(gitChange(form({ start })).startCommand).toEqual({
+      type: "program",
+      command: [],
+      args: ["--title", "My shop"],
+    })
   })
 
   test("the form is one createBuiltService change", () => {
@@ -420,22 +459,7 @@ describe("the Builds tab", () => {
     expect(branchOf(build({ gitRef: null }))).toBeUndefined()
     expect(branchOf(build({ gitRef: "release/1.2" }))).toBe("release/1.2")
     expect(branchOf(build({ gitRef: "main", resolvedRef: "refs/heads/main" }))).toBe("main")
-  })
-
-  test("a source problem counts unless a run is under way", () => {
-    const problem = {
-      condition: "SourceReady",
-      reason: "RefNotFound",
-      message: "no branch or tag `main`",
-      startedAt: null,
-      lasting: true,
-    }
-    const failed = build({ problem })
-    const run = (phase: string) => buildRun({ name: "site-1", build: "site", phase })
-    expect(buildProblem(failed, undefined)).toEqual(problem)
-    expect(buildProblem(failed, run("Failed"))).toEqual(problem)
-    expect(buildProblem(failed, run("Building"))).toBeUndefined()
-    expect(buildProblem(build({}), undefined)).toBeUndefined()
+    expect(branchOf(build({ gitRef: "develop", resolvedRef: "refs/heads/main" }))).toBe("develop")
   })
 })
 
@@ -452,14 +476,6 @@ describe("the port of a method", () => {
   test("Railpack starts at 8080; a Dockerfile starts with no network", () => {
     expect(defaultPort("railpack")).toBe("8080")
     expect(defaultPort("dockerfile")).toBe("")
-  })
-})
-
-describe("the methods offered", () => {
-  test("the agent while its builder is ready, or for a service that builds with it", () => {
-    expect(offeredMethods(false)).toEqual(["railpack", "dockerfile"])
-    expect(offeredMethods(true)).toEqual(["railpack", "dockerfile", "agent"])
-    expect(offeredMethods(false, "agent")).toEqual(["railpack", "dockerfile", "agent"])
   })
 })
 

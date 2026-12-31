@@ -5,8 +5,11 @@
 //!
 //! In the cluster, Zeabur's pod reaches addresses a person may not, so the server's client
 //! ([`Reach::Public`]) refuses loopback, link-local (the cloud metadata service), unspecified,
-//! multicast and broadcast addresses, whether a name resolves to them or the URL names them.
-//! Addresses on private networks stay reachable, since registries and stores live there.
+//! multicast and broadcast addresses, whether a name resolves to them or the URL names them, and
+//! also as the IPv6 address that stands for such an IPv4 address.
+//!
+//! Private addresses require the declared host and port. A site check can also use the addresses
+//! where the cluster serves that site.
 //!
 //! # Through a proxy
 //!
@@ -26,7 +29,7 @@
     )
 )]
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,8 +43,10 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 
 mod connect;
+mod site;
 
-pub use connect::{Connector, Proxies, connector, connector_with};
+pub use connect::{Connector, PrivateHost, Proxies, Resolver, connector, connector_with};
+pub use site::{Answered, Sites, Unanswered};
 
 /// How long one exchange may take, connection included.
 pub const DEADLINE: Duration = Duration::from_secs(5);
@@ -53,27 +58,18 @@ pub const IDLE: Duration = Duration::from_secs(30);
 pub const IDLE_PER_HOST: usize = 2;
 
 /// Which addresses the client may connect to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reach {
     /// Any: `zeaburctl ui`, on the person's own machine.
     Any,
-    /// Not loopback, link-local, unspecified, multicast or broadcast: the in-cluster server.
-    Public,
+    /// Public addresses and these private hosts in the cluster.
+    Public(Arc<[PrivateHost]>),
 }
 
 /// An HTTPS client.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Https {
     client: Client<Connector, Full<Bytes>>,
-    reach: Reach,
-}
-
-impl std::fmt::Debug for Https {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Https")
-            .field("reach", &self.reach)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Https {
@@ -88,13 +84,7 @@ impl Https {
     #[must_use]
     pub fn with_proxies(reach: Reach, tls: &Arc<rustls::ClientConfig>, proxies: Proxies) -> Self {
         let client = pooled(connector_with(reach, tls, proxies), IDLE);
-        Self { client, reach }
-    }
-
-    /// Which addresses this client may connect to.
-    #[must_use]
-    pub const fn reach(&self) -> Reach {
-        self.reach
+        Self { client }
     }
 
     /// Sends `request` and returns the answer once its head arrives. The caller reads the body
@@ -107,9 +97,11 @@ impl Https {
     pub async fn request(
         &self,
         request: Request<Full<Bytes>>,
-    ) -> Result<Response<Incoming>, String> {
-        refuse_named(self.reach, request.uri())?;
-        self.client.request(request).await.map_err(|e| describe(&e))
+    ) -> Result<Response<Incoming>, Failed> {
+        self.client
+            .request(request)
+            .await
+            .map_err(|e| Failed::from_error(&e))
     }
 
     /// Sends `request` and reads at most `limit` bytes of the answer, whatever its status, within
@@ -206,6 +198,51 @@ impl Https {
             .to_bytes()
             .to_vec();
         Ok((status, headers, body))
+    }
+}
+
+/// Why a request got no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failed {
+    /// Only the host. The image form gives the same answer for every port.
+    Private(String),
+    /// The innermost cause of any other failure.
+    Other(String),
+}
+
+impl Failed {
+    fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
+        std::iter::successors(Some(error), |error| error.source())
+            .filter_map(|error| error.downcast_ref::<std::io::Error>()?.get_ref())
+            .find_map(|inner| inner.downcast_ref::<Self>())
+            .cloned()
+            .unwrap_or_else(|| Self::Other(describe(error)))
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Private(host) => write!(
+                f,
+                "Zeabur did not connect to the private address of {host}. Ask an administrator to add the host and port to allowedPrivateHosts."
+            ),
+            Self::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Failed {}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
+impl From<Failed> for String {
+    fn from(failed: Failed) -> Self {
+        failed.to_string()
     }
 }
 
@@ -307,22 +344,6 @@ where
         .build(connector)
 }
 
-/// Refuses a URL that names an address `reach` does not allow.
-///
-/// # Errors
-///
-/// The message names the address.
-pub fn refuse_named(reach: Reach, uri: &http::Uri) -> Result<(), String> {
-    match uri
-        .host()
-        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
-        .and_then(|h| h.parse::<IpAddr>().ok())
-    {
-        Some(ip) if !allowed(reach, ip) => Err(format!("Zeabur does not connect to {ip}")),
-        _ => Ok(()),
-    }
-}
-
 /// The innermost cause, which names what failed (DNS, TLS, a refused address).
 #[must_use]
 pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
@@ -333,36 +354,55 @@ pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     source.to_string()
 }
 
-/// Whether `reach` allows connecting to `ip`.
-#[must_use]
-pub const fn allowed(reach: Reach, ip: IpAddr) -> bool {
-    match reach {
-        Reach::Any => true,
-        Reach::Public => {
-            let ip = match ip {
-                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                    Some(v4) => IpAddr::V4(v4),
-                    None => IpAddr::V6(v6),
-                },
-                IpAddr::V4(_) => ip,
-            };
-            match ip {
-                IpAddr::V4(v4) => {
-                    !(v4.is_loopback()
-                        || v4.is_link_local()
-                        || v4.is_unspecified()
-                        || v4.is_multicast()
-                        || v4.is_broadcast())
-                }
-                IpAddr::V6(v6) => {
-                    !(v6.is_loopback()
-                        || v6.is_unicast_link_local()
-                        || v6.is_unspecified()
-                        || v6.is_multicast())
-                }
-            }
+/// RFC 1918, shared address space (RFC 6598) or a unique local address (RFC 4193).
+const fn private(ip: IpAddr) -> bool {
+    match counted(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || (a == 100 && b & 0b1100_0000 == 64)
+        }
+        IpAddr::V6(v6) => v6.is_unique_local(),
+    }
+}
+
+/// Excludes addresses never used in the cluster, even for a declared host.
+const fn allowed(ip: IpAddr) -> bool {
+    match counted(ip) {
+        IpAddr::V4(v4) => {
+            !(v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast())
+        }
+        IpAddr::V6(v6) => {
+            !(v6.is_loopback()
+                || v6.is_unicast_link_local()
+                || v6.is_unspecified()
+                || v6.is_multicast())
         }
     }
+}
+
+/// The address that a check of `ip` looks at, which the connection leads to.
+///
+/// This is the IPv4 address in an IPv4-mapped address and in one with the well-known prefix
+/// `64:ff9b::/96` of NAT64 (RFC 6052, sections 2.1 to 2.3 [rfc6052]). A network's own prefix looks
+/// like any other address.
+///
+/// Section 3.1 forbids that prefix for a private address, and has translators drop it. The check
+/// does not rest on the translator.
+///
+/// [rfc6052]: https://www.rfc-editor.org/rfc/rfc6052
+#[must_use]
+pub const fn counted(ip: IpAddr) -> IpAddr {
+    let ip = ip.to_canonical();
+    if let IpAddr::V6(v6) = ip
+        && let [0, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] = v6.octets()
+    {
+        return IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+    }
+    ip
 }
 
 #[cfg(test)]

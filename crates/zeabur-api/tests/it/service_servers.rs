@@ -28,9 +28,10 @@ mod tests {
         })
     }
 
-    /// `web` asks for 600 MiB and runs on vps-1. vps-2 is full, vps-3 is reserved.
+    /// `web` and `other` ask for 500m and 600 MiB each. `web` runs on vps-1, `other` on vps-2;
+    /// vps-3 is reserved.
     fn cluster(pod_spec: &Value) -> MemoryCluster {
-        let asks = json!({"requests": {"memory": "600Mi"}});
+        let asks = json!({"requests": {"cpu": "500m", "memory": "600Mi"}});
         let pod = |name: &str, node: &str| {
             json!({
                 "metadata": {"name": format!("{name}-abc-1"), "namespace": "shop",
@@ -107,7 +108,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_node_says_what_keeps_a_replica_off() {
+    async fn each_node_says_what_no_pod_reserves() {
         let body = servers(&cluster(&json!({}))).await;
         assert_eq!(body["choice"], json!({"type": "all", "reserved": []}));
         assert_eq!(body.get("dataOn"), None);
@@ -115,17 +116,40 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|s| json!([s["name"], s["room"], s["here"]]))
+            .map(|s| json!([s["name"], s["freeCpu"], s["freeMemory"], s["here"]]))
             .collect();
         assert_eq!(
             said,
             [
-                json!(["vps-1", false, true]),
-                json!(["vps-2", false, false]),
-                json!(["vps-3", true, false]),
-            ],
-            "room is for one more replica"
+                json!(["vps-1", 1_500, 444_596_224, true]),
+                json!(["vps-2", 1_500, 444_596_224, false]),
+                json!(["vps-3", 2_000, 1_073_741_824, false]),
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_node_for_builds_is_offered_only_to_the_service_that_uses_it() {
+        let names = async |pod_spec: Value, node: usize| {
+            let cluster = cluster(&pod_spec);
+            cluster.update(|s| {
+                s.nodes[node].spec.as_mut().unwrap().taints = read(json!([
+                    {"key": "builder.zeabur.com/builds", "value": "true", "effect": "NoSchedule"}]));
+            });
+            let body = servers(&cluster).await;
+            let found = body["servers"].as_array().unwrap().iter();
+            found
+                .map(|s| s["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let all = ["vps-1", "vps-2", "vps-3"];
+        assert_eq!(names(json!({}), 2).await, ["vps-1", "vps-2"]);
+        assert_eq!(names(json!({}), 0).await, all, "it runs on vps-1");
+        let chosen = json!({"affinity": {"nodeAffinity":
+            {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In",
+                                       "values": ["vps-3.example"]}]}]}}}});
+        assert_eq!(names(chosen, 2).await, all);
     }
 
     #[tokio::test]
@@ -140,6 +164,17 @@ mod tests {
             "vps-1",
             "a stopped service still has its data"
         );
+    }
+
+    /// The node with the data left the cluster: no other can run the service.
+    #[tokio::test]
+    async fn a_volume_of_a_node_that_is_gone_still_says_where_the_data_is() {
+        let cluster = cluster(&json!({"volumes": [
+            {"name": "files", "persistentVolumeClaim": {"claimName": "files"}}]}));
+        cluster.update(|s| {
+            s.nodes.remove(0);
+        });
+        assert_eq!(servers(&cluster).await["dataOn"], "vps-1.example");
     }
 
     /// CloudNativePG makes the pods of a database itself, without a StatefulSet.

@@ -4,16 +4,19 @@ import { useQuery } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import { toProblem, type Schemas } from "@/api/client"
-import { accountQuery } from "@/api/members"
+import { clusterToolsQuery } from "@/api/cluster-tools"
+import { sessionQuery } from "@/api/queries"
 import * as zeabur from "@/api/zeabur"
-import { failureOf } from "@/components/plan/describe"
+import { useClusterAdmin } from "@/components/gate"
+import { failureOf } from "@/components/plan/failure"
 import { useI18n, useT, type Locale, type Translate } from "@/i18n"
 import { openDatabaseShell, openServerShell, openShell, openShellIn } from "@/lib/dock"
 import { openingKey, openingTerminals, terminalCommand } from "@/lib/terminal-command"
-import type { Database } from "@/model/databases"
+import type { DatabaseSummary } from "@/model/databases"
 import { podRuns, type Service } from "@/model/service"
+import { toolsLauncher } from "@/model/terminal"
 
-export const useOwnTerminal = () => useQuery(accountQuery).data?.ownTerminal ?? undefined
+export const useOwnTerminal = () => useQuery(sessionQuery).data?.ownTerminal ?? undefined
 
 /** Whether a terminal in this container's pod or on this server is being opened outside the page. */
 export const useOpening = (kind: "container" | "server", name: string) =>
@@ -47,7 +50,7 @@ export function useOpenTerminal() {
       if (own !== "app") return openShellIn(project, service, place, folder)
       outside(service.name, { op: "container", project, ...place, folder })
     },
-    database: (project: string, database: Database, pod?: string) => {
+    database: (project: string, database: DatabaseSummary, pod?: string) => {
       if (own !== "app") return openDatabaseShell(project, database, pod)
       const { provider, name } = database
       outside(name, { op: "database", project, provider, name, pod })
@@ -92,5 +95,20 @@ async function openOutside(
     toast.error(title, { id, description, duration: Infinity, closeButton: true })
   } finally {
     openingTerminals.set(openingTerminals.get().filter((k) => k !== key))
+  }
+}
+
+/** The cluster terminal and commands that run in it require a cluster administrator. */
+export function useClusterTools() {
+  const admin = useClusterAdmin()
+  const local = useOwnTerminal()
+  const enabled = admin && !local
+  const { data, error, isPending } = useQuery({ ...clusterToolsQuery, enabled })
+  const { ready, notice } = toolsLauncher(data, error, admin)
+  return {
+    pending: enabled && isPending,
+    ready: enabled && ready,
+    serverReady: admin && (!!local || ready),
+    notice: enabled ? notice : undefined,
   }
 }

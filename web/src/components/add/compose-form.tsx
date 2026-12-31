@@ -17,7 +17,7 @@ import { useCheck, type Check } from "@/components/add/check"
 import { CreateForm, madeDomain } from "@/components/add/create-form"
 import type { Made } from "@/components/add/deploy-layout"
 import { useSettled } from "@/components/add/image-port"
-import { useTakenNames } from "@/components/add/taken"
+import { useStoreNames, useTakenNames } from "@/components/add/taken"
 import { useGates } from "@/components/gate"
 import { useDeploy } from "@/components/plan/deploy"
 import type { PlanAsk } from "@/components/plan/planner"
@@ -25,6 +25,7 @@ import { TextFile } from "@/components/text-file"
 import { useT, type Translate } from "@/i18n"
 import {
   composeChange,
+  composeChoices,
   differences,
   imageServices,
   managedOffer,
@@ -44,6 +45,7 @@ import {
 } from "@/model/databases"
 import {
   hostProblem,
+  servedPortProblem,
   imageOptions,
   rightsOf,
   serviceNameProblem,
@@ -69,7 +71,7 @@ function useComposeContext(project: string) {
   const databases = gates("changeDatabases").open
   const objectStorage = gates("changeObjectStorage").open
   const mayCreate = (engine: Managed) => (engine === "objectStorage" ? objectStorage : databases)
-  const taken = useTakenNames(project)
+  const taken = { services: useTakenNames(project), stores: useStoreNames(project) }
   const installations = useQuery(capabilitiesQuery).data?.items.flatMap((c) => c.installations)
   const states = providerStates(
     operators,
@@ -117,7 +119,7 @@ function useConversion(project: string, yaml: string, envFiles: Files) {
 /** What each service offers, and what the person chose for it. */
 function useChoices(
   conversion: Conversion | undefined,
-  { states, mayCreate }: ReturnType<typeof useComposeContext>,
+  { states, mayCreate, options }: ReturnType<typeof useComposeContext>,
 ) {
   const [unmanaged, setUnmanaged] = useState<ReadonlySet<string>>(new Set())
   const [published, setPublished] = useState<ReadonlyMap<string, string>>(new Map())
@@ -126,7 +128,7 @@ function useChoices(
   const managed = services
     .filter((s) => offersEngine(offers.get(s.name)) && !unmanaged.has(s.name))
     .map((s) => s.name)
-  const choices: ComposeChoices = { managed: new Set(managed), published }
+  const choices = composeChoices(options.publicUrl ? services : [], new Set(managed), published)
   const offered = services.filter((s) => offersEngine(offers.get(s.name))).map((s) => s.name)
   const setAll = (on: boolean) => setUnmanaged(new Set(on ? [] : offered))
   return {
@@ -168,7 +170,7 @@ export function ComposeForm({ project }: { project: string }) {
   )
   const diffs = differencesOf(conversion, offers)
   const made = (conversion?.services ?? []).filter((s) => s.image)
-  const problems = problemsOf(t, made, choices.published, context.taken)
+  const problems = problemsOf(t, conversion?.services, choices, context.taken)
   const check = useCheck(reading || !!error || made.length === 0 || problems.size > 0)
   const place = { to: "/projects/$project", params: { project } } as const
   const deployment = useDeploy(project, () => void navigate(place))
@@ -176,7 +178,7 @@ export function ComposeForm({ project }: { project: string }) {
     title: t("add.composePlan", made.length),
     via: "compose",
     view: router.buildLocation(place).href,
-    changes: conversion ? [composeChange({ yaml, envFiles }, conversion, choices)] : [],
+    changes: conversion ? [composeChange({ yaml, envFiles }, choices)] : [],
     notes: conversion ? notesOf(t, conversion, offers, diffs, choices.managed, envFiles) : [],
   })
   return (
@@ -303,22 +305,39 @@ const withHost = (hosts: ReadonlyMap<string, string>, name: string, host?: strin
   return next
 }
 
-/** Per service that would be made: why its name or domain can't be used. */
+function problemOf(
+  t: Translate,
+  service: ComposeService,
+  { published, managed }: ComposeChoices,
+  taken: string[],
+): string | undefined {
+  if (service.replicas === 0) return t("add.problem.zeroReplicas")
+  if (!service.image) return undefined
+  const port = managed.has(service.name) ? "" : (service.ports[0]?.toString() ?? "")
+  if (servedPortProblem(port, false, service.variables) === "mismatch")
+    return t("add.problem.port.mismatch")
+  const name = serviceNameProblem(service.name, taken)
+  if (name) return t(`add.problem.name.${name}`)
+  const host = published.get(service.name)
+  const wrong = host === undefined ? undefined : hostProblem(host)
+  return wrong && t(`add.problem.host.${wrong}`)
+}
+
 function problemsOf(
   t: Translate,
-  made: ComposeService[],
-  published: ReadonlyMap<string, string>,
-  taken: string[],
+  services: ComposeService[] = [],
+  choices: ComposeChoices,
+  taken: ReturnType<typeof useComposeContext>["taken"],
 ): Map<string, string> {
-  const problems = new Map<string, string>()
-  for (const service of made) {
-    const name = serviceNameProblem(service.name, taken)
-    const host = published.get(service.name)
-    const hostWrong = host === undefined ? undefined : hostProblem(host)
-    if (name) problems.set(service.name, t(`add.problem.name.${name}`))
-    else if (hostWrong) problems.set(service.name, t(`add.problem.host.${hostWrong}`))
-  }
-  return problems
+  return new Map(
+    services.flatMap((service) => {
+      const names = choices.managed.has(service.name)
+        ? [...taken.services, ...taken.stores]
+        : taken.services
+      const problem = problemOf(t, service, choices, names)
+      return problem ? [[service.name, problem]] : []
+    }),
+  )
 }
 
 const Note = ({ children }: { children: ReactNode }) => (
@@ -468,7 +487,7 @@ function ServiceRow({
             managed={managed}
             onManaged={onManaged}
           />
-          {runs ? <ServiceFacts service={service} /> : null}
+          <ServiceFacts service={service} runs={runs} />
           {runs && service.ports.length > 0 ? domain : null}
           {problem ? (
             <span className="type-meta text-destructive" role="alert">
@@ -574,16 +593,16 @@ function PublicDomain({
 }
 
 /** Ports, volumes, what it waits for, and what is left out. */
-function ServiceFacts({ service }: { service: ComposeService }) {
+function ServiceFacts({ service, runs }: { service: ComposeService; runs: boolean }) {
   const t = useT()
   const { ports } = service
   const sep = t("common.sep")
   const lines = [
-    ports.length > 0 ? t("add.composePorts", ports.join(sep)) : "",
-    service.volumes.length > 0
+    runs && ports.length > 0 ? t("add.composePorts", ports.join(sep)) : "",
+    runs && service.volumes.length > 0
       ? t("add.composeVolumes", service.volumes.map((v) => v.mountPath).join(sep))
       : "",
-    service.dependsOn.length > 0 ? t("add.composeWaits", service.dependsOn.join(sep)) : "",
+    runs && service.dependsOn.length > 0 ? t("add.composeWaits", service.dependsOn.join(sep)) : "",
     ...service.findings.map((f) => findingText(t, f, service)),
     ...mentions(t, service),
   ].filter(Boolean)
@@ -639,6 +658,9 @@ const FINDING: {
   healthcheck: (t) => t("add.composeFinding.healthcheck"),
   capAdd: (t, f) => t("add.composeFinding.capAdd", f.capabilities.join(t("common.sep"))),
   dockerSocket: (t, f) => t("add.composeFinding.dockerSocket", f.source),
+  ambiguousConnection: (t, f) =>
+    t("add.composeFinding.ambiguous", f.variable, t("common.list", f.services)),
+  tmpfs: (t, f) => t("add.composeFinding.tmpfs", f.target),
   hostPath: (t, f) => t("add.composeFinding.hostPath", f.source, f.target),
   build: (t, _, s) =>
     s.image ? t("add.composeFinding.build", s.image) : t("add.composeBuildOnly"),
@@ -667,6 +689,7 @@ function serviceNotes(
   if (managed && offersEngine(offer))
     return [
       t("add.composeManagedHint", service.image ?? ""),
+      ...service.findings.map((f) => findingText(t, f, service)),
       ...diffs.map((d) => differenceText(t, d, offer.engine)),
     ]
   return [

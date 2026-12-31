@@ -4,11 +4,12 @@
 //! on the capabilities list only when Zeabur installed it; otherwise this page updates them.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::Router;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_kube::ServedResource;
+    use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_telemetry::Feature;
 
@@ -18,7 +19,7 @@ mod tests {
     const HOOK: &str = "https://hooks.slack.com/services/T0/B0/very-secret";
     const BASE: &str = "/api/v1/projects/shop/notifications";
 
-    fn alerting() -> MemoryCluster {
+    pub(crate) fn alerting() -> MemoryCluster {
         MemoryCluster::new(State {
             served: vec![
                 ServedResource::readable(
@@ -65,7 +66,7 @@ mod tests {
             .collect()
     }
 
-    fn add() -> Value {
+    pub(crate) fn add() -> Value {
         json!({"op": "add", "name": "ops", "events": ["out-of-memory", "crash-loop"],
                "settings": {"type": "slack", "webhookUrl": HOOK}})
     }
@@ -198,27 +199,38 @@ mod tests {
         assert_eq!(found["verdict"]["outcome"], "none");
     }
 
+    /// The operator writes the status of a channel. That does not refuse its removal, but another
+    /// channel made under its name since the review does.
     #[tokio::test]
-    async fn a_plan_the_channel_moved_past_is_refused() {
-        let cluster = alerting();
-        let app = app(&cluster);
-        applied(&app, BASE, &add()).await;
-        let remove = json!({"op": "remove", "name": "ops"});
-        let (_, planned) = send(&app, "POST", &format!("{BASE}/plan"), Some(&remove)).await;
-        applied(
-            &app,
-            BASE,
-            &json!({"op": "events", "name": "ops", "events": ["build-failed"]}),
-        )
-        .await;
-        let (status, problem) = send(
-            &app,
-            "POST",
-            &format!("{BASE}/apply"),
-            Some(&json!({"request": remove, "writes": planned["writes"]})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    async fn a_removal_is_for_the_channel_whatever_its_operator_writes() {
+        let status_written: fn(&mut ObjectMeta) =
+            |meta| meta.resource_version = Some("900".to_owned());
+        let made_again: fn(&mut ObjectMeta) = |meta| meta.uid = Some("again".to_owned());
+        for (meanwhile, expected) in [
+            (status_written, StatusCode::OK),
+            (made_again, StatusCode::CONFLICT),
+        ] {
+            let cluster = alerting();
+            let app = app(&cluster);
+            applied(&app, BASE, &add()).await;
+            let remove = json!({"op": "remove", "name": "ops"});
+            let (_, planned) = send(&app, "POST", &format!("{BASE}/plan"), Some(&remove)).await;
+            cluster.update(|s| {
+                let channel = s
+                    .dynamic
+                    .iter_mut()
+                    .find(|o| o.metadata.name.as_deref() == Some("zeabur-notify-ops"));
+                meanwhile(&mut channel.unwrap().metadata);
+            });
+            let (status, answer) = send(
+                &app,
+                "POST",
+                &format!("{BASE}/apply"),
+                Some(&json!({"request": remove, "writes": planned["writes"]})),
+            )
+            .await;
+            assert_eq!(status, expected, "{answer}");
+        }
     }
 
     #[tokio::test]

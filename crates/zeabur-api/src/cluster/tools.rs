@@ -81,7 +81,7 @@ struct Computed {
 impl Computed {
     /// The pod's creation; none when a running pod is used.
     fn writes(&self) -> Vec<ClusterWrite> {
-        let Some(Write::Create { body }) = self.plan.objects.first().map(|o| &o.write) else {
+        let Some(Write::Create { body, .. }) = self.plan.objects.first().map(|o| &o.write) else {
             return Vec::new();
         };
         let target = WriteTarget {
@@ -91,7 +91,7 @@ impl Computed {
             namespace: self.namespace.clone(),
             name: self.pod.clone(),
         };
-        vec![ClusterWrite::create(target, body.clone(), body)]
+        vec![ClusterWrite::create(target, body.clone())]
     }
 }
 
@@ -109,7 +109,7 @@ async fn compute(
         settings,
         person,
         handoff: Some(handoff),
-        zeabur: Some(zeabur),
+        zeabur: &state.own,
     };
     let plan = tools_plan(&planner, handoff, &namespace, ToolsScope::Cluster, &pods);
     let pod = plan
@@ -142,13 +142,13 @@ async fn computed(
 ) -> Result<(std::sync::Arc<dyn Cluster>, Computed), ApiError> {
     require_admin(cluster, WHAT, CLUSTER_ADMIN).await?;
     let handoff = handoff.ok_or_else(local_mode)?;
-    let zeabur = crate::tools::zeabur(state)?;
+    let zeabur = crate::tools::client(&state.own, &state.settings.terminal.namespace).await?;
     let identity = cluster
         .whoami()
         .await
         .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
     let computed = compute(state, zeabur.as_ref(), &handoff, &identity.username).await?;
-    Ok((zeabur, computed))
+    Ok((std::sync::Arc::clone(zeabur), computed))
 }
 
 /// The person's cluster tools pods, deleting those that are done with; cluster administrators
@@ -174,15 +174,18 @@ pub(crate) async fn status(
     operation_id = "planClusterTools",
     responses((status = 200, body = ClusterToolsPlan),
               Problems<400>,
-              Problems<403>))]
+              Problems<403>,
+              Problems<503>))]
 pub(crate) async fn plan(
     State(state): State<AppState>,
     Person(cluster): Person,
     Credential(handoff): Credential,
 ) -> Result<Json<ClusterToolsPlan>, ApiError> {
-    let (_, computed) = computed(&state, cluster.as_ref(), handoff).await?;
+    let (zeabur, computed) = computed(&state, cluster.as_ref(), handoff).await?;
+    let mut writes = computed.writes();
+    crate::writes::review(zeabur.as_ref(), &mut writes).await?;
     Ok(Json(ClusterToolsPlan {
-        writes: computed.writes(),
+        writes,
         namespace: computed.namespace,
         pod: computed.pod,
         warnings: computed.plan.warnings,
@@ -190,15 +193,16 @@ pub(crate) async fn plan(
 }
 
 /// Starts the person's cluster tools pod, or uses the one that still runs: the plan is worked
-/// out again from the request, after the same check, and Zeabur's own service account dry-runs
-/// the pod, then creates it.
+/// out again from the request, after the same check, and Zeabur's own service account creates the
+/// pod.
 #[utoipa::path(post, path = "/api/v1/cluster/tools/apply", tag = "cluster",
     operation_id = "applyClusterTools",
     responses((status = 200, body = ClusterToolsApplied),
               Problems<400>,
               Problems<403>,
               Problems<409>,
-              Problems<422>))]
+              Problems<422>,
+              Problems<503>))]
 pub(crate) async fn apply(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -223,7 +227,8 @@ pub(crate) async fn apply(
     responses((status = 204, description = "Deleted"),
               Problems<403>,
               Problems<404>,
-              Problems<409>))]
+              Problems<409>,
+              Problems<503>))]
 pub(crate) async fn delete(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -244,11 +249,11 @@ pub(crate) async fn delete(
               Problems<401>,
               Problems<403>))]
 pub(crate) async fn terminal(
+    upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
     terminal: Terminal,
     Path(name): Path<String>,
     RawQuery(query): RawQuery,
-    upgrade: WebSocketUpgrade,
 ) -> Response {
     let node = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
         .find(|(key, _)| key == "node")

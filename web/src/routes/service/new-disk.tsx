@@ -8,7 +8,7 @@ import { AmountInput } from "@/components/amount-input"
 import { PlaceField } from "@/components/disks/place-field"
 import { FormField } from "@/components/form-field"
 import { useDeploy } from "@/components/plan/deploy"
-import { useReplaceDowntime } from "@/components/plan/draft-words"
+import { useReplacement } from "@/components/plan/draft-words"
 import { WhatHappens } from "@/components/plan/what-happens"
 import { FormDrawer, ReviewFooter, ReviewForm } from "@/components/plan/plan-drawer"
 import { Problem } from "@/components/problem"
@@ -20,13 +20,14 @@ import { chosenClass, classNamed, lacksClass, type ProjectStorage } from "@/mode
 import {
   changesOf,
   claimNameOf,
+  freeName,
   nameOf,
   type VolumeProblem,
   type VolumeRow,
 } from "@/model/volume-edit"
 import { ContainerField } from "@/routes/service/container-field"
-import { Advanced, DiskPathField, type SetRow, useProblems } from "@/routes/service/disk-fields"
-import { accessModes } from "@/routes/service/volume"
+import { Advanced, DiskPathField, type SetRow, useProblems } from "@/components/disks/fields"
+import { accessModes } from "@/model/volume"
 import { Input } from "@zeabur-oss/design-system/components/input"
 import { Select } from "@zeabur-oss/design-system/components/select"
 
@@ -68,14 +69,23 @@ function useTypedDisk(storage: ProjectStorage | undefined, container?: string) {
   return { row, unlimited, grows: picked?.allowExpansion, set, setSize }
 }
 
+const isUntyped = (row: VolumeRow) => row.mountPath.trim() === ""
+
+/** The disk with a volume name that the service has free, until the person types one. */
+function namedDisk(service: Service, row: VolumeRow): VolumeRow {
+  if (isUntyped(row) || row.name !== null) return row
+  const taken = new Set(service.containers.flatMap((c) => c.mounts.map((m) => m.name)))
+  return { ...row, name: freeName(row.mountPath, taken) }
+}
+
 /** The disk as typed, what is wrong with it, and its deploy. */
 function useNewDisk({ project, service, storage, containers, problemOf, onClose }: NewDiskProps) {
   const t = useT()
   const typed = useTypedDisk(storage, containers?.[0]?.name)
-  const { row } = typed
+  const row = namedDisk(service, typed.row)
   const [tried, setTried] = useState(false)
   const { deploy, ...deployment } = useDeploy(project, onClose)
-  const blank = row.mountPath.trim() === ""
+  const blank = isUntyped(row)
   const noClass = lacksClass(storage, row.storageClass) ? "noClass" : undefined
   const wrong = blank ? "badPath" : (problemOf(row) ?? noClass)
   const problem = (blank || wrong === noClass) && !tried ? undefined : wrong
@@ -86,7 +96,7 @@ function useNewDisk({ project, service, storage, containers, problemOf, onClose 
     void deploy({ title: t("disk.add"), changes: changesOf([row], workload) })
   }
   const errors = useProblems(problem)
-  return { ...typed, problem, errors, add, ...deployment }
+  return { ...typed, row, problem, errors, add, ...deployment }
 }
 
 export function NewDiskDrawer(props: NewDiskProps) {
@@ -130,7 +140,7 @@ export function NewDiskDrawer(props: NewDiskProps) {
           </FormField>
         )}
         <Effects project={project} service={service} row={row} unlimited={unlimited} />
-        <Advanced refused={problem === "noClass"}>
+        <Advanced refused={problem === "noClass" || problem === "nameTaken"}>
           <Details
             row={row}
             storage={storage}
@@ -164,13 +174,11 @@ function Effects({
   unlimited: boolean
 }) {
   const t = useT()
-  const downtime = useReplaceDowntime(project, { kind: service.kind, name: service.name })
+  const replacement = useReplacement(project, { kind: service.kind, name: service.name })
   const path = row.mountPath.trim()
   const lines = [
     service.kind === "CronJob" ? t("draft.nextRun") : undefined,
-    downtime === undefined
-      ? undefined
-      : t(downtime ? "disk.new.interrupts" : "disk.new.rolls", service.name),
+    replacement?.line,
     t("disk.new.empty", path.startsWith("/") ? path : undefined),
     unlimited ? t("disk.new.shared") : undefined,
     sharedByReplicas(service, row) ? t("disk.new.sameServer", desired(service)) : undefined,

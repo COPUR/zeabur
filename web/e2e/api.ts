@@ -5,6 +5,7 @@ import type { Page, Route } from "@playwright/test"
 
 import * as api from "../src/api/zeabur.ts"
 import type { Problem } from "../src/api/zeabur.ts"
+import { expect } from "./fixtures.ts"
 
 type Api = typeof api
 
@@ -109,6 +110,13 @@ export async function change<K extends Operation>(
   })
 }
 
+/** Keep a response pending while the test checks what the person sees. */
+export function gate() {
+  let release!: () => void
+  const until = new Promise<void>((resolve) => (release = resolve))
+  return { until, release }
+}
+
 /** Holds the operation's requests until `until` settles, then lets them through. */
 export async function hold<K extends Operation>(
   page: Page,
@@ -122,3 +130,57 @@ export async function hold<K extends Operation>(
     await route.continue().catch(() => undefined)
   })
 }
+
+/** Answers with the project as it is, but for the databases of one provider, which `why` keeps
+ * from being read. */
+export const unreadDatabases = (page: Page, project: string, why: api.Status) =>
+  change(page, "getProject", [project], (body) => ({
+    ...body,
+    databases: {
+      items: [],
+      errors: why.code === 404 ? [] : [why],
+      operators: body.databases.operators
+        .filter((operator) => operator.engine === "postgresql")
+        .map((operator) => ({ ...operator, error: why })),
+    },
+  }))
+
+/** What the server says of a provider that did not answer in time. */
+export const noAnswer: api.Status = {
+  code: 504,
+  reason: "Timeout",
+  message: "the read took too long",
+  details: { kind: "clusters", group: "postgresql.cnpg.io" },
+}
+
+/** Reads a project's part in full. A partial answer cannot show that an object is gone. */
+async function whole<T extends { errors: unknown[] }>(page: Page, project: string, part = "") {
+  const path = `/api/v1/projects/${encodeURIComponent(project)}${part}`
+  const response = await page.request.get(path)
+  expect(response.ok()).toBe(true)
+  const body = (await response.json()) as T
+  expect(body.errors).toEqual([])
+  return body
+}
+
+export const projectDocument = (page: Page, project: string) =>
+  whole<api.ProjectDocument>(page, project)
+
+export const databases = async (page: Page, project: string) =>
+  (await whole<api.ProjectDatabases>(page, project, "/databases")).items
+
+/** The names of the project's PersistentVolumeClaims. */
+export async function claims(page: Page, project: string) {
+  const part = "/objects?kinds=core/persistentvolumeclaims"
+  const { items } = await whole<api.ObjectList>(page, project, part)
+  const kind = items.find((k) => !k.group && k.resource === "persistentvolumeclaims")
+  if (!kind?.listed) throw new Error(`Claims of ${project} were not listed`)
+  return kind.items.map((claim) => claim.name).sort()
+}
+
+/** Answers the project with these object stores. */
+export const storesOf = (
+  page: Page,
+  project: string,
+  objectStorage: Answer<"getProject">["objectStorage"],
+) => change(page, "getProject", [project], (document) => ({ ...document, objectStorage }))

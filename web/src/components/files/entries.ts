@@ -94,7 +94,14 @@ export const goingTo = (
     (e) => !(e.folder && within(folder, e.path)) && !(moving && e.path === join(folder, e.name)),
   )
 
-/** The editor ends every line with `\n`; a file written with `\r\n` keeps its own ends. */
-export const toLineFeeds = (text: string) => text.replaceAll("\r\n", "\n")
-export const withLineEndsOf = (original: string, text: string) =>
-  original.includes("\r\n") ? text.replaceAll("\n", "\r\n") : text
+/** Whether every line of `text` ends with `\r\n`. As in Vim, any other file is edited as it is, with
+ * each `\r` part of its line, and an open file keeps the answer it was read with. */
+export const isDos = (text: string) => text.includes("\r\n") && !/(?<!\r)\n/.test(text)
+
+/** `text` as the editor shows it, which ends a line at each `\n`. */
+export const toEditor = (text: string, dos = isDos(text)) =>
+  dos ? text.replaceAll("\r\n", "\n") : text
+
+/** The editor's `text` with the line ends of its file. */
+export const fromEditor = (text: string, dos: boolean) =>
+  dos ? text.replaceAll("\n", "\r\n") : text

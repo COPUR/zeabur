@@ -2,11 +2,12 @@
 // their claims, Percona's `<name>-rs0` StatefulSet and `mongod-data-…` claims. A workload whose
 // controller chain ends at an owner the server names a database (its `engine`) belongs to that
 // database; the project's pages show those as the database, not as services.
+import type { Schemas } from "@/api/client"
 import type { Edge } from "@/model/connections"
 import { connected } from "@/model/connect"
-import { engineName, type Database } from "@/model/databases"
+import { engineName, type DatabaseSummary } from "@/model/databases"
 import { ownerChain, ownerName, type Owner } from "@/model/owners"
-import { serviceId, type Claim, type Health, type Project, type Service } from "@/model/service"
+import { serviceId, type Health, type Project, type Service } from "@/model/service"
 import { databaseKind } from "@/lib/place"
 
 /** The database owner at the top of the service's controller chain. */
@@ -35,38 +36,42 @@ export function withoutDatabases(project: Project): Project {
 function databaseOf(
   service: Service,
   owners: readonly Owner[],
-  databases: Database[],
-): Database | undefined {
+  databases: DatabaseSummary[],
+): DatabaseSummary | undefined {
   const owner = databaseOwner(service, owners)
   return owner && databases.find((d) => d.kind === owner.kind && d.name === ownerName(owner))
 }
 
 /** The workloads the database's operator runs for it. */
-export const workloadsOf = (database: Database, project: Project) =>
+export const workloadsOf = (database: DatabaseSummary, project: Project) =>
   project.services.filter((s) => databaseOf(s, project.owners ?? [], [database]))
 
 /** A database on the project map. */
 export interface DatabaseNode {
   /** `database:<kind>/<name>`, `databaseKind`. */
   id: string
-  database: Database
+  database: DatabaseSummary
   health: Health
   /** Its members' volumes. */
   volumes: { name: string; size?: string | null }[]
 }
 
-const databaseNodeId = (database: Pick<Database, "engine" | "name" | "provider" | "unmanaged">) =>
-  `database:${databaseKind(database)}/${database.name}`
+const databaseNodeId = (
+  database: Pick<DatabaseSummary, "engine" | "name" | "provider" | "unmanaged">,
+) => `database:${databaseKind(database)}/${database.name}`
 
-/** `claims` from the whole project give a volume its size when the database has none. */
-export function databaseNodes(databases: Database[], claims: Claim[] = []): DatabaseNode[] {
+/** A database that names no size has that of its disk. */
+export function databaseNodes(
+  databases: DatabaseSummary[],
+  disks: readonly Schemas.Disk[] = [],
+): DatabaseNode[] {
   return databases.map((database) => ({
     id: databaseNodeId(database),
     database,
     health: database.status.health,
     volumes: database.claims.map((name) => ({
       name,
-      size: database.storage ?? claims.find((c) => c.name === name)?.size,
+      size: database.storage ?? disks.find(({ claims }) => claims.includes(name))?.size,
     })),
   }))
 }
@@ -76,7 +81,7 @@ export function databaseNodes(databases: Database[], claims: Claim[] = []): Data
  * service that reads the database's app user Secret. `project` is the whole project, before
  * its databases' workloads are taken out.
  */
-export function databaseEdges(project: Project, databases: Database[]): Edge[] {
+export function databaseEdges(project: Project, databases: DatabaseSummary[]): Edge[] {
   const owners = project.owners ?? []
   const edges = new Map<string, Edge>()
   for (const connection of project.connections) {
@@ -113,14 +118,14 @@ export function databaseEdges(project: Project, databases: Database[]): Edge[] {
 }
 
 /** The version as the create form offers it: PostgreSQL's major, the others' major.minor. */
-export function versionLabel(engine: Database["engine"], version?: string | null): string {
+export function versionLabel(engine: DatabaseSummary["engine"], version?: string | null): string {
   if (!version) return ""
   const match = engine === "postgresql" ? /^(\d+)/.exec(version) : /^(\d+\.\d+)/.exec(version)
   return match?.[1] ?? version
 }
 
 /** `MongoDB 7.0`. */
-export const engineVersion = (database: Pick<Database, "engine" | "version">) =>
+export const engineVersion = (database: Pick<DatabaseSummary, "engine" | "version">) =>
   [engineName(database.engine), versionLabel(database.engine, database.version)]
     .filter(Boolean)
     .join(" ")

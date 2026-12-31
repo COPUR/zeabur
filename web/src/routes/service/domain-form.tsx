@@ -10,7 +10,7 @@ import { Unusable } from "@/components/refused"
 import { useT } from "@/i18n"
 import { listItems, unreadError } from "@/lib/status"
 import { canIssue } from "@/model/cluster-issuers"
-import { offered, parentOf } from "@/model/gateways"
+import { offered, routeChoice } from "@/model/gateways"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import {
   Dialog,
@@ -32,8 +32,6 @@ const isHost = (text: string) => {
   return host.length > 0 && host.length <= 253 && hostname.test(host)
 }
 
-export type Choice = Pick<Schemas.AddDomainChange, "certificate" | "parent">
-
 /** Asks for a domain: a new one with `choices`, or another name for the one in `value`. */
 export function HostDialog({
   value,
@@ -48,7 +46,7 @@ export function HostDialog({
   /** The project whose Gateways and the cluster's issuers to offer, for a new domain. */
   choices?: string
   onCancel: () => void
-  onReview: (host: string, choice: Choice) => void
+  onReview: (host: string, route: Schemas.DomainRoute) => void
 }) {
   const t = useT()
   const drafting = useDraft() !== null
@@ -60,13 +58,12 @@ export function HostDialog({
   }).data?.gateways
   const gateways = listItems(read) ?? []
   const unread = unreadError(read)
+  const valid = (host: string) =>
+    isHost(host) && (!gateway || offered(gateways, host.trim().toLowerCase()).includes(gateway))
   const form = useForm({
     defaultValues: { host: value },
     onSubmit: ({ value: { host } }) => {
-      if (!isHost(host)) return
-      const name = host.trim().toLowerCase()
-      const parent = offered(gateways, name).includes(gateway) ? parentOf(gateway) : undefined
-      onReview(name, parent ? { parent } : issuerChoice(issuer))
+      if (valid(host)) onReview(host.trim().toLowerCase(), routeChoice(gateway, issuer))
     },
   })
   return (
@@ -116,12 +113,15 @@ export function HostDialog({
                 <form.Subscribe selector={(s) => s.values.host.trim().toLowerCase()}>
                   {(host) => {
                     const listeners = offered(gateways, host)
-                    const chosen = listeners.includes(gateway) ? gateway : ""
                     return (
                       <>
                         {unread ? <Unusable errors={[unread]} /> : null}
-                        <GatewayChoice listeners={listeners} value={chosen} onChange={setGateway} />
-                        {chosen ? null : (
+                        <GatewayChoice
+                          listeners={listeners}
+                          value={gateway}
+                          onChange={setGateway}
+                        />
+                        {gateway ? null : (
                           <IssuerChoice host={host} value={issuer} onChange={setIssuer} />
                         )}
                       </>
@@ -138,9 +138,9 @@ export function HostDialog({
             <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
               {t("edit.cancel")}
             </Button>
-            <form.Subscribe selector={(s) => isHost(s.values.host)}>
-              {(valid) => (
-                <Button type="submit" size="sm" disabled={!valid}>
+            <form.Subscribe selector={(s) => valid(s.values.host)}>
+              {(canSubmit) => (
+                <Button type="submit" size="sm" disabled={!canSubmit}>
                   <ReviewWord />
                 </Button>
               )}
@@ -152,10 +152,7 @@ export function HostDialog({
   )
 }
 
-const issuerChoice = (issuer: string): Pick<Choice, "certificate"> =>
-  issuer ? { certificate: { type: "issuer", name: issuer } } : {}
-
-/** Ingress, or one of `listeners`. Shown only when there is one. */
+/** Keep the chosen listener visible even when the host changes. */
 function GatewayChoice({
   listeners,
   value,
@@ -166,21 +163,23 @@ function GatewayChoice({
   onChange: (gateway: string) => void
 }) {
   const t = useT()
-  if (listeners.length === 0) return null
-  const items = listeners.map((l) => {
+  if (!value && listeners.length === 0) return null
+  const mismatch = !!value && !listeners.includes(value)
+  const items = (mismatch ? [value, ...listeners] : listeners).map((l) => {
     const [namespace, name, listener] = l.split("/")
     return { value: l, label: t("net.viaGateway", `${namespace}/${name}`, listener ?? "") }
   })
   return (
     <div className="flex flex-col gap-2">
-      <FormField label={t("net.routeKind")}>
+      <FormField label={t("net.routeKind")} errors={mismatch ? [t("net.gatewayMismatch")] : []}>
         <Select
           value={value}
+          aria-invalid={mismatch}
           onValueChange={(next) => onChange(String(next))}
           items={[{ value: "", label: t("net.viaIngress") }, ...items]}
         />
       </FormField>
-      {value ? (
+      {value && !mismatch ? (
         <span className="type-meta text-muted-foreground">{t("net.gatewayHttps")}</span>
       ) : null}
     </div>

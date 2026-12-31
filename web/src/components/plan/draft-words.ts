@@ -2,35 +2,45 @@ import { useQuery } from "@tanstack/react-query"
 
 import type { Schemas } from "@/api/client"
 import { projectPlanQuery } from "@/api/queries"
-import type { Draft } from "@/components/plan/draft"
+import type { Draft, SaidEdit } from "@/components/plan/draft"
+import { replacementKey } from "@/model/replace-effects"
+import { bounded } from "@/components/plan/groups"
 import { useT, type Translate } from "@/i18n"
 import { partOrder } from "@/model/draft"
 import { variableEdits } from "@/model/env-edit"
 import type { Service } from "@/model/service"
 
-/** What the draft changes: its variables by name, its settings as `before → after`, and the tab of
- * every other edit. */
+/** What the draft changes: its variables by name, its settings with their values, and the tab of
+ * every other edit. More than one are counted in the label. */
 export function describeDraft(
   t: Translate,
   draft: Pick<Draft, "unsaid" | "said" | "count" | "withHeld">,
   service: Pick<Service, "containers">,
-): { label: string; detail?: string } {
+): { label?: string; edits: SaidEdit[] } {
   const edits = variableEdits(draft.withHeld(), service)
   const list = (names: string[]) => t("common.list", names)
   const variables =
     edits && t("draft.variables", list(edits.removed), list(edits.added), list(edits.changed))
   const tabs = partOrder
     .filter((p) => draft.unsaid.includes(p) && !(variables && p === "variables"))
-    .map((p) => t(`part.${p}`))
-  const items = [...(variables ? [variables] : []), ...draft.said]
-  if (draft.count === 1 && items[0]) return { label: items[0] }
-  return { label: t("draft.count", draft.count), detail: list([...items, ...tabs]) }
+    .map((p) => ({ name: t(`part.${p}`) }))
+  const items = [...(variables ? [{ name: variables }] : []), ...draft.said]
+  if (draft.count === 1 && items[0]) return { edits: [items[0]] }
+  return { label: t("draft.count", draft.count), edits: [...items, ...tabs] }
 }
 
 type Op = Schemas.Change["op"]
 
 /** These write the pod template, so the running replicas are replaced. */
-const replaces = new Set<Op>(["env", "image", "resources", "probe", "securityProfile", "servers"])
+const replaces = new Set<Op>([
+  "env",
+  "image",
+  "resources",
+  "probe",
+  "startCommand",
+  "securityProfile",
+  "servers",
+])
 /** These leave the running replicas alone. */
 const quiet = new Set<Op>(["setServiceDisplayName", "configReload", "scale"])
 
@@ -43,30 +53,52 @@ export function useDraftEffect(project: string, service: Service, draft: Draft) 
   const workload: Schemas.WorkloadRef = { kind: service.kind, name: service.name }
   const changes = draft.withHeld()
   const changed = changes.some((change) => replaces.has(change.op))
-  const downtime = useReplaceDowntime(project, workload, changed)
+  // Variables have no say in how the replicas are replaced, and their values stay here.
+  const planned = changes.filter(({ op }) => op === "scale" || (op !== "env" && replaces.has(op)))
+  const restart = useReplacement(project, workload, changed, planned)
   if (service.kind === "CronJob" && changes.some((c) => replaces.has(c.op) || c.op === "editTask"))
-    return t("draft.nextRun")
+    return { text: t("draft.nextRun"), expected: "quiet" } as const
   if (changes.length > 0 && changes.every((change) => quiet.has(change.op))) {
     const scale = changes.find((change) => change.op === "scale")
-    return scale ? t("draft.scales", scale.replicas) : t("draft.noRestart")
+    return {
+      text: scale ? t("draft.scales", scale.replicas) : t("draft.noRestart"),
+      expected: "quiet",
+    } as const
   }
-  if (!changed || downtime === undefined) return undefined
-  return t(downtime ? "draft.interrupts" : "draft.rolls")
+  if (!changed || !restart) return undefined
+  const paths = [...new Set(restart.paths)]
+  const { text, rest } = bounded(t, paths)
+  return {
+    text: t("common.sentences", [
+      restart.line,
+      text ? t("restartAll.scratchPaths", text) : undefined,
+    ]),
+    expected: { workload, paths: paths.slice(0, paths.length - rest.length) },
+  }
 }
 
-/** Whether replacing the replicas of `workload` interrupts it, as the server says; `undefined`
- * while it is not known, and where the change replaces none by itself. */
-export function useReplaceDowntime(
+/** How the replicas are replaced once `changes`, such as another number of replicas, apply too. */
+export function useReplacement(
   project: string,
   workload: Schemas.WorkloadRef,
   enabled = true,
-): boolean | undefined {
+  changes: Schemas.Change[] = [],
+) {
+  const t = useT()
   const plan = useQuery({
-    ...projectPlanQuery(project, { changes: [{ op: "restart", workload }] }),
+    ...projectPlanQuery(project, { changes: [...changes, { op: "restart", workload }] }),
     enabled: enabled && rolled.has(workload.kind),
   })
   const rollout = plan.data?.preview.rollouts.find(
     (r) => r.workload.kind === workload.kind && r.workload.name === workload.name,
   )
-  return !rollout || rollout.strategy === "OnDelete" ? undefined : rollout.downtime
+  if (!plan.data || !rollout || rollout.strategy === "OnDelete") return undefined
+  const paths = plan.data.preview.dataLoss.flatMap((loss) =>
+    loss.kind === "emptyDir" &&
+    loss.workload?.kind === workload.kind &&
+    loss.workload.name === workload.name
+      ? (loss.mountPaths ?? [])
+      : [],
+  )
+  return { line: t(replacementKey(rollout), workload.name), paths }
 }

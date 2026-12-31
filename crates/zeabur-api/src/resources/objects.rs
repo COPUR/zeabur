@@ -52,7 +52,7 @@ use zeabur_kube::{Cluster, ClusterError, DynamicObject, ResourceRef, ServedResou
 use zeabur_model::readiness::{self, Readiness};
 use zeabur_model::{AccessReview, ObjectReference, Provenance};
 
-use crate::error::{ApiError, Problems, get_read, read_problem};
+use crate::error::{ApiError, Problems, get_read, missing, read_problem};
 use crate::extract::{Json, Path};
 use crate::handlers::Person;
 
@@ -478,13 +478,6 @@ async fn lists_nothing(cluster: &dyn Cluster, project: &str) -> bool {
         == Some(false)
 }
 
-fn not_found(project: &str, what: &str) -> ApiError {
-    ApiError::from(Problem::new(
-        Kind::NotFound,
-        format!("Project {project} has no {what}, or you cannot see it."),
-    ))
-}
-
 /// One object of a project as YAML, without the server's bookkeeping; any namespaced kind the
 /// cluster serves (`core` names the empty group). A Secret comes with its values, read with the
 /// person's own credential.
@@ -495,7 +488,7 @@ fn not_found(project: &str, what: &str) -> ApiError {
            ("resource" = String, Path, description = "The plural resource name, such as `deployments`, or the kind, such as `Deployment`"),
            ("name" = String, Path)),
     responses((status = 200, body = ObjectDocument), Problems<403>,
-               Problems<404>))]
+               Problems<404>, Problems<409>))]
 #[expect(
     clippy::disallowed_methods,
     reason = "an object of any kind shown as YAML"
@@ -512,7 +505,7 @@ pub(crate) async fn get(
     let Some(found) = served.iter().find(|s| {
         s.group == group && (s.resource == resource || s.kind == resource) && s.namespaced
     }) else {
-        return Err(not_found(&project, &format!("{resource} named {name}")));
+        return Err(missing(&project, &format!("{resource} named {name}")));
     };
     let resource = found.resource.clone();
     let what = format!("{resource} named {name}");
@@ -524,8 +517,8 @@ pub(crate) async fn get(
     );
     let object = match object {
         Ok(Some(object)) => object,
-        Ok(None) => return Err(not_found(&project, &what)),
-        Err(error) if error.code() == Some(404) => return Err(not_found(&project, &what)),
+        Ok(None) => return Err(missing(&project, &what)),
+        Err(error) if error.code() == Some(404) => return Err(missing(&project, &what)),
         Err(error) => {
             return Err(read_problem(
                 error,
@@ -544,16 +537,23 @@ pub(crate) async fn get(
     let is_secret = reference.is_secret();
     let secret_data = if is_secret {
         let values = cluster
-            .reveal_secret(&project, &name)
+            .reveal_versioned_secret(&project, &name)
             .await
             .map_err(|error| {
                 if error.is_not_found() {
-                    not_found(&project, &what)
+                    missing(&project, &what)
                 } else {
                     read_problem(error, &what, get_read("", "secrets", Some(&project), &name))
                 }
             })?;
-        show_data(&mut value, &values)
+        if values.resource_version != object.metadata.resource_version {
+            return Err(Problem::new(
+                Kind::Conflict,
+                "The secret changed while it was being read. Open it again.",
+            )
+            .into());
+        }
+        show_data(&mut value, &values.values)
     } else {
         None
     };
@@ -582,6 +582,7 @@ pub(crate) async fn get(
         secret_data,
         origin: ObjectReference {
             uid: object.metadata.uid.clone(),
+            resource_version: object.metadata.resource_version.clone(),
             ..ObjectReference::complete(
                 &reference.api_version(),
                 &reference.kind,

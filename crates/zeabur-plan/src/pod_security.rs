@@ -20,6 +20,7 @@
 //!
 //! [k8s-pss]: https://kubernetes.io/docs/concepts/security/pod-security-standards/
 
+use json_patch::PatchOperation;
 use k8s_openapi::api::core::v1::PodSpec;
 use serde_json::{Map, Value, json};
 use zeabur_graph::pod_security::{RESTRICTED_CAPABILITY, Violation, violations};
@@ -27,8 +28,7 @@ use zeabur_model::{Message, PodSecurityLevel, WorkloadKind, WorkloadRef};
 
 use crate::change::{ContainerCapabilities, Warning};
 use crate::json::{add, apply_patch, pointer, read_at, remove, replace, test};
-use crate::plan::{ErrorKind, PlanError, Planner, error, workload_json, workload_target};
-use crate::public_port::refusal;
+use crate::plan::{ErrorKind, PlanError, Planner, error, refusal, workload_json, workload_target};
 
 /// A `securityContext` to write: where, and its value before and after.
 #[expect(
@@ -215,7 +215,7 @@ fn edits(spec: &Value, spec_pointer: &str, profile: PodSecurityLevel) -> Vec<Edi
 fn left(
     workload: &Value,
     spec_pointer: &str,
-    operations: &[Value],
+    operations: &[PatchOperation],
     profile: PodSecurityLevel,
 ) -> Result<Vec<Violation>, PlanError> {
     let changed = apply_patch(workload, operations)
@@ -330,7 +330,7 @@ impl Planner<'_> {
         }
         if edits.is_empty() {
             return Err(error(
-                ErrorKind::BadRequest,
+                ErrorKind::Unchanged,
                 "unchanged",
                 format!(
                     "{} {} already has the {} settings.",

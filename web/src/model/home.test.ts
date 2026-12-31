@@ -3,7 +3,14 @@ import { describe, expect, test } from "bun:test"
 import type { Schemas } from "@/api/client"
 import { translator } from "@/i18n"
 import { en } from "@/i18n/en"
-import { failedReads, homeRows, homeState, uncheckedNotes, type HomeFacts } from "@/model/home"
+import {
+  failedReads,
+  homeRows,
+  homeState,
+  uncheckedNotes,
+  uncheckedProjects,
+  type HomeFacts,
+} from "@/model/home"
 
 const t = translator(en)
 
@@ -19,8 +26,8 @@ const project = (health: Schemas.Health) => {
 const facts = (some: Partial<HomeFacts> = {}): HomeFacts => ({
   stopping: 0,
   others: 0,
-  unchecked: 0,
-  partial: false,
+  unchecked: [],
+  partial: [],
   ...some,
 })
 
@@ -48,9 +55,9 @@ describe("homeState", () => {
   })
 
   test("is not fine when a read failed", () => {
-    expect(says({ partial: true }).health).toBe("warn")
-    expect(says({ unchecked: 1 }).health).toBe("warn")
-    expect(says({ partial: true }, []).health).toBe("warn")
+    expect(says({ partial: ["Members"] }).health).toBe("warn")
+    expect(says({ unchecked: ["shop"] }).health).toBe("warn")
+    expect(says({ partial: ["Members"] }, []).health).toBe("warn")
   })
 
   test("without a problem, says what is rolling out, else that all run", () => {
@@ -68,6 +75,37 @@ test("a read the person has no right to is not a failed one", () => {
 })
 
 test("a partial read is said once", () => {
-  expect(uncheckedNotes(facts({ partial: true })).partial).toBe(false)
-  expect(uncheckedNotes(facts({ partial: true, others: 1 })).partial).toBe(true)
+  expect(uncheckedNotes(facts({ partial: ["Members"] })).partial).toEqual([])
+  expect(uncheckedNotes(facts({ partial: ["Members"], others: 1 })).partial).toEqual(["Members"])
+})
+
+test("Home includes incomplete projects once even when the problems read missed them", () => {
+  const error = { code: 500, reason: "InternalError", message: "Unavailable" }
+  const shop = { ...project("ok"), name: "shop" }
+  const partial = {
+    ...shop,
+    workloads: { ...shop.workloads, errors: [error] } as Schemas.ProjectWorkloads,
+  }
+  for (const incomplete of [partial, { ...shop, workloads: { error } }]) {
+    const projects = [project("ok"), incomplete]
+    for (const unchecked of [[], ["shop"]]) {
+      const state = homeState(
+        t,
+        projects,
+        facts({ unchecked: uncheckedProjects(projects, unchecked) }),
+      )
+      expect(state.text).toBe("Couldn't fully check 1 project.")
+    }
+  }
+  const unchecked = uncheckedProjects([{ ...shop, workloads: { error: { ...error, code: 403 } } }])
+  expect(homeState(t, [project("ok")], facts({ unchecked })).text).toBe("Your service is running.")
+})
+
+test("Home names the projects whose checks failed", () => {
+  expect(uncheckedProjects([], ["shop", "docs", "shop"])).toEqual(["shop", "docs"])
+})
+
+test("a partial summary names the failed sources, even with no listed problems", () => {
+  const partial = ["cluster problems", "Members"]
+  expect(homeState(t, [], facts({ partial })).text).toContain("cluster problems and Members")
 })

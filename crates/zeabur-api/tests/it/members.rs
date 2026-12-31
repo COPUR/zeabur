@@ -1,16 +1,21 @@
 //! Members, kept in Zeabur Identity's custom resources.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::Arc;
+
     use axum::Router;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_api::Settings;
-    use zeabur_api::members::access::{Holder, ProjectRole, baseline_binding, role_binding};
-    use zeabur_api::settings::IdentitySettings;
+    use zeabur_api::members::access::{
+        Holder, ProjectRole, baseline_binding, registry_binding, role_binding,
+    };
+    use zeabur_api::settings::{BuildSettings, IdentitySettings};
     use zeabur_core::problem::{AppliedObject, Status};
-    use zeabur_kube::k8s_openapi::jiff::Timestamp;
+    use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
     use zeabur_kube::memory::{MemoryCluster, State};
+    use zeabur_kube::recording::Recording;
     use zeabur_kube::{DynamicObject, Identity, ServedResource, WriteBody};
     use zeabur_plan::FILLED_AT_APPLY;
     use zeabur_telemetry::Feature;
@@ -62,6 +67,13 @@ mod tests {
         )
     }
 
+    /// Makes `object` owned by the `User` named `name` with the UID `uid`.
+    fn own(object: &mut DynamicObject, name: &str, uid: &str) {
+        let user = json!({"apiVersion": "identity.zeabur.com/v1alpha1", "kind": "User",
+                          "name": name, "uid": uid});
+        object.metadata.owner_references = Some(vec![serde_json::from_value(user).unwrap()]);
+    }
+
     fn password(name: &str, owner: &str) -> DynamicObject {
         object(
             "Credential",
@@ -71,7 +83,7 @@ mod tests {
         )
     }
 
-    fn signed_in(username: &str) -> MemoryCluster {
+    pub(crate) fn signed_in(username: &str) -> MemoryCluster {
         let served = [
             "users:User",
             "credentials:Credential",
@@ -124,6 +136,7 @@ mod tests {
                     "Grant",
                     "grant-bob",
                     json!({"user": "bob", "client": "zeabur", "audience": "zeabur",
+                           "credential": "bob-1", "credentialVersion": "uid-bob-1/1",
                            "authTime": 1_790_000_000, "expiresAt": 4_000_000_000_i64,
                            "initialIdleExpiresAt": 1_791_000_000,
                            "initialHash": format!("sha256:{}", "0".repeat(64))}),
@@ -145,7 +158,7 @@ mod tests {
         })
     }
 
-    fn settings() -> Settings {
+    pub(crate) fn settings() -> Settings {
         Settings {
             identity: IdentitySettings {
                 issuer: Some("https://id.example.com/".to_owned()),
@@ -163,7 +176,10 @@ mod tests {
         body: Option<&Value>,
     ) -> (StatusCode, Value) {
         send(
-            &TestApi::new(cluster).with_settings(settings()).router(),
+            &TestApi::new(cluster)
+                .with_settings(settings())
+                .with_clock(crate::support::now)
+                .router(),
             method,
             uri,
             body,
@@ -328,6 +344,66 @@ mod tests {
         assert!(made[4].starts_with("create Invitation/inv-"));
     }
 
+    /// Given a link that is opened while a reset runs, then the passkey and the session it added go
+    /// too.
+    #[tokio::test]
+    async fn a_reset_removes_what_a_link_added_until_it_was_deleted() {
+        let cluster = signed_in("zeabur:ada");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = Recording::new(cluster.clone()).holding_writes_of("inv-bob", &gate);
+        let app = TestApi::new(&held).with_settings(settings()).router();
+        let reset = tokio::spawn(async move {
+            let uri = "/api/v1/members/bob/setup-links";
+            send(&app, "POST", uri, Some(&json!({"reset": true}))).await
+        });
+        let waiting = async {
+            while !held.calls().iter().any(|call| call.contains("inv-bob")) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+            .await
+            .unwrap();
+        cluster.update(|s| s.dynamic.push(passkey("bob-3", "bob")));
+        gate.add_permits(1);
+        let (status, body) = reset.await.unwrap();
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(writes(&cluster).contains(&"delete Credential/bob-3".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_reset_makes_the_new_link_even_when_the_request_ends() {
+        let cluster = signed_in("zeabur:ada");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = Recording::new(cluster.clone()).holding_writes_of("bob-1", &gate);
+        let app = TestApi::new(&held).with_settings(settings()).router();
+        let request = tokio::spawn(async move {
+            let uri = "/api/v1/members/bob/setup-links";
+            send(&app, "POST", uri, Some(&json!({"reset": true}))).await
+        });
+        let patience = std::time::Duration::from_secs(10);
+        tokio::time::timeout(patience, async {
+            while writes(&cluster).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the reset starts");
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        gate.add_permits(1);
+        tokio::time::timeout(patience, async {
+            while !writes(&cluster)
+                .iter()
+                .any(|w| w.starts_with("create Invitation/"))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bob gets a new link");
+    }
+
     #[tokio::test]
     async fn a_link_without_reset_keeps_the_passkeys_and_nobody_resets_themselves() {
         let cluster = signed_in("zeabur:ada");
@@ -377,14 +453,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{answer}");
     }
 
-    /// The hours a new link for bob lasts.
-    async fn hours_of_a_link(cluster: &MemoryCluster, reset: bool) -> i64 {
+    /// The lifetime of a new link for bob.
+    async fn lifetime(cluster: &MemoryCluster, reset: bool) -> SignedDuration {
         let uri = "/api/v1/members/bob/setup-links";
-        let before = Timestamp::now();
         let (status, body) = call(cluster, "POST", uri, Some(&json!({"reset": reset}))).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let expires: Timestamp = body["expiresAt"].as_str().unwrap().parse().unwrap();
-        expires.duration_since(before).as_hours()
+        expires.duration_since(crate::support::now())
     }
 
     /// Bob's `Credential`s, changed by `change`; one it answers `false` for is removed.
@@ -405,11 +480,17 @@ mod tests {
     #[tokio::test]
     async fn a_link_lasts_a_day_for_someone_who_can_sign_in_and_seven_days_for_anyone_else() {
         for reset in [false, true] {
-            assert_eq!(hours_of_a_link(&signed_in("zeabur:ada"), reset).await, 24);
+            assert_eq!(
+                lifetime(&signed_in("zeabur:ada"), reset).await,
+                SignedDuration::from_hours(24)
+            );
 
             let never_joined = signed_in("zeabur:ada");
             change_credentials(&never_joined, |_| false);
-            assert_eq!(hours_of_a_link(&never_joined, reset).await, 7 * 24);
+            assert_eq!(
+                lifetime(&never_joined, reset).await,
+                SignedDuration::from_hours(7 * 24)
+            );
         }
     }
 
@@ -420,7 +501,10 @@ mod tests {
             credential.data["spec"] = json!({"user": "bob", "future": {}});
             true
         });
-        assert_eq!(hours_of_a_link(&cluster, false).await, 24);
+        assert_eq!(
+            lifetime(&cluster, false).await,
+            SignedDuration::from_hours(24)
+        );
     }
 
     /// The names of `username`'s invitations that exist.
@@ -435,16 +519,12 @@ mod tests {
             .collect()
     }
 
-    /// Removes `bob`'s sign-ins both ways, with something of the members unread, and expects a
-    /// refusal that wrote nothing.
+    /// Resets `bob`'s sign-in with something of the members unread, and expects a refusal that
+    /// wrote nothing.
     async fn removes_nothing_of_bob(cluster: &MemoryCluster) {
         let link = "/api/v1/members/bob/setup-links";
         let reset = json!({"reset": true});
         let (status, problem) = call(cluster, "POST", link, Some(&reset)).await;
-        assert!(!status.is_success(), "{problem}");
-        assert_eq!(problem["summary"]["key"], "members.notAllRead", "{problem}");
-        let (status, problem, _) =
-            change(cluster, json!({"op": "remove", "username": "bob"})).await;
         assert!(!status.is_success(), "{problem}");
         assert_eq!(problem["summary"]["key"], "members.notAllRead", "{problem}");
         assert_eq!(writes(cluster), Vec::<String>::new());
@@ -755,7 +835,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removing_a_member_removes_everything_of_theirs_then_them_but_never_yourself() {
+    async fn a_username_that_another_member_has_is_refused_whatever_their_object_is_called() {
+        let cluster = signed_in("zeabur:ada");
+        cluster.update(|s| {
+            s.dynamic.push(object(
+                "User",
+                "cy-old",
+                json!({"username": "cy", "groups": [], "accountType": "Regular"}),
+                json!({}),
+            ));
+        });
+        let (status, body, _) = change(&cluster, json!({"op": "invite", "username": "cy"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["summary"]["key"], "members.usernameTaken");
+        assert_eq!(body["summary"]["params"]["object"], "cy-old", "{body}");
+        assert_eq!(writes(&cluster).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn removing_a_member_removes_their_bindings_then_them_but_never_yourself() {
         let cluster = signed_in("zeabur:ada");
         let (status, applied, plan) =
             change(&cluster, json!({"op": "remove", "username": "bob"})).await;
@@ -763,34 +861,128 @@ mod tests {
         assert_eq!(plan.get("link"), None);
         let made = writes(&cluster);
         assert_eq!(
-            made[..3],
+            made,
             [
                 "delete RoleBinding/zeabur-member-bob:developer",
                 "delete RoleBinding/zeabur-member-bob:viewer",
-                "delete ClusterRoleBinding/zeabur-member-bob"
+                "delete ClusterRoleBinding/zeabur-member-bob",
+                "delete User/bob"
             ]
         );
-        assert_eq!(made.last().unwrap(), "delete User/bob");
         assert_eq!(planned(&plan), made);
         assert_eq!(plan["writes"][0]["target"]["namespace"], "blog");
         assert_eq!(plan["writes"][2]["target"]["namespace"], "");
-        let credential = plan["writes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|w| w["target"]["kind"] == "Credential")
-            .unwrap();
-        assert_eq!(
-            credential.get("beforeYaml"),
-            None,
-            "a passkey's record is not shown"
-        );
+        assert_eq!(plan["writes"][3]["write"]["uid"], "uid-bob");
         assert_eq!(bindings(&cluster, "bob").len(), 0);
         let (status, body, _) = change(&cluster, json!({"op": "remove", "username": "ada"})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["summary"]["key"], "members.removeSelf");
         let (status, ..) = change(&cluster, json!({"op": "remove", "username": "nobody"})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_member_whose_sign_ins_cannot_be_read_is_still_removed() {
+        let cluster = signed_in("zeabur:ada");
+        cluster.update(|s| {
+            s.forbidden_in_namespaces
+                .insert("grants.identity.zeabur.com".to_owned());
+            for object in &mut s.dynamic {
+                if object
+                    .types
+                    .as_ref()
+                    .is_some_and(|t| t.kind == "Credential")
+                {
+                    object.data["spec"] = json!({"user": "bob", "future": {}});
+                }
+            }
+        });
+        let (status, applied, _) =
+            change(&cluster, json!({"op": "remove", "username": "bob"})).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert_eq!(writes(&cluster).last().unwrap(), "delete User/bob");
+    }
+
+    #[tokio::test]
+    async fn a_user_made_again_since_the_plan_is_not_removed() {
+        let cluster = signed_in("zeabur:ada");
+        let app = TestApi::new(&cluster).with_settings(settings()).router();
+        let remove = json!({"op": "remove", "username": "bob"});
+        let (status, plan) = send(&app, "POST", "/api/v1/members/plan", Some(&remove)).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        cluster.update(|s| {
+            let bob = s
+                .dynamic
+                .iter_mut()
+                .find(|o| o.metadata.name.as_deref() == Some("bob"))
+                .unwrap();
+            bob.metadata.uid = Some("uid-bob-again".to_owned());
+        });
+        let body = json!({"change": remove, "writes": plan["writes"]});
+        let (status, applied) = send(&app, "POST", "/api/v1/members/apply", Some(&body)).await;
+        assert!(!status.is_success(), "{applied}");
+        assert_eq!(
+            dynamic(&cluster, NS, "bob").metadata.uid.as_deref(),
+            Some("uid-bob-again")
+        );
+    }
+
+    /// The memory cluster has no garbage collector: what the removed member owned stays, as with a
+    /// slow one.
+    #[tokio::test]
+    async fn a_member_made_again_has_nothing_of_the_removed_one() {
+        let cluster = signed_in("zeabur:ada");
+        cluster.update(|s| {
+            for object in &mut s.dynamic {
+                if object.data["spec"]["user"] == "bob" {
+                    own(object, "bob", "uid-bob");
+                }
+            }
+        });
+        let (status, applied, _) =
+            change(&cluster, json!({"op": "remove", "username": "bob"})).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let (_, body) = call(&cluster, "GET", "/api/v1/members", None).await;
+        assert_eq!(body["invitations"]["items"], json!([]), "{body}");
+
+        let (status, applied, plan) =
+            change(&cluster, json!({"op": "invite", "username": "bob"})).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert_eq!(plan["newMember"], true, "{plan}");
+        let again = dynamic(&cluster, NS, "bob").metadata.uid.unwrap();
+        assert_ne!(again, "uid-bob");
+        let name = plan["link"]["name"].as_str().unwrap();
+        assert_eq!(
+            zeabur_graph::OwnerGraph::references(&dynamic(&cluster, NS, name).metadata)[0].uid,
+            again
+        );
+        let (_, body) = call(&cluster, "GET", "/api/v1/members", None).await;
+        assert_eq!(body["invitations"]["items"][0]["name"], *name, "{body}");
+        assert!(body["invitations"]["items"].get(1).is_none(), "{body}");
+        let bob = &body["items"]["items"][1];
+        assert_eq!(bob["username"], "bob", "{body}");
+        assert_eq!(bob["passkeys"], json!([]), "{body}");
+        assert_eq!(bob["sessions"], 0, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_passkey_of_a_removed_user_of_the_same_name_is_not_another_of_yours() {
+        let cluster = signed_in("zeabur:ada");
+        let mut old = passkey("ada-old", "ada");
+        own(&mut old, "ada", "uid-ada-before");
+        cluster.update(|s| {
+            s.dynamic.push(old);
+            for object in &mut s.dynamic {
+                if object.metadata.name.as_deref() == Some("ada-1") {
+                    own(object, "ada", "uid-ada");
+                }
+            }
+        });
+        let only = "/api/v1/members/ada/credentials/ada-1";
+        let (status, body) = call(&cluster, "DELETE", only, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["summary"]["key"], "account.lastPasskey");
+        assert_eq!(writes(&cluster), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -974,31 +1166,274 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
 
-    /// Another admin replaces the binding by one of another role between the plan and the apply.
+    /// The project bindings of `username`, as `project/role`.
+    fn roles(cluster: &MemoryCluster, username: &str) -> Vec<String> {
+        let mut found = bindings(cluster, username);
+        found.retain(|binding| !binding.starts_with('/'));
+        found
+    }
+
+    /// Plans `reviewed`, has another admin make `meanwhile`, then applies the plan: its answer, the
+    /// planned writes and those it made.
+    async fn overtaken(
+        cluster: &MemoryCluster,
+        settings: Settings,
+        reviewed: &Value,
+        meanwhile: &Value,
+    ) -> (StatusCode, Value, Vec<String>, Vec<String>) {
+        let app = TestApi::new(cluster)
+            .with_settings(settings.clone())
+            .router();
+        let (status, plan) = send(&app, "POST", "/api/v1/members/plan", Some(reviewed)).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let (status, body, _) = change_with(cluster, settings, meanwhile.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let before = writes(cluster).len();
+        let apply = json!({"change": reviewed, "writes": plan["writes"]});
+        let (status, body) = send(&app, "POST", "/api/v1/members/apply", Some(&apply)).await;
+        (
+            status,
+            body,
+            planned(&plan),
+            writes(cluster).split_off(before),
+        )
+    }
+
+    fn role(project: &str, role: &str) -> Value {
+        json!({"op": "project", "username": "bob", "project": project, "role": role})
+    }
+
+    /// bob is a Viewer in shop and a Developer in blog.
     #[tokio::test]
-    async fn taking_a_project_takes_the_role_another_admin_gave_meanwhile() {
-        for take in [
-            json!({"op": "project", "username": "bob", "project": "shop"}),
-            json!({"op": "remove", "username": "bob"}),
+    async fn a_role_another_admin_gives_after_the_review_stays() {
+        let access = |projects: Value| json!({"op": "access", "username": "bob", "admin": false, "projects": projects});
+        let blog = json!([{"project": "blog", "role": "developer"}]);
+        for (reviewed, meanwhile, status, left) in [
+            (
+                json!({"op": "project", "username": "bob", "project": "shop"}),
+                role("shop", "developer"),
+                StatusCode::OK,
+                vec![
+                    "blog/zeabur-project-developer",
+                    "shop/zeabur-project-developer",
+                ],
+            ),
+            (
+                access(blog),
+                role("shop", "developer"),
+                StatusCode::OK,
+                vec![
+                    "blog/zeabur-project-developer",
+                    "shop/zeabur-project-developer",
+                ],
+            ),
+            (
+                access(json!([])),
+                role("billing", "viewer"),
+                StatusCode::OK,
+                vec!["billing/zeabur-project-viewer"],
+            ),
+            // Both give the same role: the second creation of its binding is refused.
+            (
+                role("blog", "viewer"),
+                role("blog", "viewer"),
+                StatusCode::CONFLICT,
+                vec!["blog/zeabur-project-viewer", "shop/zeabur-project-viewer"],
+            ),
         ] {
             let cluster = signed_in("zeabur:ada");
-            let app = TestApi::new(&cluster).with_settings(settings()).router();
-            let (status, plan) = send(&app, "POST", "/api/v1/members/plan", Some(&take)).await;
-            assert_eq!(status, StatusCode::OK, "{plan}");
-            let role =
-                json!({"op": "project", "username": "bob", "project": "shop", "role": "developer"});
-            let (status, body, _) = change(&cluster, role).await;
+            let (answered, body, planned, made) =
+                overtaken(&cluster, settings(), &reviewed, &meanwhile).await;
+            assert_eq!(answered, status, "{reviewed}: {body}");
+            assert_eq!(roles(&cluster, "bob"), left, "{reviewed}");
+            assert!(made.iter().all(|w| planned.contains(w)), "{made:?}");
+            let (_, body) = call(&cluster, "GET", "/api/v1/members", None).await;
+            let shown: Vec<String> = body["items"]["items"][1]["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    let (project, role) = (p["project"].as_str(), p["role"].as_str());
+                    format!("{}/zeabur-project-{}", project.unwrap(), role.unwrap())
+                })
+                .collect();
+            assert_eq!(shown, left, "{reviewed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_with_a_role_given_after_the_review_is_not_reported_removed() {
+        let remove = json!({"op": "remove", "username": "bob"});
+        for (project, given) in [("shop", "developer"), ("billing", "viewer")] {
+            let cluster = signed_in("zeabur:ada");
+            let (status, body, planned, made) =
+                overtaken(&cluster, settings(), &remove, &role(project, given)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["summary"]["key"], "members.newRole");
+            assert_eq!(body["summary"]["params"]["projects"], project);
+            let applied: Vec<AppliedObject> =
+                serde_json::from_value(body["applied"].clone()).unwrap();
+            assert_eq!(applied.len(), made.len(), "{body}");
+            assert!(made.iter().all(|w| planned.contains(w)), "{made:?}");
+            // The role needs the baseline.
+            assert!(bindings(&cluster, "bob").contains(&"/zeabur-member".to_owned()));
+            let (_, body) = call(&cluster, "GET", "/api/v1/members", None).await;
+            let bob = &body["items"]["items"][1];
+            assert_eq!(bob["username"], "bob", "{body}");
+            assert_eq!(
+                bob["projects"],
+                json!([{"project": project, "role": given}])
+            );
+
+            let (status, body, _) = change(&cluster, remove.clone()).await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            let (status, body) = send(
-                &app,
-                "POST",
-                "/api/v1/members/apply",
-                Some(&json!({"change": take, "writes": plan["writes"]})),
-            )
-            .await;
+            assert_eq!(bindings(&cluster, "bob"), Vec::<String>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_whose_roles_cannot_be_read_after_the_deletions_is_not_removed() {
+        let cluster = signed_in("zeabur:ada");
+        let app = TestApi::new(&cluster).with_settings(settings()).router();
+        let remove = json!({"op": "remove", "username": "bob"});
+        let (_, plan) = send(&app, "POST", "/api/v1/members/plan", Some(&remove)).await;
+        cluster.update(|s| {
+            s.forbidden_resources
+                .insert("rolebindings.rbac.authorization.k8s.io".to_owned());
+        });
+        let apply = json!({"change": remove, "writes": plan["writes"]});
+        let (status, body) = send(&app, "POST", "/api/v1/members/apply", Some(&apply)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(!writes(&cluster).contains(&"delete User/bob".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn an_account_whose_deletion_fails_says_what_was_deleted_before() {
+        let cluster = signed_in("zeabur:ada");
+        cluster.update(|s| {
+            let refusal = Status::new(403, "Forbidden", "keep the users");
+            s.write_refusals.insert("User/bob".to_owned(), refusal);
+        });
+        let (status, body, plan) =
+            change(&cluster, json!({"op": "remove", "username": "bob"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["failed"]["object"]["kind"], "User", "{body}");
+        assert_eq!(body["failed"]["step"], 3, "{body}");
+        let applied: Vec<AppliedObject> = serde_json::from_value(body["applied"].clone()).unwrap();
+        let applied: Vec<String> = applied
+            .iter()
+            .map(|o| format!("{} {}/{}", o.verb, o.kind, o.name))
+            .collect();
+        assert_eq!(applied, planned(&plan)[..3]);
+    }
+
+    /// bob reaches the build registry while he is a Developer in any project.
+    #[tokio::test]
+    async fn the_registry_binding_follows_the_review() {
+        let registry = "zot/zeabur-registry-client";
+        let settings = || Settings {
+            builds: BuildSettings {
+                registry: Some("zot.zot.svc:5000".to_owned()),
+            },
+            ..settings()
+        };
+        let take = json!({"op": "project", "username": "bob", "project": "blog"});
+        for (also, meanwhile, left) in [
+            // Already deleted with the role, by the other admin.
+            (
+                None,
+                role("blog", "viewer"),
+                vec!["blog/zeabur-project-viewer"],
+            ),
+            // Another project still needs it.
+            (
+                Some(role("lab", "developer")),
+                role("blog", "viewer"),
+                vec![
+                    "blog/zeabur-project-viewer",
+                    "lab/zeabur-project-developer",
+                    registry,
+                ],
+            ),
+        ] {
+            let cluster = signed_in("zeabur:ada");
+            cluster.update(|s| {
+                s.served.push(ServedResource::readable(
+                    "",
+                    "v1",
+                    "namespaces",
+                    "Namespace",
+                    false,
+                ));
+                s.dynamic.push(rbac(json!({
+                    "apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "zot"}
+                })));
+                s.dynamic
+                    .push(rbac(registry_binding("zot", &Holder::member("bob"))));
+            });
+            if let Some(also) = also {
+                let (status, body, _) = change_with(&cluster, settings(), also).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            let (status, body, planned, made) =
+                overtaken(&cluster, settings(), &take, &meanwhile).await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            let left = bindings(&cluster, "bob");
-            assert!(!left.iter().any(|b| b.starts_with("shop/")), "{left:?}");
+            assert!(made.iter().all(|w| planned.contains(w)), "{made:?}");
+            let mut held = roles(&cluster, "bob");
+            held.retain(|binding| !binding.starts_with("shop/"));
+            assert_eq!(held, left);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_for_another_member_or_with_a_wider_role_is_refused() {
+        let binding = |verb: &str, name: &str, user: &str, role: &str| {
+            let object = json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+                "metadata": {"name": name, "namespace": "shop"},
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                            "name": role},
+                "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "User",
+                              "name": format!("zeabur:{user}")}]
+            });
+            let write = if verb == "create" {
+                json!({"type": "create", "body": object})
+            } else {
+                json!({"type": "delete"})
+            };
+            json!({
+                "target": {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+                           "plural": "rolebindings", "namespace": "shop", "name": name},
+                "write": write
+            })
+        };
+        let mine = "zeabur-member-bob:developer";
+        for tampered in [
+            binding("create", mine, "ada", "zeabur-project-developer"),
+            binding("create", mine, "bob", "cluster-admin"),
+            binding(
+                "create",
+                "zeabur-member-ada:developer",
+                "ada",
+                "zeabur-project-developer",
+            ),
+            binding(
+                "delete",
+                "zeabur-member-ada:viewer",
+                "ada",
+                "zeabur-project-viewer",
+            ),
+        ] {
+            let cluster = signed_in("zeabur:ada");
+            cluster.update(|s| {
+                let ada = role_binding("shop", &Holder::member("ada"), ProjectRole::Viewer);
+                s.dynamic.push(rbac(ada));
+            });
+            let apply = json!({"change": role("shop", "developer"), "writes": [tampered]});
+            let (status, body) =
+                call(&cluster, "POST", "/api/v1/members/apply", Some(&apply)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tampered}: {body}");
+            assert_eq!(writes(&cluster), Vec::<String>::new());
         }
     }
 
@@ -1067,8 +1502,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(bindings(&cluster, "bob"), ["/zeabur-member"]);
-        assert_eq!(writes(&cluster).last().unwrap(), "patch User/bob");
-        assert_eq!(planned(&plan).last().unwrap(), "patch User/bob");
+        assert_eq!(planned(&plan)[0], "patch User/bob");
         assert_eq!(
             dynamic(&cluster, NS, "bob").data["spec"]["accountType"],
             "Admin"
@@ -1129,7 +1563,10 @@ mod tests {
         let (status, plan) = send(&app, "POST", "/api/v1/members/plan", Some(&change)).await;
         assert_eq!(status, StatusCode::OK, "{plan}");
         let mut moved = plan["writes"].clone();
-        let user = moved.as_array_mut().unwrap().last_mut().unwrap();
+        let [user, bindings @ ..] = moved.as_array_mut().unwrap().as_mut_slice() else {
+            panic!("{plan}");
+        };
+        assert!(!bindings.is_empty(), "{plan}");
         assert_eq!(user["target"]["kind"], "User");
         user["target"]["namespace"] = json!("kube-system");
         let (status, body) = send(
@@ -1157,7 +1594,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(writes(&cluster).len(), 0);
+        assert_eq!(body["failed"]["object"]["kind"], "User", "{body}");
+        assert_eq!(writes(&cluster), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -1248,6 +1686,44 @@ mod tests {
         let body = json!({"change": {"op": "invite", "username": username},
                           "writes": plan["writes"]});
         send(app, "POST", "/api/v1/members/apply", Some(&body)).await
+    }
+
+    #[tokio::test]
+    async fn an_invitation_ends_the_older_link_even_when_the_request_ends() {
+        let cluster = signed_in("zeabur:ada");
+        let app = TestApi::new(&cluster).with_settings(settings()).router();
+        let plan = plans(&app, "cy", 1).await.remove(0);
+        let name = plan["link"]["name"].as_str().unwrap().to_owned();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = Recording::new(cluster.clone()).holding_writes_of(&name, &gate);
+        let app = TestApi::new(&held).with_settings(settings()).router();
+        let request = tokio::spawn(async move { apply_invitation(&app, "cy", &plan).await });
+        let patience = std::time::Duration::from_secs(10);
+        tokio::time::timeout(patience, async {
+            while !writes(&cluster).iter().any(|w| w == "create User/cy") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the member is made");
+        cluster.update(|s| {
+            s.dynamic.push(object(
+                "Invitation", "inv-cy",
+                json!({"user": "cy", "tokenHash": format!("sha256:{}", "0".repeat(64)), "expiresAt": 4_000_000_000_i64}),
+                json!({"identity.zeabur.com/user": "cy"}),
+            ));
+        });
+        assert_eq!(invitations_of(&cluster, "cy"), ["inv-cy"]);
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        gate.add_permits(1);
+        tokio::time::timeout(patience, async {
+            while invitations_of(&cluster, "cy") != [name.as_str()] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("only the new link works");
     }
 
     #[tokio::test]

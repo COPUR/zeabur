@@ -20,6 +20,10 @@ use zeabur_model::{
     Citation, Fix, Gap, GapRule, Message, ObjectReference, Severity, Status, WorkloadRef,
 };
 
+use crate::database_standing::{BackupState, Standing};
+use crate::databases::{Database, Store};
+use crate::merge_patch::Json;
+
 /// What a backup covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +81,15 @@ pub struct Location {
     pub endpoint: Option<String>,
 }
 
+/// How a restore reaches the place of a backup, beyond its address, as the operator recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recorded {
+    /// The region in the arguments of a MariaDB backup Job.
+    Region(String),
+    /// `status.s3` of a MongoDB backup, with every setting of the storage.
+    Storage(Json),
+}
+
 /// One backup run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -103,14 +116,18 @@ pub struct Run {
     /// the time MOCO and mariadb-operator restore to. Absent when it cannot be restored yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restore_from: Option<String>,
-    /// Where it is, for a finished CloudNativePG backup. When `restoreFrom` is absent, this is
-    /// not where the database keeps its backups now. Absent when it is not recorded.
+    /// Where it is, for a backup of a database, from the object of the backup itself. A restore
+    /// reads it there. When `restoreFrom` is absent, this is not where the database keeps its
+    /// backups now, and its operator restores from that place only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<Location>,
-    /// It finished, and nothing records where it is. A restore finds it only when the database
-    /// still keeps its backups there.
+    /// It is a finished backup of a database and nothing says where it is, so it cannot be
+    /// restored. Said in the database's own list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub location_unknown: bool,
+    /// What else its place needs. Not sent.
+    #[serde(skip)]
+    pub recorded: Option<Recorded>,
     /// The provider's object, when this run is one: a K8up, Velero or CloudNativePG `Backup`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object: Option<ObjectReference>,
@@ -137,6 +154,30 @@ impl Run {
         self.started_at
     }
 
+    /// Takes the restore away from a finished backup that does not say where it is.
+    pub(crate) fn check_place(&mut self) {
+        self.location_unknown = self.outcome == Outcome::Succeeded && self.location.is_none();
+        if self.location_unknown {
+            self.restore_from = None;
+        }
+    }
+
+    /// [`Self::check_place`] for an operator that restores only from `kept_at`, where the database
+    /// keeps its backups now: a backup elsewhere has no restore.
+    ///
+    /// Without `kept_at` a known place stands: there is nothing to compare it with.
+    pub(crate) fn check_kept_at(&mut self, kept_at: Option<&Location>) {
+        self.check_place();
+        let elsewhere = self
+            .location
+            .as_ref()
+            .zip(kept_at)
+            .is_some_and(|(place, kept_at)| place != kept_at);
+        if elsewhere {
+            self.restore_from = None;
+        }
+    }
+
     /// It left a backup in its store: it succeeded, or some items failed.
     #[must_use]
     pub const fn stored(&self) -> bool {
@@ -155,6 +196,15 @@ pub struct Schedule {
     pub provider: String,
     /// The cron expression, as the provider writes it (CloudNativePG's has a seconds field).
     pub cron: String,
+    /// Runs before the schedule was created belong to an older schedule of the same name.
+    #[serde(skip)]
+    pub created_at: Option<Timestamp>,
+    /// Last start, including runs older than the ones shown.
+    #[serde(skip)]
+    pub last_run: Option<Timestamp>,
+    /// The operator's time zone before a settings edit.
+    #[serde(skip)]
+    pub time_zone: Option<String>,
     /// The schedule is paused or suspended.
     pub paused: bool,
     /// What it covers in the project.
@@ -213,7 +263,7 @@ pub struct Findings {
 pub struct Unread {
     /// The provider (module id).
     pub provider: String,
-    /// The targets; empty for every target the provider can back up ([`may_cover`]).
+    /// The targets; empty for every target the provider can back up.
     pub targets: Vec<Target>,
     /// Why.
     pub error: Status,
@@ -239,35 +289,16 @@ impl Unread {
     }
 }
 
-/// Whether `provider` can back up `target`: K8up a claim, Velero a claim or the namespace, and a
-/// database operator a database of its engine.
-#[must_use]
-pub fn may_cover(provider: &str, target: &Target) -> bool {
+/// Whether `provider` can back up `target`: K8up a claim, Velero a claim or the namespace. The
+/// backups of a database are judged by [`crate::database_standing::standing`] alone.
+fn may_cover(provider: &str, target: &Target) -> bool {
     match target.kind {
         TargetKind::Volume => {
             provider == crate::k8up::MODULE.id || provider == crate::velero::MODULE.id
         }
         TargetKind::Namespace => provider == crate::velero::MODULE.id,
-        TargetKind::Database => of_engine(provider, target),
+        TargetKind::Database => false,
     }
-}
-
-/// How a target's backups stand, worked out once so every screen shows the same answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-#[schema(as = BackupState)]
-pub enum CoverageState {
-    /// The newest finished backup succeeded, and a schedule covers it.
-    Ok,
-    /// The newest finished backup failed or partly failed.
-    Failing,
-    /// A schedule covers it, and no backup of it has finished yet.
-    Waiting,
-    /// No active schedule covers it.
-    Unscheduled,
-    /// A schedule or backup that names it does not read as its kind, or the provider's object
-    /// says nothing Zeabur can read.
-    Unknown,
 }
 
 /// One target's coverage across providers.
@@ -277,8 +308,15 @@ pub enum CoverageState {
 pub struct Coverage {
     /// The target.
     pub target: Target,
-    /// How its backups stand.
-    pub state: CoverageState,
+    /// How its backups stand. A database's is the state in `standing`.
+    pub state: BackupState,
+    /// How a database's backups stand, as `backups.standing` of
+    /// `GET /projects/{project}/databases`. Absent for a claim and the namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standing: Option<Standing>,
+    /// Where a database's backups go, as `backups.store` there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<Store>,
     /// The schedules covering it (`<provider>:<namespace>/<name>`), active ones only.
     pub scheduled_by: Vec<String>,
     /// The newest time it can be restored to on its own: for a claim, when its newest K8up
@@ -291,8 +329,13 @@ pub struct Coverage {
     /// Its own backups by any provider, newest first: [`POINTS`] readable ones at most, and
     /// every unreadable one that names it.
     pub points: Vec<Run>,
-    /// A finished backup of it exists, by any provider, also one older than `points`.
+    /// A provider reported a successful backup, possibly older than `points`. A partial run alone
+    /// cannot confirm this target.
     pub backed_up: bool,
+    /// Whether the latest complete project backup requested files from this volume.
+    /// Absent without a project restore point, or for a different kind of target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_copy: Option<bool>,
     /// Why the schedules and runs that name it could not be read, or do not say whether they hold
     /// it. `state` is then `unknown`: such an object may be a schedule or a later run of it.
     pub errors: Vec<Status>,
@@ -301,37 +344,82 @@ pub struct Coverage {
 /// How many readable backups a target lists.
 pub const POINTS: usize = 10;
 
-impl Coverage {
-    /// Its newest finished or running backup that reads.
-    #[must_use]
-    pub fn last(&self) -> Option<&Run> {
-        self.points.iter().find(|r| r.error.is_none())
+/// The row of a database, from its standing.
+impl From<Database> for Coverage {
+    fn from(database: Database) -> Self {
+        let target = database.backup_target();
+        let backups = database.backups;
+        let mut points = backups.runs;
+        let backed_up = backed_up(&points);
+        newest(&mut points, POINTS);
+        Self {
+            target,
+            state: backups.standing.state,
+            scheduled_by: scheduled_by(&backups.schedules),
+            restorable_to: None,
+            points,
+            backed_up,
+            project_copy: None,
+            errors: backups.standing.errors.clone(),
+            standing: Some(backups.standing),
+            store: backups.store,
+        }
     }
 }
 
-/// How a target stands: an unreadable object first, as it may hide a later failure; then a
-/// failed newest finished backup, which matters whether or not a schedule still covers it; then
-/// no schedule; then the newest finished backup.
-fn state(scheduled: bool, points: &[Run], unreadable: bool) -> CoverageState {
+fn scheduled_by<'a>(schedules: impl IntoIterator<Item = &'a Schedule>) -> Vec<String> {
+    schedules
+        .into_iter()
+        .filter(|s| !s.paused && s.error.is_none())
+        .map(|s| format!("{}:{}", s.provider, s.name))
+        .collect()
+}
+
+fn backed_up(runs: &[Run]) -> bool {
+    runs.iter()
+        .any(|run| run.error.is_none() && run.outcome == Outcome::Succeeded)
+}
+
+/// How a claim or the namespace stands: an unreadable object first, as it may hide a later failure;
+/// then a failed newest finished backup, which matters whether or not a schedule still covers it;
+/// then no schedule; then the newest finished backup.
+fn state(scheduled: bool, points: &[Run], unreadable: bool) -> BackupState {
     if unreadable {
-        return CoverageState::Unknown;
+        return BackupState::Unknown;
     }
     let finished = points
         .iter()
         .filter(|r| r.error.is_none() && r.outcome != Outcome::Running)
         .max_by(|a, b| a.time().cmp(&b.time()).then_with(|| b.name.cmp(&a.name)));
     match finished.map(|r| r.outcome) {
-        Some(Outcome::Failed | Outcome::PartiallyFailed) => CoverageState::Failing,
-        _ if !scheduled => CoverageState::Unscheduled,
-        Some(Outcome::Succeeded) => CoverageState::Ok,
-        Some(Outcome::Unknown) => CoverageState::Unknown,
-        Some(Outcome::Running) | None => CoverageState::Waiting,
+        Some(Outcome::Failed | Outcome::PartiallyFailed) => BackupState::Failing,
+        _ if !scheduled => BackupState::Unscheduled,
+        Some(Outcome::Succeeded) => BackupState::Ok,
+        Some(Outcome::Unknown) => BackupState::Unknown,
+        Some(Outcome::Running) | None => BackupState::Waiting,
     }
 }
 
-/// [`Coverage::restorable_to`], from every run of `target`: the last success may be older than
-/// the runs listed. For a claim its provider says it: a restore reads one storage only.
-fn restorable_to(target: &Target, findings: &[Findings], runs: &[Run]) -> Option<Timestamp> {
+/// Pick the project restore point before truncating the history.
+fn project_point(findings: &[Findings]) -> Option<(Timestamp, &Run)> {
+    findings
+        .iter()
+        .flat_map(|f| &f.runs)
+        .filter(|r| {
+            r.provider == crate::velero::MODULE.id
+                && r.error.is_none()
+                && r.outcome == Outcome::Succeeded
+                && r.targets.iter().any(|t| t.kind == TargetKind::Namespace)
+        })
+        .filter_map(|r| Some((r.finished_at.or(r.started_at)?, r)))
+        .max_by_key(|(at, _)| *at)
+}
+
+fn restorable_to(
+    target: &Target,
+    findings: &[Findings],
+    project: Option<(Timestamp, &Run)>,
+) -> Option<Timestamp> {
     match target.kind {
         TargetKind::Volume => findings
             .iter()
@@ -339,32 +427,23 @@ fn restorable_to(target: &Target, findings: &[Findings], runs: &[Run]) -> Option
             .filter(|(volume, _)| volume == target)
             .map(|(_, at)| *at)
             .max(),
-        TargetKind::Namespace => runs
-            .iter()
-            .filter(|r| r.provider == crate::velero::MODULE.id && r.error.is_none())
-            .filter(|r| r.outcome == Outcome::Succeeded)
-            .filter_map(|r| r.finished_at.or(r.started_at))
-            .max(),
+        TargetKind::Namespace => project
+            .filter(|(_, run)| run.targets.contains(target))
+            .map(|(at, _)| at),
         TargetKind::Database => None,
     }
 }
 
-/// A project's targets in their documented order: its claims, its databases, then its
-/// namespace.
+/// The targets of a project that [`coverage`] judges: its claims, then its namespace.
 #[must_use]
-pub fn targets(namespace: &str, volumes: &[String], databases: &[Target]) -> Vec<Target> {
-    let mut claims: Vec<Target> = volumes
+pub fn targets(namespace: &str, volumes: &[String]) -> Vec<Target> {
+    volumes
         .iter()
         .map(|name| Target {
             kind: TargetKind::Volume,
             name: name.clone(),
             engine: None,
         })
-        .collect();
-    claims.sort();
-    claims
-        .into_iter()
-        .chain(databases.iter().cloned())
         .chain([Target {
             kind: TargetKind::Namespace,
             name: namespace.to_owned(),
@@ -373,27 +452,20 @@ pub fn targets(namespace: &str, volumes: &[String], databases: &[Target]) -> Vec
         .collect()
 }
 
-/// Whether `target` is a database of the engine `provider` runs, for an object of that provider
-/// that does not say which database it is of.
-fn of_engine(provider: &str, target: &Target) -> bool {
-    target.kind == TargetKind::Database
-        && crate::databases::PROVIDERS
-            .iter()
-            .any(|p| p.module.id == provider && Some(p.engine) == target.engine)
-}
-
-/// Combines the providers' findings into one coverage row per target, in the order given.
+/// Combines the providers' findings into one coverage row per claim and for the namespace, in the
+/// order given. A database's row is made from the [`Database`].
 #[must_use]
 pub fn coverage(targets: &[Target], findings: &[Findings]) -> Vec<Coverage> {
+    let project = project_point(findings);
     targets
         .iter()
         .map(|target| {
-            let scheduled_by = findings
-                .iter()
-                .flat_map(|f| &f.schedules)
-                .filter(|s| !s.paused && s.error.is_none() && s.targets.contains(target))
-                .map(|s| format!("{}:{}", s.provider, s.name))
-                .collect::<Vec<_>>();
+            let scheduled_by = scheduled_by(
+                findings
+                    .iter()
+                    .flat_map(|f| &f.schedules)
+                    .filter(|s| s.targets.contains(target)),
+            );
             let mut points: Vec<Run> = findings
                 .iter()
                 .flat_map(|f| &f.runs)
@@ -406,20 +478,12 @@ pub fn coverage(targets: &[Target], findings: &[Findings]) -> Vec<Coverage> {
                     let schedules = f
                         .schedules
                         .iter()
-                        .filter(|s| {
-                            s.error.is_some()
-                                && (s.targets.contains(target)
-                                    || s.targets.is_empty() && of_engine(&s.provider, target))
-                        })
+                        .filter(|s| s.targets.contains(target))
                         .filter_map(|s| s.error.clone());
                     let runs = f
                         .runs
                         .iter()
-                        .filter(|r| {
-                            r.error.is_some()
-                                && (r.targets.contains(target)
-                                    || r.targets.is_empty() && of_engine(&r.provider, target))
-                        })
+                        .filter(|r| r.targets.contains(target))
                         .filter_map(|r| r.error.clone());
                     let unread = f
                         .unread
@@ -433,21 +497,29 @@ pub fn coverage(targets: &[Target], findings: &[Findings]) -> Vec<Coverage> {
                         .map(|u| u.error.clone());
                     schedules.chain(runs).chain(unread).chain(unclear)
                 })
-                .collect::<Vec<_>>();
+                // Two findings may name the same object.
+                .fold(Vec::new(), |mut errors, error| {
+                    if !errors.contains(&error) {
+                        errors.push(error);
+                    }
+                    errors
+                });
             let state = state(!scheduled_by.is_empty(), &points, !errors.is_empty());
-            let restorable_to = restorable_to(target, findings, &points);
-            let backed_up = points.iter().any(|run| {
-                run.error.is_none()
-                    && matches!(run.outcome, Outcome::Succeeded | Outcome::PartiallyFailed)
-            });
+            let restorable_to = restorable_to(target, findings, project);
+            let backed_up = backed_up(&points);
             newest(&mut points, POINTS);
             Coverage {
                 target: target.clone(),
                 state,
+                standing: None,
+                store: None,
                 scheduled_by,
                 restorable_to,
                 points,
                 backed_up,
+                project_copy: project
+                    .filter(|_| target.kind == TargetKind::Volume)
+                    .map(|(_, run)| run.targets.contains(target)),
                 errors,
             }
         })
@@ -583,6 +655,17 @@ pub fn newest(runs: &mut Vec<Run>, limit: usize) {
     });
 }
 
+/// Sorts a database's runs newest first and keeps each stored backup, so a person can restore
+/// it, and the newest `limit` of the others.
+pub fn stored_and_newest(runs: &mut Vec<Run>, limit: usize) {
+    let (mut stored, mut others): (Vec<_>, Vec<_>) = runs.drain(..).partition(Run::stored);
+    newest(&mut others, limit);
+    stored.append(&mut others);
+    let all = stored.len();
+    newest(&mut stored, all);
+    *runs = stored;
+}
+
 /// Whether an object of `group` and `kind` is a backup tool's schedule or run.
 ///
 /// These are K8up's `Schedule` and the `Backup`, `Prune`, `Check`, `Archive` and `Restore` runs
@@ -637,6 +720,7 @@ mod tests {
             restore_from: None,
             location: None,
             location_unknown: false,
+            recorded: None,
             object: None,
             error: unreadable.then(|| bad(name)),
         };
@@ -647,6 +731,42 @@ mod tests {
         newest(&mut runs, 20);
         assert_eq!(runs.iter().filter(|r| r.error.is_none()).count(), 20);
         assert!(runs.iter().any(|r| r.name == "odd"));
+    }
+
+    #[test]
+    fn a_stored_backup_stays_however_many_runs_follow() {
+        let run = |day: i64, outcome: Outcome| Run {
+            error: None,
+            name: format!("run{day}"),
+            provider: "mariadb-operator".to_owned(),
+            targets: vec![],
+            outcome,
+            started_at: Timestamp::from_second(day * 86_400).ok(),
+            finished_at: None,
+            message: None,
+            restore_from: None,
+            location: None,
+            location_unknown: false,
+            recorded: None,
+            object: None,
+        };
+        let mut runs: Vec<Run> = (1..=30)
+            .map(|day| run(day, Outcome::Succeeded))
+            .chain((31..=60).map(|day| run(day, Outcome::Failed)))
+            .collect();
+        stored_and_newest(&mut runs, 20);
+        assert_eq!(runs.first().unwrap().name, "run60");
+        assert_eq!(runs.last().unwrap().name, "run1");
+        assert_eq!(
+            runs.iter().filter(|r| r.outcome == Outcome::Failed).count(),
+            20
+        );
+        assert_eq!(
+            runs.iter()
+                .filter(|r| r.outcome == Outcome::Succeeded)
+                .count(),
+            30
+        );
     }
 
     fn bad(name: &str) -> Status {
@@ -673,6 +793,7 @@ mod tests {
             restore_from: None,
             location: None,
             location_unknown: false,
+            recorded: None,
             object: None,
             error: None,
         }
@@ -688,7 +809,7 @@ mod tests {
         }
     }
 
-    fn state_of(target: &Target, schedules: Vec<Schedule>, runs: Vec<Run>) -> CoverageState {
+    fn state_of(target: &Target, schedules: Vec<Schedule>, runs: Vec<Run>) -> BackupState {
         coverage(
             std::slice::from_ref(target),
             &[Findings {
@@ -727,7 +848,7 @@ mod tests {
         ];
         assert_eq!(
             state_of(&data, vec![scheduled(&data)], runs),
-            CoverageState::Failing
+            BackupState::Failing
         );
     }
 
@@ -738,14 +859,11 @@ mod tests {
             run_of(&data, "done", Outcome::Succeeded, 1),
             run_of(&data, "now", Outcome::Running, 2),
         ];
-        assert_eq!(
-            state_of(&data, vec![scheduled(&data)], ok),
-            CoverageState::Ok
-        );
+        assert_eq!(state_of(&data, vec![scheduled(&data)], ok), BackupState::Ok);
         let first = vec![run_of(&data, "now", Outcome::Running, 2)];
         assert_eq!(
             state_of(&data, vec![scheduled(&data)], first),
-            CoverageState::Waiting
+            BackupState::Waiting
         );
     }
 
@@ -753,10 +871,7 @@ mod tests {
     fn an_old_success_without_a_schedule_is_unscheduled() {
         let data = volume("data");
         let runs = vec![run_of(&data, "old", Outcome::Succeeded, 1)];
-        assert_eq!(
-            state_of(&data, Vec::new(), runs),
-            CoverageState::Unscheduled
-        );
+        assert_eq!(state_of(&data, Vec::new(), runs), BackupState::Unscheduled);
     }
 
     #[test]
@@ -767,7 +882,7 @@ mod tests {
             ..scheduled(&data)
         };
         let runs = vec![run_of(&data, "new", Outcome::Failed, 2)];
-        assert_eq!(state_of(&data, vec![broken], runs), CoverageState::Unknown);
+        assert_eq!(state_of(&data, vec![broken], runs), BackupState::Unknown);
     }
 
     #[test]
@@ -784,7 +899,7 @@ mod tests {
             }],
         );
         assert_eq!(covered[0].points, vec![odd]);
-        assert_eq!(covered[0].state, CoverageState::Unknown);
+        assert_eq!(covered[0].state, BackupState::Unknown);
     }
 
     #[test]
@@ -794,7 +909,7 @@ mod tests {
             .map(|day| run_of(&data, &format!("run-{day}"), Outcome::Running, day))
             .collect();
         runs.push(run_of(&data, "failed", Outcome::Failed, 1));
-        assert_eq!(state_of(&data, Vec::new(), runs), CoverageState::Failing);
+        assert_eq!(state_of(&data, Vec::new(), runs), BackupState::Failing);
     }
 
     #[test]
@@ -821,7 +936,7 @@ mod tests {
         );
         let names: Vec<&str> = found[0].points.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["data-1"]);
-        assert_eq!(found[0].state, CoverageState::Ok);
+        assert_eq!(found[0].state, BackupState::Ok);
     }
 
     #[test]
@@ -831,11 +946,6 @@ mod tests {
             kind: TargetKind::Namespace,
             name: "shop".to_owned(),
             engine: None,
-        };
-        let database = Target {
-            kind: TargetKind::Database,
-            name: "orders".to_owned(),
-            engine: Some(crate::databases::Engine::Postgresql),
         };
         let refusal = Status::forbidden("k8up.io", "schedules", "schedules is forbidden");
         let velero = Findings {
@@ -850,43 +960,38 @@ mod tests {
             unread: vec![Unread::of(crate::k8up::MODULE.id, refusal.clone())],
             ..Findings::default()
         };
-        let rows = coverage(&[data, namespace, database], &[velero, k8up]);
+        let rows = coverage(&[data, namespace], &[velero, k8up]);
         let states: Vec<_> = rows.iter().map(|c| (c.state, c.errors.clone())).collect();
         assert_eq!(
             states,
             [
-                (CoverageState::Unknown, vec![refusal]),
-                (CoverageState::Ok, Vec::new()),
-                (CoverageState::Unscheduled, Vec::new()),
+                (BackupState::Unknown, vec![refusal]),
+                (BackupState::Ok, Vec::new()),
             ]
         );
-        assert_eq!(unscheduled(&rows).len(), 1);
+        assert_eq!(unscheduled(&rows).len(), 0);
     }
 
     #[test]
-    fn an_unreadable_object_with_no_database_is_unknown_only_for_its_own_engine() {
-        use crate::databases::Engine;
-        let database = |engine| Target {
-            kind: TargetKind::Database,
-            name: "orders".to_owned(),
-            engine: Some(engine),
-        };
-        let findings = Findings {
-            schedules: vec![Schedule {
-                name: "lost".to_owned(),
-                provider: crate::cloudnative_pg::MODULE.id.to_owned(),
-                error: Some(bad("lost")),
-                ..Schedule::default()
-            }],
-            runs: Vec::new(),
-            ..Findings::default()
-        };
+    fn an_earlier_project_backup_keeps_its_file_scope_after_the_history_is_shortened() {
+        let targets = targets("shop", &["data".to_owned()]);
+        let mut saved = run_of(&targets[1], "saved", Outcome::Succeeded, 1);
+        saved.provider = crate::velero::MODULE.id.to_owned();
+        saved.targets.push(targets[0].clone());
+        let mut runs = vec![saved];
+        runs.extend((2..40).map(|day| Run {
+            provider: crate::velero::MODULE.id.to_owned(),
+            ..run_of(&targets[1], "later", Outcome::PartiallyFailed, day)
+        }));
         let rows = coverage(
-            &[database(Engine::Postgresql), database(Engine::Mysql)],
-            &[findings],
+            &targets,
+            &[Findings {
+                runs,
+                ..Findings::default()
+            }],
         );
-        assert_eq!(rows[0].state, CoverageState::Unknown);
-        assert_eq!(rows[1].state, CoverageState::Unscheduled);
+        assert_eq!(rows[0].project_copy, Some(true));
+        assert_eq!(rows[1].restorable_to, Timestamp::from_second(86_400).ok());
     }
 
     #[test]
@@ -915,11 +1020,14 @@ mod tests {
                 name: "data-db-0".to_owned(),
                 engine: None,
             },
-            state: CoverageState::Unscheduled,
+            state: BackupState::Unscheduled,
+            standing: None,
+            store: None,
             scheduled_by: Vec::new(),
             restorable_to: None,
             points: Vec::new(),
             backed_up: false,
+            project_copy: None,
             errors: Vec::new(),
         }];
         let db = WorkloadRef {

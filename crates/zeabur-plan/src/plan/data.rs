@@ -10,6 +10,14 @@ use crate::change::{DataEdit, DataKind, Target, Warning};
 use crate::edit::edit_operations;
 use crate::json::pointer;
 
+fn key_exists(name: &str, key: &str) -> PlanError {
+    error(
+        ErrorKind::Conflict,
+        "key_exists",
+        format!("{name} already has a key named {key}. Choose another name."),
+    )
+}
+
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "the planner's change kinds are split across modules by area"
@@ -64,6 +72,7 @@ impl Planner<'_> {
         kind: DataKind,
         name: &str,
         edits: &[DataEdit],
+        resource_version: Option<&str>,
     ) -> Result<(), PlanError> {
         if edits.is_empty() {
             return Err(error(
@@ -95,6 +104,9 @@ impl Planner<'_> {
                 format!("There is no {kind_name} named {name}."),
             ));
         };
+        if let Some(version) = resource_version {
+            super::files::check_version(Some(version), meta.resource_version.as_deref())?;
+        }
         Self::refuse_managed(&meta, kind_name, name)?;
         let json_object = json_object?;
         let target = Target {
@@ -105,34 +117,23 @@ impl Planner<'_> {
         };
         let index = self.working(target, json_object);
         let current = self.current(index);
-        for edit in edits {
-            if edit.key.is_empty()
-                || !edit
-                    .key
+        for key in edits.iter().map(DataEdit::key) {
+            if key.is_empty()
+                || !key
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             {
                 return Err(error(
                     ErrorKind::BadRequest,
                     "invalid_key",
-                    format!("{:?} is not a valid key.", edit.key),
+                    format!("{key:?} is not a valid key."),
                 ));
             }
-            if !matches!(edit.op.as_str(), "set" | "remove") {
-                return Err(error(
-                    ErrorKind::BadRequest,
-                    "invalid_data_op",
-                    "A key change is set or remove.",
-                ));
-            }
-            if current
-                .pointer(&pointer(&["binaryData", &edit.key]))
-                .is_some()
-            {
+            if current.pointer(&pointer(&["binaryData", key])).is_some() {
                 return Err(error(
                     ErrorKind::Invalid,
                     "key_in_binary_data",
-                    format!("{} holds binary data; edit it as YAML.", edit.key),
+                    format!("{key} holds binary data; edit it as YAML."),
                 ));
             }
         }
@@ -165,15 +166,22 @@ impl Planner<'_> {
             .cloned()
             .unwrap_or_default();
         for edit in edits {
-            if edit.op == "set" {
-                let value = edit.value.as_deref().unwrap_or_default();
-                data.insert(edit.key.clone(), json!(value));
-            } else if data.remove(&edit.key).is_none() {
-                return Err(error(
-                    ErrorKind::NotFound,
-                    "unknown_key",
-                    format!("{name} has no key {}.", edit.key),
-                ));
+            match edit {
+                DataEdit::Add { key, .. } if data.contains_key(key) => {
+                    return Err(key_exists(name, key));
+                }
+                DataEdit::Set { key, value } | DataEdit::Add { key, value } => {
+                    data.insert(key.clone(), json!(value));
+                }
+                DataEdit::Remove { key } => {
+                    if data.remove(key).is_none() {
+                        return Err(error(
+                            ErrorKind::NotFound,
+                            "unknown_key",
+                            format!("{name} has no key {key}."),
+                        ));
+                    }
+                }
             }
         }
         if let Some(object) = edited.as_object_mut() {
@@ -185,7 +193,7 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// A Secret's key changes, as [`KeyChanges`](super::KeyChanges): the plan reads none of its values.
+    /// A Secret's key changes. Only an addition needs the existing keys.
     fn secret_keys(
         &mut self,
         index: usize,
@@ -193,14 +201,25 @@ impl Planner<'_> {
         edits: &[DataEdit],
     ) -> Result<(), PlanError> {
         self.refuse_beside_copy(index, name)?;
-        let keys: BTreeSet<&String> = edits.iter().map(|e| &e.key).collect();
+        let keys: BTreeSet<&String> = edits.iter().map(DataEdit::key).collect();
         self.detach_s3_keys(index, keys.into_iter())?;
         let changes = self.keys.entry(index).or_default();
         for edit in edits {
-            if edit.op == "set" {
-                changes.set(&edit.key, edit.value.as_deref().unwrap_or_default());
-            } else {
-                changes.remove(&edit.key);
+            if let DataEdit::Add { key, .. } = edit {
+                let keys = self.input.reads.secret_values.get(name).ok_or_else(|| {
+                    error(
+                        ErrorKind::BadRequest,
+                        "secret_not_read",
+                        format!("Couldn't check the keys in {name}."),
+                    )
+                })?;
+                if keys.contains_key(key) || changes.set.contains_key(key) {
+                    return Err(key_exists(name, key));
+                }
+            }
+            match edit.value() {
+                Some(value) => changes.set(edit.key(), value),
+                None => changes.remove(edit.key()),
             }
         }
         Ok(())
@@ -230,7 +249,7 @@ impl Planner<'_> {
             };
             *readers.entry(relation.workload.clone()).or_default() |= environment;
         }
-        let mut env_readers = BTreeSet::new();
+        let mut needs_restart = BTreeSet::new();
         let mut reloaded = BTreeSet::new();
         for (reference, reads_env) in readers {
             self.impact.insert(reference.clone());
@@ -251,8 +270,14 @@ impl Planner<'_> {
                     .is_some_and(|r| r.follows(kind == DataKind::Secret, name));
             if follows {
                 reloaded.insert(reference);
-            } else if reads_env {
-                env_readers.insert(reference);
+            } else if reads_env
+                || self
+                    .workload(&reference)
+                    .ok()
+                    .and_then(zeabur_graph::Workload::pod_spec)
+                    .is_some_and(|spec| zeabur_graph::mounts_subpath(spec, &object))
+            {
+                needs_restart.insert(reference);
             }
         }
         if !reloaded.is_empty() {
@@ -261,9 +286,9 @@ impl Planner<'_> {
                 confirmed: self.input.cluster.reloader == Some(true),
             });
         }
-        if !env_readers.is_empty() {
+        if !needs_restart.is_empty() {
             self.warnings.push(Warning::RestartNeeded {
-                workloads: env_readers.into_iter().collect(),
+                workloads: needs_restart.into_iter().collect(),
             });
         }
     }

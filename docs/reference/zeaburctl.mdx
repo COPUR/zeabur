@@ -18,7 +18,7 @@ To try the newest pre-release, install `zeaburctl-beta` instead. It installs the
 brew install zeabur-oss/tap/zeaburctl-beta
 ```
 
-Or download the binary for your operating system and processor from [Releases and verification](./releases.mdx). On Windows, that's `zeaburctl-v<version>-windows-amd64.zip`: extract `zeaburctl.exe` and run it in PowerShell or Command Prompt. When a newer version is out, `zeaburctl` prints one line about it, at most once a day. See [Update check](./telemetry.mdx#update-check) for what it sends and how to turn it off.
+Or download the binary for your operating system and processor from [Releases and verification](./releases.mdx). On Windows, that's `zeaburctl-v<version>-windows-amd64.zip`: extract `zeaburctl.exe` and run it in PowerShell or Command Prompt. When a newer version is out, `zeaburctl` prints one line about it. See [Update check](./telemetry.mdx#update-check) for what it sends and how to turn it off.
 
 ## Commands
 
@@ -29,11 +29,12 @@ zeaburctl ui --context production --no-browser
 zeaburctl doctor --context production --output json
 zeaburctl lint --namespace shop --output json
 zeaburctl up ./site --project shop --service site
+zeaburctl ai-builder get
 zeaburctl components export cert-manager
 zeaburctl templates export miniflux --project shop --set domain=rss.example.com --set clusterIssuer=letsencrypt
 ```
 
-`ui`, `doctor`, `lint`, `up`, and `templates export` each accept `--context`. If omitted, they use the current context in kubeconfig. The commands don't modify kubeconfig.
+`ui`, `doctor`, `lint`, `up`, `ai-builder`, and `templates export` each accept `--context`. If omitted, they use the current context in kubeconfig. The commands don't modify kubeconfig.
 
 | Command | Result | What it changes |
 |---|---|---|
@@ -41,11 +42,12 @@ zeaburctl templates export miniflux --project shop --set domain=rss.example.com 
 | `doctor` | Checks the cluster version, components, and Zeabur Identity settings | Reads only; doesn't change settings |
 | `lint` | Lists what a namespace and the cluster are missing, and why services fail | Reads only |
 | `up` | Uploads a folder to a service created from a folder and starts a build | Updates the service's Build and pushes the folder to the registry |
+| `ai-builder` | Shows the AI builder's settings and which projects can use it | Saves or removes the settings and project keys with `--apply` |
 | `components export` | Prints manifests or Helm commands to install Zeabur Catalog components | Doesn't connect to the cluster or change anything |
 | `templates export` | Prints the objects that deploying a Zeabur Catalog template into a project writes | Reads the cluster only to check the components the template needs; changes nothing |
 | `telemetry status` | Shows whether `zeaburctl ui` sends events, and which setting decides it | Doesn't connect to the cluster or change anything |
 | `telemetry disable`, `telemetry enable` | Leaves or joins the experience program | Writes `telemetry: false` or `true` to `config.yaml` on this computer |
-| `telemetry reset` | Deletes the random ID that `zeaburctl ui` keeps for the experience program | Doesn't connect to the cluster or change anything |
+| `telemetry reset` | Deletes the random ID that `zeaburctl ui` keeps for the experience program | Doesn't connect to the cluster |
 
 ## Output and errors
 
@@ -175,16 +177,17 @@ The command acts with your kubeconfig through the Kubernetes API, the same way `
 ### What it needs
 
 - Zeabur Builder installed in the cluster. If it's missing, the command stops before uploading. Deploy an image instead.
+- Keel installed in the cluster, to deploy each finished build automatically. The command doesn't check for it. Without Keel, open the service's **Deployments** after the build, select **Deploy latest image**, then review and apply.
 - The `zeabur-info` config file in the `kube-public` namespace, which the Zeabur OSS chart creates. The command reads the registry's address from it. Anyone signed in to the cluster can read it. Without it, the command can't create new services and doesn't forward a port.
 - Access to the registry. If the registry is inside the cluster, such as `zot.zot.svc:5000`, the command forwards a port through the Kubernetes API, like `kubectl port-forward`. This needs `get services`, `list endpointslices`, and `get` and `create` on `pods/portforward` in the registry's namespace. A Developer in any project has them; see [Images in the build registry](./permissions.mdx#images-in-the-build-registry). The command trusts the registry's certificate through the CA that Zeabur Builder publishes for everyone signed in.
 
 ### Choose a project and service
 
-If you omit `--project`, the command uses the namespace of the kubeconfig context and prints which project that is. An API token's kubeconfig sets one when the token has a role in only one project. When the context sets none, the command prompts you to choose a project from a list in a terminal. If you omit `--service`, it asks for a service name, defaulting to the folder name.
+If you omit `--project`, the command uses the namespace of the kubeconfig context and prints which project that is. An API token's kubeconfig sets one when the token has a role in only one project. When the context sets none, the command uses the only project there is, or lets you choose from a list in a terminal. If you omit `--service`, it asks for a service name, defaulting to the folder name.
 
-If the service doesn't exist, the command asks for confirmation before creating it. Add `--yes` to skip this confirmation.
+If the service doesn't exist, the command asks for confirmation before creating it. Add `--yes` to skip this confirmation. Press Enter on an empty line to accept a suggestion. Ending input with Ctrl+D at any prompt cancels the command with exit code `2` before it creates a service or uploads the folder.
 
-In scripts or CI, the command doesn't prompt. You must name the service with `--service`, and the project with `--project` unless the context sets a namespace. If the service doesn't exist, add `--yes` to create it; without it, the command exits with `4` and creates nothing.
+In scripts or CI, the command doesn't prompt. You must name the service with `--service`. You need `--project` only if the context has no namespace and there are several projects. If the service doesn't exist, add `--yes` to create it; without it, the command exits with `4` and creates nothing.
 
 A new service has the same contents as one created with **Upload a folder** in the web interface, including a Build and Deployment. If you pass `--port`, the command also creates a Kubernetes Service and sets the `PORT` environment variable. Without a port, the service doesn't accept connections. The default build method is `railpack`; use `--method dockerfile` to use a Dockerfile instead.
 
@@ -198,30 +201,63 @@ The command sends a `tar.gz` archive. It keeps executable permissions, and symbo
 
 The upload has three steps, in order:
 
-1. Request an upload token from the Build. This is a change plan that the command applies directly.
-2. Push the archive to the registry from your computer.
-3. Write the digest to the Build to start the build. This is also a change plan that the command applies directly.
+1. Create a `BuildRun` for the service. This is a change plan that the command applies directly. For a new service, the same plan creates the service.
+2. Wait up to 60 seconds until Zeabur Builder is ready for the archive.
+3. Push the archive to the registry from your computer. Zeabur Builder then builds it.
 
-These are the same change plans the web interface uses. Running the command confirms that you want to apply them; the command doesn't ask again. When creating a new service, the service creation plan already includes the upload token request.
+The plan is the same as in the web interface. Running the command confirms that you want to apply it; the command doesn't ask again.
 
-The command then waits up to 60 seconds for the BuildRun that builds this digest, and names it. If you uploaded the same folder before, that is the earlier run. The command doesn't wait for the build to finish. With `--output json`, it prints one JSON object on stdout:
+The command doesn't wait for the build to finish. With `--output json`, it prints one JSON object on stdout:
 
 ```json
-{"project": "shop", "service": "site", "digest": "sha256:…", "buildRun": {"name": "site-x7k2p", "namespace": "shop"}}
+{"project": "shop", "service": "site", "digest": "sha256:…", "buildRun": {"name": "site-manual-1230130407", "namespace": "shop"}}
 ```
 
-`buildRun` is `null` when `up` cannot find such a run within 60 seconds. Follow the build with `kubectl get buildruns.builder.zeabur.com <name> --namespace shop`.
+Follow the build with `kubectl get buildruns.builder.zeabur.com <name> --namespace shop`.
 
 ### Options
 
 | Option | Default and purpose |
 |---|---|
-| `--project <project>` | The existing project for the service. Defaults to the namespace of the kubeconfig context. Without one, prompts you to choose from a list in a terminal, and is required in scripts and CI |
+| `--project <project>` | The existing project for the service. Defaults to the namespace of the kubeconfig context. Without one, uses the only project, or lets you choose from a list in a terminal. Required in scripts and CI when there are several |
 | `--service <service>` | The service name. If omitted in a terminal, prompts for a name, defaulting to the folder name. Required in scripts and CI |
 | `--context <name>` | Defaults to the current context in kubeconfig |
 | `--method railpack\|dockerfile` | The build method for a new service. Defaults to `railpack` |
 | `--port <port>` | The port where a new service accepts connections. Configures both the Kubernetes Service and the `PORT` environment variable. If omitted, the service doesn't accept connections |
 | `--yes` | Creates a missing service without asking. Required for that in scripts and CI |
+
+## `ai-builder`
+
+Choose the model that writes a Dockerfile for projects without one, and which projects can use it. This needs Zeabur Builder 0.4 or later.
+
+In the example, replace `MODEL` with the model's name and put the API key in the file `~/ai-builder-key`. To pipe the key in instead, use `--key-file -`. Keep the key outside the application folder so `zeaburctl up` won't upload it.
+
+```sh
+zeaburctl ai-builder get
+zeaburctl ai-builder set --provider openai --model MODEL --project blog --project shop --key-file ~/ai-builder-key
+zeaburctl ai-builder remove
+```
+
+With `set`, list every project that can use the AI builder. When you save, Zeabur OSS turns off the AI builder in every other project and deletes the keys it stored there. To turn it off in all projects, use `--no-projects`. If the AI builder signs in another way, such as with a service account, change access there, or switch to an API key with `--use-api-key` and `--key-file`.
+
+You need permission to change AI builder settings for every project.
+
+`set` and `remove` only show the changes. To save them, run the same command with `--apply`. It checks the cluster again, prints the changes and applies them right away.
+
+- If saving stops partway, the command says what it had already saved. Fix the problem, or leave that project out, then run the command again to finish. When you replace only the key, the projects saved before the stop already use the new one.
+- An AI build that starts while you replace the key may fail. If it does, build again.
+- You need the key again when you add a project, change the provider or address, or a project has no key. Otherwise, run `set` without `--key-file`.
+- `remove` lists the services that can't build afterward and the projects it couldn't fully check. It removes the AI builder first, then the projects' keys. If keys remain, run `remove --apply` again.
+
+### Take over settings kept by Helm
+
+If `get` still shows Helm as the manager after upgrading to Zeabur Builder 0.4, run `helm get manifest RELEASE -n NAMESPACE` with the release name and namespace. Remove the Helm annotations and label only after confirming the manifest no longer includes the `ClusterBuilder` named `agent` and no other tool manages it.
+
+```sh
+kubectl annotate clusterbuilder agent meta.helm.sh/release-name- meta.helm.sh/release-namespace- helm.sh/resource-policy-
+kubectl label clusterbuilder agent app.kubernetes.io/managed-by-
+zeaburctl ai-builder get
+```
 
 ## `components export`
 
@@ -229,7 +265,7 @@ The command then waits up to 60 seconds for the BuildRun that builds this digest
 zeaburctl components export <id>... [--format helmchart|helm|flux|argocd]
 ```
 
-Prints installation manifests or commands for Catalog components for clusters. You can name several components; their output comes one after another. The output comes from zeaburctl's built-in Catalog, with pinned versions and configuration values. The command doesn't connect to the cluster, so it doesn't need `--context`.
+Prints installation manifests or commands for Catalog components for clusters. You can name several components; their output comes one after another. The command downloads the Zeabur Catalog, with pinned versions and configuration values. The command doesn't connect to the cluster, so it doesn't need `--context`.
 
 | Option | Default and purpose |
 |---|---|
@@ -252,7 +288,7 @@ A component that Zeabur OSS installed from the components page keeps your values
 zeaburctl templates export <id> --project <project> [--set <name>=<value>]... [--context <name>]
 ```
 
-Prints, as YAML for `kubectl diff --server-side --field-manager zeabur-catalog` and `kubectl apply --server-side --field-manager zeabur-catalog`, the objects that deploying a template into the project writes. They are the same objects the web interface writes, with the same labels and `metadata.namespace` set to the project. The templates come from zeaburctl's built-in Catalog.
+Prints, as YAML for `kubectl diff --server-side --field-manager zeabur-catalog` and `kubectl apply --server-side --field-manager zeabur-catalog`, the objects that deploying a template into the project writes. They are the same objects the web interface writes, with the same labels and `metadata.namespace` set to the project. The command downloads the templates from the Zeabur Catalog.
 
 | Option | Purpose |
 |---|---|
@@ -295,7 +331,7 @@ Deletes the `local-id` file that `zeaburctl ui` makes when you join the experien
 ## Connection and permission issues
 
 - Context not found or unable to connect to the Kubernetes API: Check the kubeconfig context, API address, and network connection, then retry with the same `--context`.
-- The browser shows `This link was already used or is not valid.`: Run `zeaburctl ui` again and open the full, newly printed link.
+- The browser shows `This link was already used or isn't valid.`: Run `zeaburctl ui` again and open the full, newly printed link.
 - Some lists won't load: Request permissions for the verbs, resources, and namespaces listed on screen. To switch contexts, stop the command and run it again with a new `--context`.
 - No usage history: Check the metrics store address, Service port, and `services/proxy` permissions. Usage history starts when the metrics store begins collecting data; earlier periods are empty.
 

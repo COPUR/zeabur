@@ -15,12 +15,12 @@ When you finish this page, the **Projects** page has a new project you can deplo
 
 ## Before you begin
 
-- You need permission to create projects. If you can't find **New project**, ask an administrator to create the project and add you to it.
-- Pick a project name. It can contain only lowercase letters, numbers, and hyphens. It must start and end with a letter or number, can't exceed 63 characters, and can't start with `kube-`.
+- You need permission to create projects. If you can't find **Create project**, ask an administrator to create the project and add you to it.
+- Choose a display name of up to 64 characters. **Name in the cluster** can contain only lowercase letters, numbers, and hyphens. It must start and end with a letter or number, can't exceed 63 characters, and can't start with `kube-`.
 
 ## Create a project
 
-1. On the **Projects** page, click **New project**.
+1. On the **Projects** page, click **Create project**.
 2. Enter `hello` in **Name**. The name in the cluster is shown below it. Click **Change** to use another one.
 
    ![New project dialog with hello entered as the name](../images/shots/project-new.avif)
@@ -36,6 +36,9 @@ A new project has these settings:
 - The namespace has the project label. Its security level is `baseline`: services can run as root but can't access the host.
 - Services that don't ask for one get no token for the Kubernetes API.
 - If the cluster has a namespace labeled `zeabur.com/platform: "true"`, Zeabur OSS also [isolates the project](#isolate-the-project-from-other-projects), so services in other projects can't connect to it.
+- If Zeabur Builder is installed, it can build in the project. The permission is a RoleBinding named `zeabur-builder`.
+
+If you can't give Zeabur Builder this permission, the project is created without it. An administrator can add it later: open **Cluster**, find **Suggestions**, and click **Allow builds**.
 
 ## Add an existing namespace to Zeabur OSS
 
@@ -45,11 +48,11 @@ If the cluster already runs an application, you can turn its namespace into a pr
 
    ![Other services in the cluster, on the Projects page, lists the namespaces that aren't projects yet](../images/shots/existing-namespaces.avif)
 
-2. Click **Add to Zeabur** at the top of the page, review the change, and apply it.
+2. Click **Add to Zeabur OSS** at the top of the page, review the change, and apply it.
 
-Zeabur OSS only adds the project label `zeabur.com/project: "true"` to the namespace. The services, data, and security settings in it stay unchanged.
+Zeabur OSS adds the project label `zeabur.com/project: "true"` and, as in a new project, lets Zeabur Builder build there. The services, data, and security settings in the namespace stay unchanged. If the namespace already has a RoleBinding named `zeabur-builder` for something else, create that one again under another name and delete the old one first.
 
-To stop showing it in Zeabur OSS, open the project's **Settings** and click **Remove** in the **Remove from Zeabur** row. This only removes the project label. The namespace and everything in it stay intact. To delete it along with its contents, see [Delete a project](./delete-project.mdx).
+To stop showing it as a project, open the project's **Settings** and click **Remove** in the **Remove from Zeabur OSS** row. This removes the project label and the `zeabur-builder` RoleBinding. Everything else in the namespace stays. To delete it along with its contents, see [Delete a project](./delete-project.mdx).
 
 ## Change the name, description, and icon
 
@@ -89,7 +92,7 @@ After isolation, services within the project can still reach each other. Zeabur 
 
 All services in a ticked project can reach all services in this one. To change who may connect, tick or untick projects in the same drawer. To end the isolation, choose **All projects**.
 
-Network rules for single services, and rules you wrote with kubectl, stay as they are. Whether isolation takes effect depends on whether the cluster's network plugin (CNI) supports NetworkPolicy.
+Network rules for single services stay as they are. Removing a project from the allowed list removes or replaces the rules that put it on that list, including rules you wrote with kubectl. Other rules can still allow access. Turning off isolation also removes `zeabur-project`. Whether isolation takes effect depends on whether the cluster's network plugin (CNI) supports NetworkPolicy.
 
 ## Verify the result
 
@@ -99,15 +102,15 @@ The **Projects** page lists the project with the name, description, and icon you
 
 | Message or result | What to do next |
 | --- | --- |
-| **A namespace with this name already exists. You can use the existing namespace instead.** | Choose another name, or add that namespace to Zeabur OSS from **Other services in the cluster**. |
+| **This name is in use. Choose another one.** | To use the existing namespace, open it under **Projects**. If it isn't a project yet, add it from **Other services in the cluster**. |
 | The cluster returns **Only an admin can change the namespace's labels** when adding or removing a project | Only administrators can change namespace labels. Ask an administrator to make the change. |
-| **Kubernetes reserves this namespace for its own components. It can't be used as a project.** | Namespaces that start with `kube-` can't be projects. The same goes for `zeabur-api-tokens` and `zeabur-s3-destinations`, which only administrators may use. |
-| The review screen for a new project has no isolation item | The cluster has no namespace labeled `zeabur.com/platform: "true"`. Zeabur OSS can't tell where the Ingress controller runs, so it doesn't isolate the project, to keep public domains working. The Ingress controller is the component that passes domain traffic to services. Ask an administrator to label its namespace, then isolate the project from its **Settings**. |
+| **This name is reserved for Kubernetes or Zeabur OSS.** | Namespaces that start with `kube-` can't be projects. The same goes for `zeabur-api-tokens` and `zeabur-s3-destinations`, which only administrators may use. |
+| The review screen for a new project has no isolation item | The cluster has no namespace labeled `zeabur.com/platform: "true"`. Zeabur OSS can't tell where the Ingress controller runs, so it doesn't isolate the project, to keep public domains working. The Ingress controller is the component that passes domain traffic to services. Ask an administrator to label its namespace, then go to the project's **Settings** → **Advanced**. Click **Edit** next to **Connections from other projects**, choose **Only allowed projects**, and click **Save changes**. |
 | The public domain doesn't open after isolation | The Ingress controller's namespace doesn't have the `zeabur.com/platform: "true"` label. Add the label, or add a rule to `zeabur-project` that lets it in. |
 
 ## Do the same with kubectl
 
-All project settings are namespace labels, annotations, and standard NetworkPolicy objects. Kubernetes continues to enforce these settings after you remove Zeabur OSS.
+All project settings are namespace labels and annotations, and standard NetworkPolicy and RoleBinding objects. Kubernetes continues to enforce these settings after you remove Zeabur OSS.
 
 ### Create a project
 
@@ -139,6 +142,14 @@ automountServiceAccountToken: false
 `zeabur.com/icon` can be `folder`, `globe`, `storefront`, `rocket`, `cube`, `database`, `cloud`, `code`, `terminal`, `chart`, `chat`, `book`, `flask`, `game`, `heart`, or `briefcase`.
 
 If a namespace in the cluster has the label `zeabur.com/platform: "true"`, Zeabur OSS also creates the `zeabur-project` NetworkPolicy. Apply it with the Namespace, as shown in [Isolate the project and allow other projects](#isolate-the-project-and-allow-other-projects).
+
+To let Zeabur Builder build in the project, bind its ClusterRole. The label gives the namespace where Zeabur Builder runs:
+
+```sh
+kubectl get clusterroles -L builder.zeabur.com/controller-namespace -l builder.zeabur.com/controller-namespace
+kubectl create rolebinding zeabur-builder -n my-app \
+  --clusterrole=<name> --serviceaccount=<controller-namespace>:zeabur-builder
+```
 
 ### Add or remove a project and change its details
 
@@ -234,7 +245,7 @@ kubectl -n demo delete networkpolicy zeabur-allow-from-shop zeabur-project
 
 ```sh
 kubectl get namespace demo --show-labels
-kubectl get namespace -l zeabur.com/project=true
+kubectl get namespace -l zeabur.com/project
 kubectl -n demo get networkpolicy
 kubectl -n demo get serviceaccount default -o jsonpath='{.automountServiceAccountToken}'
 ```

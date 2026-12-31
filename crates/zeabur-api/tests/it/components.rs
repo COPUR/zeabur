@@ -9,7 +9,7 @@
 //! file that does not match its digest. A component that adds values to K3s's packaged Traefik
 //! writes its `HelmChartConfig`, unless the person wrote one, and writes it again when its values
 //! differ. Zeabur's own objects for a component, written by another Zeabur version, are an update
-//! its plan writes. The person's layer of a release is checked against its schema, goes into the
+//! its plan writes. The person's layer of a release is checked against its inputs, goes into the
 //! `spec.values` of its `HelmChartConfig` as its own field manager, and is kept with a value set
 //! with `kubectl`; a cluster whose `HelmChartConfig` has no `spec.values` is told to upgrade. A
 //! `HelmChart` whose values someone changed with `kubectl` fails its step, and the plan shows the
@@ -19,6 +19,7 @@
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use axum::Router;
     use axum::http::StatusCode;
@@ -43,21 +44,25 @@ mod tests {
         "cloudnative-pg",
         "dragonfly-operator",
         "falco",
+        "longhorn",
+        "seaweedfs-operator",
         "system-upgrade-controller",
         "traefik",
         "velero",
+        "zeabur-builder",
+        "tailscale-operator",
         "victoria-logs",
         "victoria-metrics",
         "victoria-metrics-operator",
     ];
 
-    /// The file of the component `id` in the catalog the tests read.
     /// The version of the fixture's catalog, which a plan and an apply name.
     fn catalog_version() -> String {
         let index = zeabur_catalog::api::fixture_file("catalog.json").unwrap();
         zeabur_catalog::api::index(&index).unwrap().catalog.version
     }
 
+    /// The file of the component `id` in the catalog the tests read.
     fn fixture(id: &str) -> Vec<u8> {
         zeabur_catalog::api::fixture_file(&format!("components/{id}.json")).unwrap()
     }
@@ -137,8 +142,6 @@ mod tests {
         down: bool,
         tampered: bool,
         contributes: Option<Contributes>,
-        /// A `generated` value of Velero's release besides its own.
-        velero_generated: Option<Value>,
     }
 
     /// A contribution the catalog files do not have.
@@ -220,11 +223,6 @@ mod tests {
                             "target": {"component": "cert-manager", "release": "cert-manager"},
                             "values": {"added": "cnpg"},
                         }]);
-                    }
-                    if let Some(generated) = &self.velero_generated
-                        && id == "velero"
-                    {
-                        file["declaration"]["releases"][0]["generated"] = json!([generated]);
                     }
                     serde_json::to_vec(&file).unwrap()
                 };
@@ -370,6 +368,207 @@ mod tests {
         );
     }
 
+    const GAPS: &str = "/api/v1/cluster/gaps";
+
+    #[tokio::test]
+    async fn cluster_gaps_stop_after_the_chart_list_for_packaged_traefik() {
+        let recorded = Recording::new(cluster());
+        let router = TestApi::new(&recorded).signed_in(TOKEN).router();
+        let (status, _) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let calls = recorded.calls();
+        let mut reads = calls.iter().skip_while(|call| !call.contains("helmcharts"));
+        assert_eq!(
+            reads.next().map(String::as_str),
+            Some("list_labelled helmcharts.helm.cattle.io kube-system")
+        );
+        assert_eq!(reads.next(), None, "{calls:?}");
+    }
+
+    fn proxy_cluster() -> MemoryCluster {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.nodes = ["one", "two", "three"]
+                .map(|name| {
+                    serde_json::from_value(json!({
+                        "metadata": {"name": name},
+                        "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+                    }))
+                    .unwrap()
+                })
+                .into();
+        });
+        let catalog = zeabur_catalog::api::fixture().unwrap();
+        let file = catalog.components.get("traefik").expect("Traefik");
+        let release = file.declaration.release("traefik").unwrap().helm().unwrap();
+        put(
+            &cluster,
+            json!({
+                "apiVersion":"helm.cattle.io/v1","kind":"HelmChart",
+                "metadata":{"name":"traefik","namespace":"kube-system","labels":{
+                    MANAGED_BY: MANAGED_BY_ZEABUR, COMPONENT:"traefik"
+                }},
+                "spec":{"version":release.version,"chart":release.chart,"valuesContent":"deployment: {replicas: 1}"}
+            }),
+        );
+        cluster
+    }
+
+    fn proxy_deployment(cluster: &MemoryCluster) {
+        deployment(cluster, "traefik", "traefik-traefik", 1);
+    }
+
+    fn deployment(cluster: &MemoryCluster, name: &str, instance: &str, replicas: i32) {
+        put(
+            cluster,
+            json!({
+                "apiVersion":"apps/v1","kind":"Deployment",
+                "metadata":{"namespace":"traefik","name":name,"labels":{
+                    "app.kubernetes.io/name":"traefik","app.kubernetes.io/instance":instance
+                }},
+                "spec":{"replicas":replicas,"selector":{},"template":{"spec":{"containers":[]}}}
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_gaps_report_a_refused_server_list_once() {
+        let cluster = proxy_cluster();
+        proxy_deployment(&cluster);
+        cluster.update(|state| {
+            state.granted_reads = Some(
+                [
+                    "list ingressclasses.networking.k8s.io",
+                    "list namespaces",
+                    "list networkpolicies.networking.k8s.io",
+                    "list helmcharts.helm.cattle.io",
+                    "get helmcharts.helm.cattle.io",
+                    "get helmchartconfigs.helm.cattle.io",
+                    "list deployments.apps",
+                ]
+                .map(str::to_owned)
+                .into(),
+            );
+        });
+        let router = TestApi::new(&cluster).signed_in(TOKEN).router();
+        let (_, gaps) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(gaps.get("items"), Some(&json!([])), "{gaps}");
+        let [error] = gaps
+            .get("errors")
+            .and_then(Value::as_array)
+            .expect("read errors")
+            .as_slice()
+        else {
+            panic!("{gaps}")
+        };
+        assert_eq!(
+            error.pointer("/denied/resource"),
+            Some(&json!("nodes")),
+            "{gaps}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_gaps_need_one_matching_deployment_below_target() {
+        let cluster = proxy_cluster();
+        let router = TestApi::new(&cluster).signed_in(TOKEN).router();
+        deployment(&cluster, "canary", "canary-traefik", 1);
+        let (_, other) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(other.get("items"), Some(&json!([])));
+        deployment(&cluster, "traefik", "traefik-traefik", 2);
+        let (_, scaled) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(scaled.get("items"), Some(&json!([])));
+        proxy_deployment(&cluster);
+        let (_, matching) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(matching.pointer("/items/0/fix/value"), Some(&json!(2)));
+        deployment(&cluster, "second", "traefik-traefik", 1);
+        let (_, ambiguous) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(ambiguous.get("items"), Some(&json!([])));
+    }
+
+    #[tokio::test]
+    async fn cluster_gaps_report_an_invalid_replica_count() {
+        let cluster = proxy_cluster();
+        cluster.update(|state| {
+            let chart = state
+                .dynamic
+                .iter_mut()
+                .find(|o| {
+                    o.metadata.name.as_deref() == Some("traefik")
+                        && o.metadata.namespace.as_deref() == Some("kube-system")
+                })
+                .unwrap();
+            *chart.data.pointer_mut("/spec/valuesContent").unwrap() =
+                json!("deployment: {replicas: invalid-number}");
+        });
+        let router = TestApi::new(&cluster).signed_in(TOKEN).router();
+        let (_, gaps) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(
+            gaps.pointer("/errors/0/reason"),
+            Some(&json!("Invalid")),
+            "{gaps}"
+        );
+        assert!(!gaps.to_string().contains("invalid-number"));
+    }
+
+    #[tokio::test]
+    async fn cluster_gaps_skip_a_traefik_daemon_set() {
+        let cluster = proxy_cluster();
+        put(
+            &cluster,
+            json!({
+                "apiVersion": "apps/v1", "kind": "DaemonSet",
+                "metadata": {"namespace":"traefik","name":"traefik","labels":{"app.kubernetes.io/name":"traefik"}},
+                "spec": {"selector":{},"template":{"spec":{"containers":[]}}}
+            }),
+        );
+        deployment(&cluster, "canary", "traefik-traefik", 1);
+        put(
+            &cluster,
+            json!({
+                "apiVersion":"helm.cattle.io/v1","kind":"HelmChartConfig",
+                "metadata":{"name":"traefik","namespace":"kube-system"},
+                "spec":{"values":{"deployment":{"kind":"DaemonSet"}}}
+            }),
+        );
+        let recorded = Recording::new(cluster);
+        let router = TestApi::new(&recorded).signed_in(TOKEN).router();
+        let (_, gaps) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(gaps.get("items"), Some(&json!([])), "{gaps}");
+        assert!(!recorded.calls().iter().any(|c| c.starts_with("list nodes")));
+    }
+
+    #[tokio::test]
+    async fn cluster_gaps_respect_the_persons_replica_count() {
+        let cluster = proxy_cluster();
+        let router = TestApi::new(&cluster).signed_in(TOKEN).router();
+        let (_, installing) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(installing.get("items"), Some(&json!([])), "{installing}");
+        proxy_deployment(&cluster);
+        let (_, gaps) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(
+            gaps.pointer("/items/0/fix"),
+            Some(&json!({
+                "type":"reviewSetting","component":"traefik","input":"replicas","value":2
+            })),
+            "{gaps}"
+        );
+        assert_eq!(
+            gaps.pointer("/items/0/message/params/servers"),
+            Some(&json!("3"))
+        );
+        put(
+            &cluster,
+            json!({
+                "apiVersion":"helm.cattle.io/v1","kind":"HelmChartConfig",
+                "metadata":{"name":"traefik","namespace":"kube-system"},
+                "spec":{"values":{"deployment":{"replicas":1}}}
+            }),
+        );
+        let (_, chosen) = send(&router, "GET", GAPS, None).await;
+        assert_eq!(chosen.get("items"), Some(&json!([])), "{chosen}");
+    }
+
     fn app(cluster: &MemoryCluster, down: bool) -> Router {
         TestApi::new(cluster)
             .signed_in(TOKEN)
@@ -401,9 +600,22 @@ mod tests {
         id: &str,
         verb: &str,
         version: &str,
-        request: Value,
+        mut request: Value,
     ) -> (StatusCode, Value) {
         let path = |verb| format!("/api/v1/cluster/components/{id}/{verb}");
+        if request.get("values").is_some() && request.get("settingsVersions").is_none() {
+            let (_, first) = send(
+                app,
+                "POST",
+                &path("plan"),
+                Some(&json!({"action":"install"})),
+            )
+            .await;
+            request
+                .as_object_mut()
+                .unwrap()
+                .insert("settingsVersions".to_owned(), versions(&first));
+        }
         if verb != "apply" {
             return send(app, "POST", &path(verb), Some(&request)).await;
         }
@@ -412,7 +624,29 @@ mod tests {
             return (status, plan);
         }
         let step = reviewed(&plan, plan["next"].as_str().unwrap_or("none"));
+        request
+            .as_object_mut()
+            .unwrap()
+            .insert("settingsVersions".to_owned(), versions(&plan));
         apply_step(app, id, version, &request, &step).await
+    }
+
+    fn versions(plan: &Value) -> Value {
+        let versions: BTreeMap<_, _> = plan
+            .get("releases")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                let component = r.get("component").and_then(Value::as_str).unwrap();
+                let release = r.get("release").and_then(Value::as_str).unwrap();
+                (
+                    format!("{component}/{release}"),
+                    r.get("settingsVersion").unwrap(),
+                )
+            })
+            .collect();
+        json!(versions)
     }
 
     /// The step `id` of `plan`, as someone who read the plan names it.
@@ -425,6 +659,13 @@ mod tests {
         json!({"id": id, "writes": writes})
     }
 
+    fn step_body(version: &str, request: &Value, step: &Value) -> Value {
+        let mut body = request.clone();
+        body["catalogVersion"] = json!(version);
+        body["step"] = step.clone();
+        body
+    }
+
     async fn apply_step(
         app: &Router,
         id: &str,
@@ -432,9 +673,7 @@ mod tests {
         request: &Value,
         step: &Value,
     ) -> (StatusCode, Value) {
-        let mut body = request.clone();
-        body["catalogVersion"] = json!(version);
-        body["step"] = step.clone();
+        let body = step_body(version, request, step);
         let path = format!("/api/v1/cluster/components/{id}/apply");
         send(app, "POST", &path, Some(&body)).await
     }
@@ -445,25 +684,32 @@ mod tests {
         component(app, "velero", verb, &catalog_version(), request).await
     }
 
-    const CLOUD: &str = "[default]\naws_access_key_id=a\naws_secret_access_key=b\n";
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the fixture holds chart-specific Helm values"
+    )]
+    fn velero_values() -> Value {
+        json!({"velero":{"releases":{"velero":{"deployNodeAgent":true}}}})
+    }
 
-    /// What a person sets for Velero: the store, as the whole list item of the catalog with
-    /// `bucket` and `s3Url`, and the credentials.
-    /// The location a person or the Backups page adds, since Velero installs with none.
-    fn velero_values(bucket: &Value, credentials: &str) -> Value {
-        let item = json!({
-            "name": "default", "provider": "aws", "default": true, "bucket": bucket,
-            "annotations": {"helm.sh/resource-policy": "keep"},
-            "caCertRef": {"name": "velero-ca", "key": "ca.crt"},
-            "config": {
-                "region": "us-east-1", "s3ForcePathStyle": "true", "s3Url": "https://s3.test",
-                "customerKeyEncryptionSecret": "velero-backup-key/key",
-            },
-        });
-        json!({"velero": {
-            "releases": {"velero": {"configuration": {"backupStorageLocation": [item]}}},
-            "secrets": {"velero/velero-credentials/cloud": credentials},
-        }})
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the fixture holds chart-specific Helm values"
+    )]
+    fn stored_values(cluster: &MemoryCluster, release: &str, values: &Value) {
+        let component = match release {
+            "builder" | "zot" => "zeabur-builder",
+            name => name,
+        };
+        put(
+            cluster,
+            json!({
+                "apiVersion": "helm.cattle.io/v1", "kind":"HelmChartConfig",
+                "metadata":{"namespace":"kube-system","name":release,
+                    "labels":{(MANAGED_BY):MANAGED_BY_ZEABUR,(COMPONENT):component}},
+                "spec":{"failurePolicy":"retry","values":values}
+            }),
+        );
     }
 
     fn secret_of<'a>(plan: &'a Value, key: &str) -> &'a Value {
@@ -543,6 +789,7 @@ mod tests {
     /// What helm-controller and cert-manager do once the chart is written: the Job completes,
     /// the CRDs and the Deployments come.
     fn chart_installed(cluster: &MemoryCluster) {
+        deployed(cluster, "cert-manager", "cert-manager");
         let mut chart = dynamic(cluster, "HelmChart", "cert-manager").unwrap();
         chart["status"] = json!({"jobName": "helm-install-cert-manager"});
         put(cluster, chart);
@@ -594,6 +841,34 @@ mod tests {
                 true,
             ));
         });
+    }
+
+    #[tokio::test]
+    async fn an_install_that_does_not_wait_for_acme_accounts_is_done_without_them() {
+        let cluster = cluster();
+        let app = TestApi::new(&cluster)
+            .signed_in(TOKEN)
+            .with_catalog(Arc::new(Api::default()))
+            .with_settings(zeabur_api::Settings {
+                acme_registration: false,
+                ..zeabur_api::Settings::default()
+            })
+            .router();
+        call(&app, "apply", "install", &catalog_version()).await;
+        let (_, plan) = call(&app, "plan", "install", "").await;
+        assert_eq!(states(&plan), ["cert-manager waiting", "issuers pending"]);
+
+        chart_installed(&cluster);
+        call(&app, "apply", "install", &catalog_version()).await;
+        let mut issuer = dynamic(&cluster, "ClusterIssuer", "letsencrypt").unwrap();
+        issuer["status"] = json!({"conditions": [
+            {"type": "Ready", "status": "False", "reason": "ErrRegisterACMEAccount"},
+        ]});
+        put(&cluster, issuer);
+
+        let (_, plan) = call(&app, "plan", "install", "").await;
+        assert_eq!(states(&plan), ["cert-manager ready", "issuers ready"]);
+        assert_eq!(plan["done"], true, "{plan}");
     }
 
     #[tokio::test]
@@ -672,6 +947,9 @@ mod tests {
         issuers_registered(&cluster);
         let (_, plan) = call(&app, "plan", "install", "").await;
         assert_eq!(plan["done"], true, "{plan}");
+        progress_is(&plan, "done");
+        let (_, capabilities) = send(&app, "GET", "/api/v1/cluster/capabilities", None).await;
+        assert!(capabilities.get("unfinished").is_none(), "{capabilities}");
         assert!(
             plan["checks"]
                 .as_array()
@@ -698,6 +976,7 @@ mod tests {
         assert_eq!(applied["plan"]["done"], true, "{applied}");
         assert_eq!(applied["written"][0]["verb"], "delete", "{applied}");
         assert!(dynamic(&cluster, "HelmChart", "cert-manager").is_none());
+        remove_release(&cluster, "sh.helm.release.v1.cert-manager.v1");
         // The page reads the plan until the removal is done, also after the last object is gone.
         let (status, plan) = call(&app, "plan", "remove", "").await;
         assert_eq!(status, StatusCode::OK, "{plan}");
@@ -759,6 +1038,163 @@ mod tests {
             ns.deployments
                 .push(serde_json::from_value(deployment).unwrap());
         });
+    }
+
+    fn progress_is(plan: &Value, case: &str) {
+        let cases: BTreeMap<String, Value> =
+            serde_json::from_str(include_str!("../../../../fixtures/component-progress.json"))
+                .unwrap();
+        assert_eq!(plan.get("progress"), cases.get(case), "{case}");
+    }
+
+    #[tokio::test]
+    async fn evidence_unavailable_does_not_advance_an_install() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let (_, plan) = call_for(&app, "tailscale-operator", "plan", "install", "").await;
+        progress_is(&plan, "needsInput");
+        let (_, applied) = call(&app, "apply", "install", &catalog_version()).await;
+        progress_is(&applied["plan"], "waiting");
+        chart_installed(&cluster);
+        let before = written_kinds(&cluster);
+        cluster.update(|s| {
+            s.forbidden_in_namespaces.insert("secrets".to_owned());
+        });
+        let (_, plan) = call(&app, "plan", "install", "").await;
+        progress_is(&plan, "releaseDenied");
+        assert!(plan.get("next").is_none());
+        cluster.update(|s| {
+            s.forbidden_in_namespaces.clear();
+            s.forbidden_in_namespaces.insert("jobs.batch".to_owned());
+        });
+        let (status, problem) = call(&app, "plan", "install", "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            problem["denied"],
+            serde_json::from_str::<Value>(include_str!(
+                "../../../../fixtures/component-job-denied.json"
+            ))
+            .unwrap()
+        );
+        cluster.update(|s| s.forbidden_in_namespaces.clear());
+        let (_, plan) = call(&app, "plan", "install", "").await;
+        progress_is(&plan, "interrupted");
+        assert_eq!(before, written_kinds(&cluster));
+    }
+
+    fn supports_retry(cluster: &MemoryCluster) {
+        let mut crd = config_crd(true);
+        crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+            ["failurePolicy"] = json!({"enum":["abort","reinstall","retry"]});
+        put(cluster, crd);
+    }
+
+    #[tokio::test]
+    async fn changing_the_crd_makes_the_stopped_chart_writable_after_review() {
+        for (version, next) in [
+            ("v1.36.2+k3s1", "updateKubernetes"),
+            ("v1.36.2+rke2r1", "check"),
+            ("v1.36.2+kubesolo1", "check"),
+            ("v1.36.2", "check"),
+        ] {
+            let cluster = cluster();
+            cluster.update(|s| s.version = version.to_owned());
+            let app = app(&cluster, false);
+            call(&app, "apply", "install", &catalog_version()).await;
+            chart_failed(&cluster, &[(1, "failed", 1)], true);
+            let (_, plan) = call(&app, "plan", "install", "").await;
+            assert_eq!(plan["progress"]["next"], next);
+            progress_is(
+                &plan,
+                if next == "check" {
+                    "otherCluster"
+                } else {
+                    "abort"
+                },
+            );
+            assert!(plan.get("next").is_none());
+            supports_retry(&cluster);
+            let (_, review) = call(&app, "plan", "install", "").await;
+            assert_eq!(review["next"], "cert-manager/cert-manager", "{review}");
+            assert_eq!(review["progress"]["verdict"], "needsReview");
+            call(&app, "apply", "install", &catalog_version()).await;
+            assert_eq!(
+                dynamic(&cluster, "HelmChart", "cert-manager").unwrap()["spec"]["failurePolicy"],
+                "retry"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_is_not_a_wait_or_a_successful_job() {
+        let cluster = cluster();
+        supports_retry(&cluster);
+        let app = app(&cluster, false);
+        call(&app, "apply", "install", &catalog_version()).await;
+        chart_failed(&cluster, &[(9, "deployed", 1), (10, "failed", 2)], true);
+        let before = written_kinds(&cluster);
+        let (_, capabilities) = send(&app, "GET", "/api/v1/cluster/capabilities", None).await;
+        assert_eq!(capabilities["unfinished"], json!(["cert-manager"]));
+        for (expected, verdict) in [
+            ("10", "failed"),
+            ("11", "failedAndTryingAgain"),
+            ("", "failed"),
+        ] {
+            cluster.update(|s| {
+                let job = s
+                    .objects
+                    .get_mut("kube-system")
+                    .unwrap()
+                    .jobs
+                    .first_mut()
+                    .unwrap();
+                job.spec = Some(
+                    serde_json::from_value(json!({"template":{"spec":{"containers":[{
+                        "name":"helm","env":[{"name":"EXPECTED_RELEASE_REVISION","value":expected}]
+                    }]}}}))
+                    .unwrap(),
+                );
+                job.status = Some(
+                    serde_json::from_value(if expected.is_empty() {
+                        json!({"conditions":[{"type":"Complete","status":"True"}]})
+                    } else {
+                        json!({"active":1,"startTime":"2030-01-01T00:01:00Z"})
+                    })
+                    .unwrap(),
+                );
+            });
+            let (_, plan) = call(&app, "plan", "install", "").await;
+            assert_eq!(plan["progress"]["verdict"], verdict);
+            progress_is(
+                &plan,
+                match expected {
+                    "10" => "sameRevision",
+                    "11" => "retry",
+                    _ => "completedJob",
+                },
+            );
+            assert_eq!(plan["progress"]["next"], "changeSettings");
+            assert_eq!(written_kinds(&cluster), before);
+        }
+        deployed(&cluster, "cert-manager", "cert-manager");
+        cluster.update(|s| {
+            s.dynamic.retain(|o| {
+                o.metadata.name.as_deref() != Some("sh.helm.release.v1.cert-manager.v10")
+            });
+            let job = s
+                .objects
+                .get_mut("kube-system")
+                .unwrap()
+                .jobs
+                .first_mut()
+                .unwrap();
+            job.status = Some(
+                serde_json::from_value(json!({"active":1,"startTime":"2030-01-01T00:01:00Z"}))
+                    .unwrap(),
+            );
+        });
+        let (_, plan) = call(&app, "plan", "install", "").await;
+        progress_is(&plan, "running");
     }
 
     #[tokio::test]
@@ -825,10 +1261,22 @@ mod tests {
         let (_, plan) = call(&app, "plan", "install", "").await;
         assert_eq!(diagnosis(&plan), "fieldConflict");
         cluster.update(|s| {
+            s.logs.insert(
+                "kube-system/current".to_owned(),
+                "no chart version found for private-version".to_owned(),
+            );
+        });
+        let (_, plan) = call(&app, "plan", "install", "").await;
+        assert_eq!(diagnosis(&plan), "chartNotFound");
+        assert_eq!(plan["progress"]["cause"], "chartNotFound");
+        assert!(plan.get("next").is_none());
+        cluster.update(|s| {
             s.forbidden_in_namespaces.insert("pods/log".to_owned());
         });
         let (_, plan) = call(&app, "plan", "install", "").await;
         assert_eq!(diagnosis(&plan), "unreadable");
+        assert_eq!(plan["progress"]["unreadable"], json!(["log"]));
+        progress_is(&plan, "logDenied");
     }
 
     #[tokio::test]
@@ -871,17 +1319,7 @@ mod tests {
                 .flatten()
         };
 
-        // Velero installs with no location, so its credentials may stay empty.
-        let (status, plan) = velero(&app, "plan", &json!({})).await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
-        let cloud = secret_of(&plan, "velero/velero-credentials/cloud");
-        assert_eq!(cloud["state"], "empty");
-
-        let (status, refused) = velero(&app, "apply", &velero_values(&json!(7), CLOUD)).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
-
-        let values = velero_values(&json!("backups"), CLOUD);
+        let values = json!({});
         let (status, applied) = velero(&app, "apply", &values).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         assert_eq!(states(&applied["plan"]), ["velero waiting"]);
@@ -920,22 +1358,10 @@ mod tests {
                 }),
             );
         }
-        let app = TestApi::new(&cluster)
-            .signed_in(TOKEN)
-            .with_catalog(Arc::new(Api {
-                // A fixed ClusterIP, as Zeabur Builder's zot asks for.
-                velero_generated: Some(json!({
-                    "path": "service.clusterIP",
-                    "generate": {"type": "clusterIP"},
-                })),
-                ..Api::default()
-            }))
-            .router();
-        let values = velero_values(&json!("backups"), CLOUD);
-
-        let (status, plan) = velero(&app, "plan", &values).await;
+        let app = app(&cluster, false);
+        let (status, plan) = call_for(&app, "zeabur-builder", "plan", "install", "").await;
         assert_eq!(status, StatusCode::OK, "{plan}");
-        let release = release_of(&plan, "velero");
+        let release = release_of(&plan, "zot");
         assert_eq!(
             release["generated"],
             json!(["service.clusterIP"]),
@@ -945,26 +1371,234 @@ mod tests {
         assert_eq!(release["write"], true);
     }
 
+    /// A form offers the keys that Zeabur generates, and an install takes a person's own.
+    #[tokio::test]
+    async fn a_generated_key_can_be_given() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let (status, plan) = call_for(&app, "velero", "plan", "install", "").await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let key = plan["forms"]["velero"]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "backupKey")
+            .unwrap();
+        assert!(key["generate"].is_object(), "{key}");
+        let secret = plan["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["input"] == "backupKey")
+            .unwrap();
+        assert_eq!(secret["state"], "generated");
+
+        let own = "a-key-of-my-own-of-32-characters";
+        let values = json!({"action":"install","values":{"velero":{"secrets":{secret["key"].as_str().unwrap():own}}}});
+        let (status, plan) = component(&app, "velero", "plan", &catalog_version(), values).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let given = plan["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["input"] == "backupKey")
+            .unwrap();
+        assert_eq!(given["state"], "given", "{given}");
+    }
+
+    #[tokio::test]
+    async fn a_builder_update_keeps_the_address_and_stops_before_losing_the_agent() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let agent = json!({"enabled":true,"model":"my-model","auth":{"apiKey":{"name":"ai","key":"token"}}});
+        stored_values(&cluster, "builder", &json!({"agent":agent}));
+        stored_values(
+            &cluster,
+            "zot",
+            &json!({"service":{"clusterIP":"10.43.0.41"}}),
+        );
+        let (status, plan) = call_for(&app, "zeabur-builder", "plan", "install", "").await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let builder = release_of(&plan, "builder");
+        assert_eq!(builder["layer"], json!({"agent":agent}));
+        assert_eq!(
+            release_of(&plan, "zot")["layer"],
+            json!({"service":{"clusterIP":"10.43.0.41"}})
+        );
+        assert!(
+            builder["problems"]
+                .to_string()
+                .contains("catalog-v4#zeabur-builder")
+        );
+        assert!(plan.get("next").is_none());
+        let fields = plan["forms"]["zeabur-builder"]["inputs"]
+            .as_array()
+            .unwrap();
+        assert!(fields.iter().any(|f| f["name"] == "cacheSize"));
+        assert!(
+            !fields
+                .iter()
+                .any(|f| f["name"] == "clusterIP" || f["name"] == "agent")
+        );
+
+        let edit = json!({"action":"install","values":{"zeabur-builder":{"releases":{"builder":{"buildkitd":{"cacheSize":"20Gi"}}}}}});
+        let made = |annotations: Value| {
+            put(
+                &cluster,
+                json!({"apiVersion":"builder.zeabur.com/v1alpha1","kind":"ClusterBuilder",
+                    "metadata":{"name":"agent","annotations":annotations},
+                    "spec":{"agent":{"model":{"provider":"anthropic","model":"my-model",
+                        "auth":{"apiKey":{"name":"ai","key":"token"}}}}}}),
+            );
+        };
+        cluster.update(|s| {
+            s.served.push(ServedResource {
+                version: "v1alpha1".to_owned(),
+                ..served(
+                    "builder.zeabur.com",
+                    "clusterbuilders",
+                    "ClusterBuilder",
+                    false,
+                )
+            });
+        });
+        made(json!({}));
+        let (status, refused) = component(
+            &app,
+            "zeabur-builder",
+            "apply",
+            &catalog_version(),
+            edit.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert!(
+            refused["detail"]
+                .as_str()
+                .unwrap()
+                .contains("catalog-v4#zeabur-builder")
+        );
+        assert_eq!(cluster.inspect(|s| s.writes.is_empty()), Some(true));
+        made(json!({"helm.sh/resource-policy":"keep"}));
+        let (_, ready) = component(&app, "zeabur-builder", "plan", "", edit).await;
+        assert!(ready["next"].is_string(), "{ready}");
+    }
+
+    #[tokio::test]
+    async fn velero_refuses_a_submitted_location_even_on_a_fresh_install() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let layer = json!({"configuration":{"backupStorageLocation":[{"name":"remote"}]}});
+        let values = json!({"velero":{"releases":{"velero":layer}}});
+        let (status, plan) = velero(&app, "plan", &values).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let problem = &release_of(&plan, "velero")["problems"][0];
+        assert_eq!(problem["at"], "configuration.backupStorageLocation");
+        assert_eq!(problem["summary"]["key"], "problem.summary.veleroLocation");
+        assert!(plan.get("next").is_none(), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn velero_waits_for_the_installed_location_to_move() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let location = |list| json!({"configuration":{"backupStorageLocation":list}});
+        stored_values(&cluster, "velero", &location(json!([{"name":"remote"}])));
+        let empty = location(json!([]));
+        let edit = json!({"velero":{"releases":{"velero":empty}}});
+        for values in [json!({}), edit] {
+            let (status, plan) = velero(&app, "plan", &values).await;
+            assert_eq!(status, StatusCode::OK, "{plan}");
+            assert!(plan.get("next").is_none(), "{plan}");
+            let problem = &release_of(&plan, "velero")["problems"][0];
+            assert_eq!(problem["at"], "configuration.backupStorageLocation");
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("catalog-v4#velero")
+            );
+            let (status, refused) = velero(&app, "apply", &values).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+            assert_eq!(refused["detail"], problem["detail"]);
+        }
+        assert_eq!(cluster.inspect(|s| s.writes.is_empty()), Some(true));
+        stored_values(&cluster, "velero", &empty);
+        let kept = |credential: Value| {
+            let mut spec = json!({"provider":"aws","default":true,
+                "objectStorage":{"bucket":"backups","caCertRef":{"name":"velero-ca","key":"ca.crt"}}});
+            spec["credential"] = credential;
+            put(
+                &cluster,
+                json!({"apiVersion":"velero.io/v1","kind":"BackupStorageLocation",
+                    "metadata":{"namespace":"velero","name":"default"},"spec":spec}),
+            );
+        };
+        cluster.update(|s| {
+            let location = ("backupstoragelocations", "BackupStorageLocation");
+            s.served
+                .push(served("velero.io", location.0, location.1, true));
+        });
+        kept(Value::Null);
+        let (_, plan) = velero(&app, "plan", &json!({})).await;
+        assert!(plan.get("next").is_none(), "{plan}");
+        kept(json!({"name":"zeabur-backup-credentials","key":"cloud"}));
+        let (_, plan) = velero(&app, "plan", &json!({})).await;
+        assert!(plan["next"].is_string(), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn seaweedfs_keeps_its_scope_and_pairs_projects_with_rbac() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let id = "seaweedfs-operator";
+        let layer = json!({"watchNamespaces":[], "rbac":{"clusterWide":false}});
+        stored_values(&cluster, id, &layer);
+        let (status, plan) = call_for(&app, id, "plan", "install", "").await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let release = release_of(&plan, id);
+        assert_eq!(release["layer"], layer);
+        assert_eq!(
+            release["patches"]["watchNamespaces"],
+            json!([
+                {"path":["watchNamespaces"], "value":"$value"},
+                {"path":["rbac", "clusterWide"], "value":false}
+            ])
+        );
+        assert_eq!(
+            plan["forms"][id]["inputs"][0]["schema"]["items"]["format"],
+            "namespace"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_builder_cache_size_must_fit_the_input() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        stored_values(
+            &cluster,
+            "zot",
+            &json!({"service":{"clusterIP":"10.43.0.41"}}),
+        );
+        let request = json!({"action":"install","values":{"zeabur-builder":{"releases":{"builder":{"buildkitd":{"cacheSize":"bad"}}}}}});
+        let (status, problem) =
+            component(&app, "zeabur-builder", "apply", &catalog_version(), request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .unwrap()
+                .contains("buildkitd.cacheSize"),
+            "{problem}"
+        );
+        assert_eq!(cluster.inspect(|s| s.writes.is_empty()), Some(true));
+    }
+
     #[tokio::test]
     async fn the_persons_layer_goes_into_spec_values_and_a_value_set_with_kubectl_stays() {
         let cluster = cluster();
         let app = app(&cluster, false);
-        let (status, plan) = velero(&app, "plan", &velero_values(&json!(7), CLOUD)).await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
-        let release = release_of(&plan, "velero");
-        assert!(
-            release["problems"].to_string().contains("bucket"),
-            "{release}"
-        );
-        let (status, refused) = velero(&app, "apply", &velero_values(&json!(7), CLOUD)).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
-        assert!(
-            refused["detail"].as_str().unwrap().contains("bucket"),
-            "{refused}"
-        );
-        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
-
-        let values = velero_values(&json!("backups"), CLOUD);
+        let values = velero_values();
         let layer = values["velero"]["releases"]["velero"].clone();
         let (status, applied) = velero(&app, "apply", &values).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -975,40 +1609,31 @@ mod tests {
         let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
         for write in &writes {
             match &write.body {
-                WriteBody::ApplyAs {
+                WriteBody::CreateAs {
                     field_manager,
                     object,
-                    force,
                 } => {
                     assert_eq!(write.target.kind, "HelmChartConfig");
                     assert_eq!(*field_manager, "zeabur-settings");
-                    assert!(*force, "the person's layer wins");
-                    assert_eq!(object["spec"]["values"], layer);
+                    assert_eq!(object.pointer("/spec/values"), Some(&layer));
                 }
                 WriteBody::Apply(object) => {
                     assert!(object["spec"].get("values").is_none(), "{object}");
                 }
                 other @ (WriteBody::Create(_)
-                | WriteBody::CreateAs { .. }
+                | WriteBody::ApplyAs { .. }
                 | WriteBody::JsonPatch(_)
                 | WriteBody::MergePatch(_)
                 | WriteBody::EphemeralContainers(_)
                 | WriteBody::Delete(_)) => panic!("{other:?}"),
             }
         }
-        let chart = dynamic(&cluster, "HelmChart", "velero").unwrap();
-        assert!(
-            chart["metadata"]["annotations"]
-                .get("catalog.zeabur.com/inputs")
-                .is_none()
-        );
-
         // Someone sets another value with kubectl. A plan that gives no layer keeps it and
         // does not write the layer.
         let mut config = config;
         config["spec"]["values"]["podLabels"] = json!({"team": "ops"});
         put(&cluster, config);
-        let kept = json!({"velero": {"secrets": {"velero/velero-credentials/cloud": CLOUD}}});
+        let kept = json!({});
         let (status, plan) = velero(&app, "plan", &kept).await;
         assert_eq!(status, StatusCode::OK, "{plan}");
         let release = release_of(&plan, "velero");
@@ -1026,6 +1651,208 @@ mod tests {
         );
         let config = dynamic(&cluster, "HelmChartConfig", "velero").unwrap();
         assert_eq!(config["spec"]["values"]["podLabels"]["team"], "ops");
+    }
+
+    async fn settings(app: &Router, id: &str, values: &Value) -> Value {
+        let (status, plan) = call_for(app, id, "plan", "install", "").await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        json!({"action":"install", "settingsVersions":versions(&plan), "values":values})
+    }
+
+    async fn review(app: &Router, id: &str, request: &Value) -> Value {
+        let (status, plan) = component(app, id, "plan", "", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        reviewed(&plan, plan.get("next").and_then(Value::as_str).unwrap())
+    }
+
+    fn changed((status, problem): (StatusCode, Value)) {
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem.get("kind"), Some(&json!("changed")), "{problem}");
+        assert_eq!(
+            problem.pointer("/summary/key"),
+            Some(&json!("problem.summary.componentSettingsChanged")),
+            "{problem}"
+        );
+    }
+
+    fn longhorn(copies: u32, default: bool) -> Value {
+        json!({"longhorn":{"releases":{"longhorn":{
+            "defaultSettings":{"defaultReplicaCount":copies}, "persistence":{"defaultClass":default}
+        }}}})
+    }
+
+    async fn save_copies(app: &Router, copies: u32) {
+        let request = settings(app, "longhorn", &longhorn(copies, false)).await;
+        let (status, applied) =
+            component(app, "longhorn", "apply", &catalog_version(), request).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+    }
+
+    #[tokio::test]
+    async fn saving_another_setting_cannot_undo_the_new_copy_count() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        save_copies(&app, 1).await;
+        let request = settings(&app, "longhorn", &longhorn(1, true)).await;
+        let step = review(&app, "longhorn", &request).await;
+        save_copies(&app, 3).await;
+        let before = written_kinds(&cluster);
+        changed(component(&app, "longhorn", "plan", "", request.clone()).await);
+        changed(apply_step(&app, "longhorn", &catalog_version(), &request, &step).await);
+        assert_eq!(written_kinds(&cluster), before);
+        let config = dynamic(&cluster, "HelmChartConfig", "longhorn").unwrap();
+        assert_eq!(
+            config.pointer("/spec/values/defaultSettings/defaultReplicaCount"),
+            Some(&json!(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_save_needs_an_explicit_absence_and_fails_after_another_save() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let values = longhorn(1, true);
+        let path = "/api/v1/cluster/components/longhorn/plan";
+        changed(
+            send(
+                &app,
+                "POST",
+                path,
+                Some(&json!({"action":"install", "values":values})),
+            )
+            .await,
+        );
+        let request = settings(&app, "longhorn", &values).await;
+        assert_eq!(
+            request.pointer("/settingsVersions/longhorn~1longhorn"),
+            Some(&Value::Null)
+        );
+        let step = review(&app, "longhorn", &request).await;
+        let missing = json!({"action":"install","values":values});
+        changed(apply_step(&app, "longhorn", &catalog_version(), &missing, &step).await);
+        assert_eq!(written_kinds(&cluster), Vec::<String>::new());
+        save_copies(&app, 3).await;
+        let before = written_kinds(&cluster);
+        changed(send(&app, "POST", path, Some(&request)).await);
+        changed(apply_step(&app, "longhorn", &catalog_version(), &request, &step).await);
+        assert_eq!(written_kinds(&cluster), before);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_with_the_same_values_needs_another_review() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        save_copies(&app, 1).await;
+        let request = settings(&app, "longhorn", &longhorn(1, true)).await;
+        let mut config = dynamic(&cluster, "HelmChartConfig", "longhorn").unwrap();
+        *config.pointer_mut("/metadata/uid").unwrap() = json!("replaced");
+        put(&cluster, config);
+        changed(component(&app, "longhorn", "plan", "", request).await);
+    }
+
+    #[tokio::test]
+    async fn a_config_created_outside_zeabur_stops_a_first_save() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let request = settings(&app, "longhorn", &longhorn(1, true)).await;
+        put(
+            &cluster,
+            json!({"apiVersion":"helm.cattle.io/v1","kind":"HelmChartConfig",
+            "metadata":{"name":"longhorn","namespace":"kube-system","resourceVersion":"8"},
+            "spec":{"values":{"defaultSettings":{"defaultReplicaCount":3}}}}),
+        );
+        changed(component(&app, "longhorn", "plan", "", request).await);
+        assert_eq!(written_kinds(&cluster), Vec::<String>::new());
+    }
+
+    fn kubectl_config(cluster: &MemoryCluster) -> Value {
+        let mut config = dynamic(cluster, "HelmChartConfig", "longhorn").unwrap();
+        *config.pointer_mut("/metadata/resourceVersion").unwrap() = json!("9");
+        *config
+            .pointer_mut("/spec/values/defaultSettings/defaultReplicaCount")
+            .unwrap() = json!(3);
+        config
+    }
+
+    #[tokio::test]
+    async fn a_kubectl_edit_is_safe_even_after_the_dry_run() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        save_copies(&app, 1).await;
+        let request = settings(&app, "longhorn", &longhorn(1, true)).await;
+        let step = review(&app, "longhorn", &request).await;
+        let other = kubectl_config(&cluster);
+        cluster.update(|s| {
+            s.before_writes
+                .insert("HelmChartConfig/longhorn".to_owned(), other.clone());
+        });
+        changed(apply_step(&app, "longhorn", &catalog_version(), &request, &step).await);
+        assert_eq!(
+            dynamic(&cluster, "HelmChartConfig", "longhorn"),
+            Some(other)
+        );
+        changed(component(&app, "longhorn", "plan", "", request).await);
+    }
+
+    #[tokio::test]
+    async fn a_first_save_cannot_replace_a_config_created_after_the_dry_run() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let request = settings(&app, "longhorn", &longhorn(1, true)).await;
+        let step = review(&app, "longhorn", &request).await;
+        let other = json!({"apiVersion":"helm.cattle.io/v1","kind":"HelmChartConfig",
+            "metadata":{"name":"longhorn","namespace":"kube-system","uid":"new","resourceVersion":"4"},
+            "spec":{"values":{"defaultSettings":{"defaultReplicaCount":3}}}});
+        cluster.update(|s| {
+            s.before_writes
+                .insert("HelmChartConfig/longhorn".to_owned(), other.clone());
+        });
+        changed(apply_step(&app, "longhorn", &catalog_version(), &request, &step).await);
+        assert_eq!(
+            dynamic(&cluster, "HelmChartConfig", "longhorn"),
+            Some(other)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_and_the_next_step_accept_the_settings_just_written() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let values = json!({"cert-manager":{"releases":{"cert-manager":{"replicaCount":2}}}});
+        let request = settings(&app, "cert-manager", &values).await;
+        let step = review(&app, "cert-manager", &request).await;
+        let version = catalog_version();
+        let apply = || apply_step(&app, "cert-manager", &version, &request, &step);
+        let (status, first) = apply().await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let (status, retry) = apply().await;
+        assert_eq!(status, StatusCode::OK, "{retry}");
+        assert_eq!(retry.get("written"), Some(&json!([])));
+        chart_installed(&cluster);
+        let next = review(&app, "cert-manager", &request).await;
+        let (status, applied) = apply_step(&app, "cert-manager", &version, &request, &next).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert!(dynamic(&cluster, "ClusterIssuer", "letsencrypt").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_change_to_the_second_release_stops_the_first_too() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        let values = json!({"cloudnative-pg":{"releases":{
+            "cloudnative-pg":{"replicaCount":2}, "plugin-barman-cloud":{"replicaCount":2}
+        }}});
+        let request = settings(&app, "cloudnative-pg", &values).await;
+        let step = review(&app, "cloudnative-pg", &request).await;
+        put(
+            &cluster,
+            json!({"apiVersion":"helm.cattle.io/v1","kind":"HelmChartConfig",
+            "metadata":{"name":"plugin-barman-cloud","namespace":"kube-system","uid":"other","resourceVersion":"2",
+                "labels":{(MANAGED_BY):MANAGED_BY_ZEABUR,(COMPONENT):"cloudnative-pg"}},
+            "spec":{"values":{"replicaCount":3}}}),
+        );
+        changed(apply_step(&app, "cloudnative-pg", &catalog_version(), &request, &step).await);
+        assert_eq!(written_kinds(&cluster), Vec::<String>::new());
     }
 
     /// The cert-manager chart after `manager` changed `spec.version`, which it now owns.
@@ -1199,8 +2026,7 @@ mod tests {
     async fn a_removal_deletes_the_settings_config_and_one_without_a_layer_has_none() {
         let cluster = cluster();
         let app = app(&cluster, false);
-        let (status, applied) =
-            velero(&app, "apply", &velero_values(&json!("backups"), CLOUD)).await;
+        let (status, applied) = velero(&app, "apply", &velero_values()).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         assert!(dynamic(&cluster, "HelmChartConfig", "velero").is_some());
         let configs = |plan: &Value| -> Vec<(String, String)> {
@@ -1238,8 +2064,7 @@ mod tests {
         let cluster = cluster();
         put(&cluster, config_crd(false));
         let app = app(&cluster, false);
-        let (status, refused) =
-            velero(&app, "plan", &velero_values(&json!("backups"), CLOUD)).await;
+        let (status, refused) = velero(&app, "plan", &velero_values()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert!(
             refused["detail"]
@@ -1257,36 +2082,32 @@ mod tests {
     async fn changed_values_are_written_after_a_failed_release() {
         let cluster = cluster();
         let app = app(&cluster, false);
-        let credentials = || {
-            cluster
-                .inspect(|s| s.secret_values.get("velero/velero-credentials").cloned())
-                .flatten()
+        let version = catalog_version();
+        let values = |key: &str| {
+            json!({"action":"install", "values":{"tailscale-operator":{"secrets":{
+                  "tailscale/operator-oauth/client_id":"app",
+                  "tailscale/operator-oauth/client_secret":key
+            }}}})
         };
-        let values = |secret: &str| {
-            velero_values(
-                &json!("backups"),
-                &format!("[default]\naws_access_key_id=a\naws_secret_access_key={secret}\n"),
-            )
-        };
-        let (status, applied) = velero(&app, "apply", &values("old")).await;
+        let install =
+            |key: &str| component(&app, "tailscale-operator", "apply", &version, values(key));
+        let (status, applied) = install("old").await;
         assert_eq!(status, StatusCode::OK, "{applied}");
-        let mut chart = dynamic(&cluster, "HelmChart", "velero").unwrap();
+        let mut chart = dynamic(&cluster, "HelmChart", "tailscale-operator").unwrap();
         chart["status"] = json!({"conditions": [
             {"type": "Failed", "status": "True", "message": "the release failed"},
         ]});
         put(&cluster, chart);
-        let (_, planned) = velero(&app, "plan", &values("old")).await;
-        assert_eq!(states(&planned), ["velero failed"], "{planned}");
-
-        let (status, applied) = velero(&app, "apply", &values("new")).await;
+        let (_, planned) =
+            component(&app, "tailscale-operator", "plan", &version, values("old")).await;
+        assert_eq!(states(&planned), ["tailscale-operator failed"], "{planned}");
+        let (status, applied) = install("new").await;
         assert_eq!(status, StatusCode::OK, "{applied}");
-        let written = credentials().expect("the credentials Secret");
-        assert!(
-            written
-                .values()
-                .any(|v| String::from_utf8_lossy(v).contains("=new")),
-            "{written:?}"
-        );
+        let written = cluster
+            .inspect(|s| s.secret_values.get("tailscale/operator-oauth").cloned())
+            .flatten()
+            .unwrap();
+        assert_eq!(written["client_secret"], b"new");
     }
 
     #[tokio::test]
@@ -1413,6 +2234,48 @@ mod tests {
         }
     }
 
+    /// cert-manager is ready before its webhook listens, and kube-apiserver calls the webhook for
+    /// the issuer of the second step.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_waits_for_the_webhook_of_the_step_before() {
+        let refused = Status::new(
+            500,
+            "InternalError",
+            "Internal error occurred: failed calling webhook \"webhook.cert-manager.io\": failed to \
+             call webhook: Post \"https://cert-manager-webhook.cert-manager.svc:443/validate?timeout=30s\": \
+             dial tcp 10.43.7.12:443: connect: connection refused",
+        );
+        for (listens_after, expected) in [
+            (10, StatusCode::OK),
+            (600, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let cluster = cluster();
+            let app = app(&cluster, false);
+            call(&app, "apply", "install", &catalog_version()).await;
+            chart_installed(&cluster);
+            cluster.update(|s| {
+                s.admission_refusals.insert(
+                    "ClusterIssuer/letsencrypt-staging".to_owned(),
+                    refused.clone(),
+                );
+            });
+            let version = catalog_version();
+            let listens = async {
+                tokio::time::sleep(Duration::from_secs(listens_after)).await;
+                cluster.update(|s| s.admission_refusals.clear());
+            };
+
+            let ((status, answer), ()) =
+                tokio::join!(call(&app, "apply", "install", &version), listens);
+
+            assert_eq!(status, expected, "{answer}");
+            if expected != StatusCode::OK {
+                assert_eq!(answer["kind"], "cluster-error", "{answer}");
+                assert_eq!(answer["kubernetes"]["message"], refused.message);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_delete_that_finds_the_object_gone_counts_as_done() {
         let cluster = cluster();
@@ -1467,17 +2330,22 @@ mod tests {
         assert_eq!(written_kinds(&cluster), before);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_step_two_tabs_ask_for_is_written_once() {
         let cluster = cluster();
         let app = app(&cluster, false);
-        let request = json!({"action": "install"});
         let (_, plan) = call(&app, "plan", "install", "").await;
+        let request = json!({"action": "install", "settingsVersions":versions(&plan)});
         let step = reviewed(&plan, "cert-manager/cert-manager");
         let version = catalog_version();
-        let tab = || apply_step(&app, "cert-manager", &version, &request, &step);
-
-        let answers = <[_; 2]>::from(tokio::join!(tab(), tab()));
+        let body = step_body(&version, &request, &step);
+        let answers = crate::common::apply_together(
+            &app,
+            "/api/v1/cluster/components/cert-manager/apply",
+            &body,
+            2,
+        )
+        .await;
 
         assert_eq!(written_kinds(&cluster), ["Namespace", "HelmChart"]);
         for (status, applied) in answers {
@@ -1487,7 +2355,7 @@ mod tests {
 
         // A tab left behind asks for it again once a later step is due.
         chart_installed(&cluster);
-        let (_, late) = tab().await;
+        let (_, late) = apply_step(&app, "cert-manager", &version, &request, &step).await;
         assert_eq!(late["written"], json!([]));
         assert_eq!(late["plan"]["next"], "cert-manager/issuers");
         assert!(dynamic(&cluster, "ClusterIssuer", "letsencrypt").is_none());
@@ -1511,7 +2379,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         };
-        let patience = std::time::Duration::from_secs(10);
+        let patience = Duration::from_secs(10);
         tokio::time::timeout(patience, written(1)).await.unwrap();
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
@@ -1539,6 +2407,7 @@ mod tests {
 
         let restarted = app(&cluster, false);
         let (_, plan) = call(&restarted, "plan", "install", "").await;
+        progress_is(&plan, "lostAnswer");
         assert_eq!(plan["next"], "cert-manager/cert-manager");
         let (status, applied) = call(&restarted, "apply", "install", &catalog_version()).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -1552,7 +2421,7 @@ mod tests {
         let (_, plan) = call(&app, "plan", "install", "").await;
         let mut step = reviewed(&plan, "cert-manager/cert-manager");
         (step["writes"].as_array_mut().unwrap()).retain(|w| w["kind"] != "HelmChart");
-        let request = json!({"action": "install"});
+        let request = json!({"action": "install", "settingsVersions":versions(&plan)});
 
         let (status, problem) =
             apply_step(&app, "cert-manager", &catalog_version(), &request, &step).await;
@@ -1561,6 +2430,35 @@ mod tests {
         let detail = problem["detail"].as_str().unwrap();
         assert!(detail.contains("HelmChart cert-manager"), "{detail}");
         assert_eq!(written_kinds(&cluster), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_reviewed_removal_never_deletes_another_object_of_the_same_name() {
+        let cluster = cluster();
+        let app = app(&cluster, false);
+        call(&app, "apply", "install", &catalog_version()).await;
+        chart_installed(&cluster);
+        call(&app, "apply", "install", &catalog_version()).await;
+        let (_, plan) = call(&app, "plan", "remove", "").await;
+        let id = plan["next"].as_str().unwrap();
+        let step = reviewed(&plan, id);
+        let deleted = &step["writes"][0];
+        assert_eq!(deleted["op"], "delete", "{plan}");
+        cluster.update(|s| {
+            let again = (s.dynamic.iter_mut())
+                .find(|o| o.metadata.name.as_deref() == deleted["name"].as_str())
+                .unwrap();
+            again.metadata.uid = Some("made-again".to_owned());
+        });
+        let before = written_kinds(&cluster);
+
+        let request = json!({"action": "remove"});
+        let (status, problem) =
+            apply_step(&app, "cert-manager", &catalog_version(), &request, &step).await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["summary"]["key"], "problem.summary.replaced");
+        assert_eq!(written_kinds(&cluster), before);
     }
 
     #[tokio::test]
@@ -2020,10 +2918,10 @@ mod tests {
                 namespace: Some("zeabur".to_owned()),
                 ..zeabur_api::Settings::default()
             })
-            .with_terminals(&cluster)
+            .with_service_account(&cluster)
             .with_catalog(Arc::<Asked>::clone(&asked))
             .router();
-        tokio::time::timeout(std::time::Duration::from_secs(5), asked.0.notified())
+        tokio::time::timeout(Duration::from_secs(5), asked.0.notified())
             .await
             .expect("the catalog is read at start");
     }
@@ -2246,8 +3144,23 @@ mod tests {
         assert_eq!(values["deployment"], Value::Null);
     }
 
+    fn remove_release(cluster: &MemoryCluster, name: &str) {
+        cluster.update(|s| {
+            s.dynamic
+                .retain(|o| o.metadata.name.as_deref() != Some(name));
+        });
+    }
+
+    fn deployed(cluster: &MemoryCluster, namespace: &str, name: &str) {
+        put(
+            cluster,
+            json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":format!("sh.helm.release.v1.{name}.v1"),"namespace":namespace,"labels":{"owner":"helm","name":name,"status":"deployed","version":"1"}}}),
+        );
+    }
+
     /// helm-controller installs the packaged Traefik with its config, after Zeabur's writes.
     fn traefik_installed(cluster: &MemoryCluster) {
+        deployed(cluster, "kube-system", "traefik");
         let mut chart = dynamic(cluster, "HelmChart", "traefik").unwrap();
         chart["status"] = json!({"jobName": "helm-install-traefik"});
         put(cluster, chart);
@@ -2691,6 +3604,16 @@ mod tests {
             "{plan}"
         );
 
+        // Nothing says whether a store that does not read restarts.
+        let mut odd = dynamic(&cluster, "Dragonfly", "cache").unwrap();
+        let read = odd.clone();
+        odd["spec"]["replicas"] = json!("one");
+        put(&cluster, odd);
+        let (status, refused) = call_for(&app, "dragonfly-operator", "plan", "install", "").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert!(refused.to_string().contains("Dragonfly cache"), "{refused}");
+        put(&cluster, read);
+
         let image = &release_of(&plan, "dragonfly-operator")["catalog"]["dragonflyImage"];
         assert!(image.is_string());
         let mut chart = dynamic(&cluster, "HelmChart", "dragonfly-operator").unwrap();
@@ -2769,6 +3692,12 @@ mod tests {
             })),
             "{plan}"
         );
+
+        // Nothing says whether a database that does not read restarts.
+        put(&cluster, postgres("odd", json!({"instances": "one"})));
+        let (status, refused) = call_for(&app, "cloudnative-pg", "plan", "install", "").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{refused}");
+        assert!(refused.to_string().contains("Cluster odd"), "{refused}");
     }
 
     /// A HelmChart Zeabur wrote for `release` of cloudnative-pg.
@@ -2950,7 +3879,9 @@ mod tests {
     async fn a_store_keeps_its_disk_or_gets_a_larger_one_where_the_class_expands() {
         let (_, app) = with_store("VMSingle", "5Gi", "5Gi", true);
         assert_eq!(metrics_disk(&app, "5Gi").await, json!([]));
-        assert_eq!(metrics_disk(&app, "5120Mi").await, json!([]));
+        assert_eq!(metrics_disk(&app, "5120Mi").await[0]["at"], METRICS_DISK);
+        let (_, same) = with_store("VMSingle", "1024Gi", "1024Gi", false);
+        assert_eq!(metrics_disk(&same, "1Ti").await, json!([]));
         assert_eq!(metrics_disk(&app, "10Gi").await, json!([]));
         let (_, app) = with_store("VMSingle", "5Gi", "5Gi", false);
         assert_eq!(metrics_disk(&app, "5Gi").await, json!([]));
@@ -2993,7 +3924,7 @@ mod tests {
         assert!(plan.get("next").is_none(), "{plan}");
 
         let step = json!({
-            "action": "install", "catalogVersion": catalog_version(), "step": plan["steps"][0],
+            "action": "install", "catalogVersion": catalog_version(), "step": plan.pointer("/steps/0"), "settingsVersions":versions(&plan),
         });
         let path = "/api/v1/cluster/components/victoria-logs/apply";
         let (status, refused) = send(&app, "POST", path, Some(&step)).await;
@@ -3045,6 +3976,38 @@ mod tests {
             "{release}"
         );
         assert_eq!(release["write"], false);
+        let request = json!({"action":"install","settingsVersions":versions(&plan),
+            "values":{"victoria-logs":{"releases":{"logs":{"storageClass":"slow"}}}}});
+        let mut object = dynamic(&cluster, "VLSingle", "victoria-logs").unwrap();
+        object
+            .get_mut("metadata")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("resourceVersion".to_owned(), json!("12"));
+        object
+            .as_object_mut()
+            .unwrap()
+            .insert("status".to_owned(), json!({"ready":true}));
+        put(&cluster, object.clone());
+        let check = || component(&app, "victoria-logs", "plan", "", request.clone());
+        let (status, refreshed) = check().await;
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        assert_eq!(
+            release_of(&refreshed, "logs").pointer("/settingsVersion/resourceVersion"),
+            Some(&json!("12"))
+        );
+        let upgrade = json!({"action":"install","settingsVersions":versions(&refreshed)});
+        *object
+            .pointer_mut("/metadata/annotations/catalog.zeabur.com~1inputs")
+            .unwrap() = json!(json!({"storageClass":"other"}).to_string());
+        put(&cluster, object.clone());
+        changed(check().await);
+        *object
+            .pointer_mut("/metadata/annotations/catalog.zeabur.com~1inputs")
+            .unwrap() = json!("{}");
+        put(&cluster, object);
+        changed(component(&app, "victoria-logs", "plan", "", upgrade).await);
     }
 
     #[tokio::test]

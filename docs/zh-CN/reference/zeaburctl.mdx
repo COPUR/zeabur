@@ -18,7 +18,7 @@ brew install zeabur-oss/tap/zeaburctl
 brew install zeabur-oss/tap/zeaburctl-beta
 ```
 
-也可以按照[发行文件与验证](./releases.mdx)下载适合操作系统和处理器的可执行文件。Windows 请下载 `zeaburctl-v<version>-windows-amd64.zip`，解压出 `zeaburctl.exe`，在 PowerShell 或命令提示符中运行。有新版本时，`zeaburctl` 每天最多输出一行提醒。这项检查会发送什么、如何关闭，见[检查更新](./telemetry.mdx#检查更新)。
+也可以按照[发行文件与验证](./releases.mdx)下载适合操作系统和处理器的可执行文件。Windows 请下载 `zeaburctl-v<version>-windows-amd64.zip`，解压出 `zeaburctl.exe`，在 PowerShell 或命令提示符中运行。有新版本时，`zeaburctl` 会输出一行提醒。这项检查会发送什么、如何关闭，见[检查更新](./telemetry.mdx#检查更新)。
 
 ## 命令
 
@@ -29,11 +29,12 @@ zeaburctl ui --context production --no-browser
 zeaburctl doctor --context production --output json
 zeaburctl lint --namespace shop --output json
 zeaburctl up ./site --project shop --service site
+zeaburctl ai-builder get
 zeaburctl components export cert-manager
 zeaburctl templates export miniflux --project shop --set domain=rss.example.com --set clusterIssuer=letsencrypt
 ```
 
-`ui`、`doctor`、`lint`、`up`、`templates export` 都接受 `--context`。省略时使用 kubeconfig 的当前 context，命令不会修改 kubeconfig。
+`ui`、`doctor`、`lint`、`up`、`ai-builder`、`templates export` 都接受 `--context`。省略时使用 kubeconfig 的当前 context，命令不会修改 kubeconfig。
 
 | 命令 | 结果 | 会修改什么 |
 |---|---|---|
@@ -41,11 +42,12 @@ zeaburctl templates export miniflux --project shop --set domain=rss.example.com 
 | `doctor` | 检查集群版本、组件和 Zeabur Identity 配置 | 仅读取，不修改配置 |
 | `lint` | 列出 Namespace 和集群缺少什么，以及服务为什么出问题 | 仅读取 |
 | `up` | 将文件夹上传到通过文件夹创建的服务，并开始构建 | 修改该服务的 Build，将文件夹推送到 registry |
+| `ai-builder` | 显示 AI 构建的设置，以及哪些项目可以使用 | 加上 `--apply` 才会保存或移除设置和项目的密钥 |
 | `components export` | 输出安装 Zeabur Catalog 组件的 manifest 或 Helm 命令 | 不连接集群，不做任何修改 |
 | `templates export` | 输出部署 Zeabur Catalog 模板时写入项目的对象 | 只读取集群来检查模板需要的组件，不做任何修改 |
 | `telemetry status` | 显示 `zeaburctl ui` 是否发送事件，以及由哪个设置决定 | 不连接集群，不做任何修改 |
 | `telemetry disable`、`telemetry enable` | 退出或加入体验计划 | 在这台电脑的 `config.yaml` 中写入 `telemetry: false` 或 `true` |
-| `telemetry reset` | 删除 `zeaburctl ui` 为体验计划保存的随机代码 | 不连接集群，不做任何修改 |
+| `telemetry reset` | 删除 `zeaburctl ui` 为体验计划保存的随机代码 | 不连接集群 |
 
 ## 输出和错误
 
@@ -175,16 +177,17 @@ zeaburctl up [文件夹] [--project <项目>] [--service <服务>]
 ### 需要什么
 
 - 集群已安装 Zeabur Builder。未安装时，命令会在上传前停止，请改用镜像部署。
+- 集群已安装 Keel，构建完成后才会自动部署。命令不会检查是否已安装。未安装时，构建完成后在服务的**部署记录**中点击**部署最新镜像**，检查变更后应用。
 - `kube-public` Namespace 中有 Zeabur 开源版 chart 创建的 `zeabur-info` 配置文件。命令从这里读取 registry 的地址，已登录集群的用户都能读取。没有这个配置文件时，命令无法创建新服务，也不会转发端口。
 - 能连接 registry。如果 registry 位于集群中（例如 `zot.zot.svc:5000`），命令会通过 Kubernetes API 转发端口，类似 `kubectl port-forward`。这需要 registry 所在 Namespace 的 `get services`、`list endpointslices` 和 `pods/portforward` 的 `get`、`create` 权限，任何项目的开发者都有，见[构建用 registry 中的镜像](./permissions.mdx#构建用-registry-中的镜像)。命令使用 Zeabur Builder 向所有已登录用户公开的 CA 来验证 registry 的证书。
 
 ### 选择项目与服务
 
-未提供 `--project` 时，命令使用 kubeconfig context 的 Namespace，并打印使用的是哪个项目。令牌只在一个项目中有角色时，API 令牌的 kubeconfig 就会设置这个 Namespace。context 没有设置 Namespace 时，命令会在终端中让你从列表中选择项目。如果未提供 `--service`，命令会询问服务名称，默认使用文件夹名称。
+未提供 `--project` 时，命令使用 kubeconfig context 的 Namespace，并打印使用的是哪个项目。令牌只在一个项目中有角色时，API 令牌的 kubeconfig 就会设置这个 Namespace。context 没有设置 Namespace 时，只有一个项目就直接使用，有多个就在终端中让你从列表选择。如果未提供 `--service`，命令会询问服务名称，默认使用文件夹名称。
 
-如果服务不存在，命令会在创建前询问一次。添加 `--yes` 可以跳过这次确认。
+如果服务不存在，命令会在创建前询问一次。添加 `--yes` 可以跳过这次确认。直接按 Enter 接受建议的答案。在任意提示下按 Ctrl+D 结束输入都会取消命令，退出码为 `2`，不会创建服务或上传文件夹。
 
-在脚本或 CI 中运行时，命令不会询问。你必须通过 `--service` 指定服务；context 没有设置 Namespace 时，还要通过 `--project` 指定项目。如果服务不存在，要添加 `--yes` 才会创建；不加时，命令以 `4` 退出，什么都不创建。
+在脚本或 CI 中运行时，命令不会询问。你必须通过 `--service` 指定服务；context 没有设置 Namespace，并且有多个项目时，才需要用 `--project` 指定项目。如果服务不存在，要添加 `--yes` 才会创建；不加时，命令以 `4` 退出，什么都不创建。
 
 新服务的内容与网页“上传文件夹”创建的服务相同，包含 Build 和 Deployment。如果提供了 `--port`，还会创建 Service，并设置 `PORT` 环境变量。如果未提供端口，服务就不接受连接。默认构建方式为 `railpack`，也可以通过 `--method dockerfile` 改用 Dockerfile。
 
@@ -198,30 +201,63 @@ zeaburctl up [文件夹] [--project <项目>] [--service <服务>]
 
 上传依次分为三步：
 
-1. 向 Build 请求上传令牌。这是一份变更方案，会直接应用。
-2. 从这台计算机将压缩包推送到 registry。
-3. 将 digest 写入 Build，开始构建。这也是一份变更方案，会直接应用。
+1. 为服务创建一个 `BuildRun`。这是一份变更方案，会直接应用。如果是新服务，同一份方案也会创建服务。
+2. 最多等待 60 秒，直到 Zeabur Builder 准备好接收压缩包。
+3. 从这台计算机将压缩包推送到 registry，Zeabur Builder 随后开始构建。
 
-这些变更方案与网页使用的相同。运行命令即表示你确认应用，命令不会再次询问。如果需要创建新服务，创建服务的变更方案中已包含上传令牌请求。
+这份变更方案与网页使用的相同。运行命令即表示你确认应用，命令不会再次询问。
 
-接着命令最多等待 60 秒，找到构建这个 digest 的 BuildRun，并输出它的名称。如果同一个文件夹之前上传过，找到的就是之前那次 BuildRun。命令不会等待构建完成。添加 `--output json` 时，命令会在 stdout 输出一个 JSON 对象：
+命令不会等待构建完成。添加 `--output json` 时，命令会在 stdout 输出一个 JSON 对象：
 
 ```json
-{"project": "shop", "service": "site", "digest": "sha256:…", "buildRun": {"name": "site-x7k2p", "namespace": "shop"}}
+{"project": "shop", "service": "site", "digest": "sha256:…", "buildRun": {"name": "site-manual-1230130407", "namespace": "shop"}}
 ```
 
-60 秒内没有找到这样的 BuildRun 时，`buildRun` 为 `null`。使用 `kubectl get buildruns.builder.zeabur.com <name> --namespace shop` 跟踪构建。
+使用 `kubectl get buildruns.builder.zeabur.com <name> --namespace shop` 跟踪构建。
 
 ### 选项
 
 | 选项 | 默认值与用途 |
 |---|---|
-| `--project <项目>` | 服务所在的已有项目，默认为 kubeconfig context 的 Namespace。context 没有设置时，在终端中从列表选择，脚本与 CI 中必填 |
+| `--project <项目>` | 服务所在的已有项目，默认为 kubeconfig context 的 Namespace。context 没有设置时，只有一个项目就直接使用，有多个就在终端中从列表选择；有多个时，脚本与 CI 中必填 |
 | `--service <服务>` | 服务名称。省略时在终端中询问，默认使用文件夹名称，脚本与 CI 中必填 |
 | `--context <名称>` | 默认使用 kubeconfig 的当前 context |
 | `--method railpack\|dockerfile` | 新服务的构建方式，默认为 `railpack` |
 | `--port <端口>` | 新服务接收连接的端口，同时配置 Service 和 `PORT` 环境变量。省略时不接受连接 |
 | `--yes` | 直接创建不存在的服务，不再询问。在脚本和 CI 中要创建服务时必填 |
+
+## `ai-builder`
+
+选择由哪个模型为没有 Dockerfile 的项目编写 Dockerfile，以及哪些项目可以使用。需要 Zeabur Builder 0.4 或更高版本。
+
+请将示例中的 `MODEL` 换成模型名称，并把 API 密钥保存到 `~/ai-builder-key` 文件。也可以用 `--key-file -` 从标准输入读取密钥。请把密钥放在应用文件夹外，以免运行 `zeaburctl up` 时一起上传。
+
+```sh
+zeaburctl ai-builder get
+zeaburctl ai-builder set --provider openai --model MODEL --project blog --project shop --key-file ~/ai-builder-key
+zeaburctl ai-builder remove
+```
+
+运行 `set` 时，请列出所有可以使用 AI 构建的项目。保存后，Zeabur 开源版会为所有未列出的项目关闭 AI 构建，并删除保存在这些项目中的密钥。要为所有项目关闭 AI 构建，请用 `--no-projects`。如果 AI 构建用其他方式登录，例如服务账号，请在那里修改权限，或用 `--use-api-key` 和 `--key-file` 改用 API 密钥。
+
+必须有权修改所有项目的 AI 构建设置。
+
+`set` 和 `remove` 只会列出变更。确认后，在同一个命令中加上 `--apply` 再运行一次，就会重新检查集群、列出变更并立即应用。
+
+- 保存中途停止时，命令会说明哪些已经保存。解决问题或不列出那个项目后，再运行一次即可完成。如果只更换密钥，停止前已经保存的项目会直接改用新密钥。
+- 更换密钥期间开始的 AI 构建可能会失败，遇到时请重新构建。
+- 添加项目、更换服务商或地址，或项目里没有密钥时，需要再次提供密钥。其他情况运行 `set` 时不用加 `--key-file`。
+- `remove` 会列出移除后无法构建的服务，以及无法完整检查的项目。Zeabur 开源版会先移除 AI 构建，再删除项目里的密钥。如果还有密钥留着，请再运行一次 `remove --apply`。
+
+### 接管 Helm 保留的设置
+
+升级到 Zeabur Builder 0.4 后，如果 `get` 仍显示由 Helm 管理，请将 release 名称和命名空间填入 `helm get manifest RELEASE -n NAMESPACE` 并运行。确认清单中已经没有名为 `agent` 的 `ClusterBuilder`，也没有其他工具管理它，再移除 Helm 的注解和标签。
+
+```sh
+kubectl annotate clusterbuilder agent meta.helm.sh/release-name- meta.helm.sh/release-namespace- helm.sh/resource-policy-
+kubectl label clusterbuilder agent app.kubernetes.io/managed-by-
+zeaburctl ai-builder get
+```
 
 ## `components export`
 
@@ -229,7 +265,7 @@ zeaburctl up [文件夹] [--project <项目>] [--service <服务>]
 zeaburctl components export <id>... [--format helmchart|helm|flux|argocd]
 ```
 
-输出安装 Catalog 组件所需的内容。可以一次写多个组件，内容依次接在一起。内容来自 zeaburctl 内置的 Catalog，版本和配置值均已固定。命令不连接集群，因此无需 `--context`。
+输出安装 Catalog 组件所需的内容。可以一次写多个组件，内容依次接在一起。命令会下载 Zeabur Catalog，版本和配置值均已固定。命令不连接集群，因此无需 `--context`。
 
 | 选项 | 默认值与用途 |
 |---|---|
@@ -252,7 +288,7 @@ Zeabur OSS 从组件页安装的组件，你的设置值放在与 chart 同名�
 zeaburctl templates export <id> --project <项目> [--set <名称>=<值>]... [--context <名称>]
 ```
 
-模板部署到项目时会写入一组对象，这个命令以 YAML 输出它们，可以直接交给 `kubectl diff --server-side --field-manager zeabur-catalog` 和 `kubectl apply --server-side --field-manager zeabur-catalog`。这些对象与网页界面写入的相同，标签一样，`metadata.namespace` 为该项目。模板来自 zeaburctl 内置的 Catalog。
+模板部署到项目时会写入一组对象，这个命令以 YAML 输出它们，可以直接交给 `kubectl diff --server-side --field-manager zeabur-catalog` 和 `kubectl apply --server-side --field-manager zeabur-catalog`。这些对象与网页界面写入的相同，标签一样，`metadata.namespace` 为该项目。命令会从 Zeabur Catalog 下载模板。
 
 | 选项 | 用途 |
 |---|---|
@@ -295,7 +331,7 @@ zeaburctl telemetry reset
 ## 连接与权限问题
 
 - 找不到 context 或无法连接 Kubernetes API：检查 kubeconfig 的 context、API 地址与网络连接，再使用同一个 `--context` 重试。
-- 浏览器显示 `This link was already used or is not valid.`：重新运行 `zeaburctl ui`，打开新输出的完整链接。
+- 浏览器显示 `This link was already used or isn't valid.`：重新运行 `zeaburctl ui`，打开新输出的完整链接。
 - 无法读取部分列表：按照界面列出的 verb、resource 和 Namespace 申请权限。要切换 context，结束命令后使用新的 `--context` 重新运行。
 - 没有历史用量：确认 metrics store 地址、Service 端口和 `services/proxy` 权限。历史用量从 metrics store 开始收集时算起，此前的时段没有数据。
 

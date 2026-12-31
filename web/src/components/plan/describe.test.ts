@@ -1,7 +1,10 @@
 import { describe as group, test, expect } from "bun:test"
 
 import type { Schemas } from "@/api/client"
-import { actionOf, claimDataSaid, describe, failureOf, replaced } from "@/components/plan/describe"
+import { actionOf, claimDataSaid, describe } from "@/components/plan/describe"
+import { replaced } from "@/model/draft-review"
+import { failureOf } from "@/components/plan/failure"
+import { warningsSaid } from "@/components/plan/plan-dialog"
 import { translator, type Translate } from "@/i18n"
 import { en } from "@/i18n/en"
 import { zhTW } from "@/i18n/zh-TW"
@@ -15,6 +18,17 @@ const t: Translate = (key, ...args: unknown[]) =>
   args.length > 0 ? `${key}(${args.map(show).join(", ")})` : key
 
 const english = translator(en)
+
+test("when builds cannot be read the review explains what the plan omits", () => {
+  const warnings: Schemas.PlanWarning[] = [{ type: "buildsUnknown" }]
+  expect(warningsSaid(english, warnings)).toEqual([
+    {
+      text: "No permission to list all builds",
+      hint: "This service's build settings may stay behind. Ask a cluster administrator to delete them.",
+      health: "idle",
+    },
+  ])
+})
 
 type Plan = Pick<Schemas.PlanResponse, "objects" | "impact" | "warnings"> & {
   risk?: Schemas.Risk
@@ -67,8 +81,8 @@ const configMapEdit = (translate: Translate) =>
 
 group("describe", () => {
   test.each([
-    { downtime: false, line: "confirm.rolling(api)" },
-    { downtime: true, line: "confirm.interrupted(api)" },
+    { downtime: false, line: "restartAll.rolling(api)" },
+    { downtime: true, line: "restartAll.gap(api)" },
   ])("a restart says what the server answers: downtime $downtime", ({ downtime, line }) => {
     const rollout: Schemas.Rollout = { actions: ["roll"], downtime, workload: api }
     const d = describe(
@@ -189,7 +203,7 @@ group("describe", () => {
         }),
         pods({ api: { desired: 2, ready: 2 } }),
       )
-    const stops = "api 會先停止所有副本，再啟動新的。會有短暫的時間沒有副本提供服務。"
+    const stops = "api 會先停止再啟動，這段時間服務會中斷。"
     expect(described({ op: "restart", workload: api }).lines).toStrictEqual([stops])
     // The preview says it for the others, so they are not left out of it.
     const scaled = described({ op: "scale", workload: api, replicas: 3 })
@@ -287,6 +301,48 @@ group("describe", () => {
     expect(d.action).toBe("action.saveHealthChecks")
   })
 
+  test("a start command is said by its form, with the command before and after", () => {
+    const before: Schemas.StartCommand = { type: "shell", line: "npm start" }
+    const said = (set?: Schemas.StartCommand) => {
+      const changes = [{ op: "startCommand" as const, workload: api, set }]
+      return describe(t, { changes }, plan(), pods({}), undefined, () => before)
+    }
+    const script: Schemas.StartCommand = { type: "shell", line: "set -e\nnpm start" }
+    expect(said(script)).toMatchObject({
+      lines: ["confirm.start.shell(api)"],
+      commands: { "confirm.start.shell(api)": { before, after: script } },
+    })
+    expect(said({ type: "program", command: ["node"] }).lines).toEqual([
+      "confirm.start.program(api)",
+    ])
+    expect(said({ type: "program", args: ["--debug"] }).lines).toEqual(["confirm.start.args(api)"])
+    expect(said().commands).toEqual({ "confirm.start.own(api)": { before, after: undefined } })
+  })
+
+  test("a scheduled task's edit shows the command only when it changes", () => {
+    const task = { op: "editTask" as const, cronJob: "nightly" }
+    const said = (edit: Partial<Extract<Schemas.Change, { op: "editTask" }>>) =>
+      describe(t, { changes: [{ ...task, ...edit }] }, plan(), pods({})).commands
+    const command: Schemas.StartCommand = { type: "shell", line: "npm run cleanup" }
+    expect(said({ command })).toEqual({ "confirm.editTask(nightly)": { after: command } })
+    expect(said({ schedule: "0 3 * * *" })).toEqual({})
+  })
+
+  test("a warning that a command can leave the service down says what its rollout would", () => {
+    const changes: Schemas.Change[] = [{ op: "startCommand", workload: api }]
+    const rolls = plan({ objects: [templated("api")] })
+    expect(describe(t, { changes }, rolls, pods({})).lines).toEqual([
+      "confirm.start.own(api)",
+      "confirm.rolling(api)",
+    ])
+    const warnings: Schemas.PlanWarning[] = [
+      { type: "commandUnproven", workload: api, reason: "noReadinessProbe" },
+    ]
+    const warned = describe(t, { changes }, { ...rolls, warnings }, pods({}))
+    expect(warned.lines).toEqual(["confirm.start.own(api)"])
+    expect(warned.said).toContainEqual(api)
+  })
+
   test("resources name the values they set", () => {
     const d = describe(
       t,
@@ -325,6 +381,44 @@ group("describe", () => {
     )
     expect(d.lines).toStrictEqual(["confirm.removeDomain(shop.example.com, shop)"])
     expect(d.consequence).toBe(undefined)
+  })
+
+  test("pasted policies warn in the same place as other policies", () => {
+    const target = {
+      apiVersion: "networking.k8s.io/v1",
+      kind: "NetworkPolicy",
+      plural: "networkpolicies",
+      name: "web",
+    }
+    for (const blocks of [true, false]) {
+      const object = {
+        apiVersion: target.apiVersion,
+        kind: target.kind,
+        metadata: { name: target.name },
+        spec: { podSelector: {}, ingress: blocks ? [] : [{}] },
+      }
+      const other = { ...object, metadata: { name: "worker" } }
+      for (const policies of [[object], [object, other]]) {
+        const review = plan({
+          objects: policies.map((after) =>
+            plannedObject({ target: { ...target, name: after.metadata.name }, after }),
+          ),
+          risk: blocks
+            ? { level: "high", reasons: [{ reason: "isolates" }] }
+            : { level: "normal", reasons: [] },
+        })
+        const made: Schemas.Change[] = policies.map((policy) => ({ op: "create", object: policy }))
+        const pasted: Schemas.Change[] = policies.map((policy) => ({
+          op: "create",
+          yaml: JSON.stringify(policy),
+        }))
+        const expected = describe(t, { changes: made }, review, pods({}))
+        const actual = describe(t, { changes: pasted }, review, pods({}))
+        expect(actual.consequence).toBe(expected.consequence)
+        expect(actual.risk).toBe(expected.risk)
+        expect(actual.action).toBe(expected.action)
+      }
+    }
   })
 
   test("an isolating policy states its consequence first, for the service it was asked from", () => {
@@ -620,7 +714,7 @@ group("failureOf", () => {
         },
       }),
     )
-    expect(f.title).toBe("You can't change api.")
+    expect(f.title).toBe("You don't have permission to change api.")
     expect(f.description).toBe(
       "Send this to an admin. It grants only that permission, and only in this project.",
     )
@@ -660,7 +754,7 @@ group("failureOf", () => {
       "zh-TW",
       problem("changed", { detail: "Already written: x" }),
     )
-    expect(f.title).toBe("此物件在你檢查之後又有變更。")
+    expect(f.title).toBe("這個物件在你檢查之後又有變更。")
   })
 
   test("a refusal for a managing tool says where to change it, whatever the status and wording", () => {
@@ -799,7 +893,7 @@ group("deploying an uploaded folder", () => {
     {
       op: "createBuiltService",
       name: "site",
-      build: { source: { type: "upload", request: "u1" }, method: "railpack" },
+      build: { source: { type: "upload" }, method: "railpack" },
     },
   ]
 
@@ -822,10 +916,31 @@ group("changing or stopping a service's build", () => {
     expect(
       lines(set({ type: "git", url: "https://github.com/acme/site", access: { type: "public" } })),
     ).toContain("confirm.setBuild(site)")
-    expect(lines(set({ type: "upload", request: "u2" }))).toContain("confirm.setBuildUpload(site)")
+    expect(lines(set({ type: "upload" }))).toContain("confirm.setBuildUpload(site)")
     expect(lines(stop)).toContain("confirm.removeBuild(site)")
     expect(actionOf(t, { changes: stop })).toBe("action.stopBuilding")
   })
+})
+
+test("the review of build options names the variables and says when a value is gone", () => {
+  const changes: Schemas.Change[] = [
+    {
+      op: "buildOptions",
+      build: "site",
+      env: [
+        { op: "remove", name: "OLD" },
+        { op: "set", name: "TOKEN", value: "x" },
+      ],
+    },
+  ]
+  for (const reason of ["deletesKeys", "deletes"] as const) {
+    const risk: Schemas.Risk = { level: "high", reasons: [{ reason }] }
+    const d = describe(t, { changes }, plan({ risk }), pods({}))
+    expect(d.lines.join()).toContain(
+      "confirm.env(common.list([OLD]), , common.list([TOKEN]), site)",
+    )
+    expect(d.consequence).toContain("risk.deletesKeys")
+  }
 })
 
 group("a deleted claim's data", () => {
@@ -849,11 +964,12 @@ group("a deleted claim's data", () => {
     })
   })
 
-  test("says it is deleted, unless the cluster keeps it, when the policy cannot be read", () => {
+  test("says the files go with the claim when the policy was not read", () => {
+    expect(claimDataSaid(t, warning("Recycle"))).toEqual(claimDataSaid(t, warning("Delete")))
     const said = claimDataSaid(t, warning())
     expect(said).toEqual({ text: "warn.claimDataUnlessRetained(web-data)", kept: false })
     expect(claimDataSaid(translator(zhTW), warning()).text).toBe(
-      "磁碟 web-data 裡的檔案會一起刪除。如果叢集設定為保留，管理員還能救回檔案。",
+      "讀不到磁碟 web-data 的回收政策。除非政策是 Retain，檔案會一起刪除。要保留檔案，就先複製出來。",
     )
   })
 })
@@ -895,4 +1011,42 @@ test("a workload whose YAML is edited is not one that the plan also affects", ()
     describe(t, { changes }, plan({ objects: [edited], impact }), pods({})).lines
   expect(lines([api])).toStrictEqual(lines([]))
   expect(lines([api, web]).join()).toContain("confirm.alsoAffects")
+})
+
+test("a database removal identifies the resources and selector an administrator can list", () => {
+  const [warning] = warningsSaid(english, [
+    { type: "madeUnlisted", label: "app=db", resources: ["secrets", "deployments.apps"] },
+  ])
+  expect(warning?.text).toContain("secrets,deployments.apps -l app=db")
+})
+
+test("the disks that stay are named when the person can't list disks", () => {
+  const [warning] = warningsSaid(english, [
+    {
+      type: "claimsUnlisted",
+      target: { kind: "MariaDB", name: "db" },
+      claims: ["storage-db-0", "storage-db-maxscale-0"],
+    },
+  ])
+  expect(warning?.text).toContain("disks of db stay")
+  expect(warning?.text).toContain("storage-db-0 and storage-db-maxscale-0")
+})
+
+test("a rolling deployment with no readiness probe can send traffic too soon", () => {
+  const restart = (readinessProbe: boolean) =>
+    describe(
+      english,
+      { changes: [{ op: "restart", workload: api }] },
+      plan({
+        objects: [templated("api")],
+        preview: {
+          rollouts: [
+            { workload: api, actions: ["roll"], replicas: 1, downtime: false, readinessProbe },
+          ],
+        } as Schemas.Preview,
+      }),
+      pods({}),
+    ).lines.join(" ")
+  expect(restart(false)).toContain("without a readiness check")
+  expect(restart(true)).toContain("keep the old replica")
 })

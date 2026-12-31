@@ -56,7 +56,7 @@ fn image<'a>(changes: &'a [Value], name: &str) -> &'a Value {
 }
 
 fn from_secret(name: &str, secret: &str, key: &str) -> Value {
-    json!({"name": name, "value": "", "valueFrom": {"secretName": secret, "key": key}})
+    json!({"name": name, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}})
 }
 
 const SHOP: &str = r#"
@@ -101,7 +101,10 @@ async fn services_reach_the_databases_an_operator_makes() {
 
     let web = image(&changes, "web");
     assert_eq!(web["host"], "web.example.com");
-    assert_eq!(web["args"], json!(["node", "server.js"]));
+    assert_eq!(
+        web["startCommand"],
+        json!({"type": "program", "command": [], "args": ["node", "server.js"]})
+    );
     let mut variables = web["variables"].as_array().unwrap().clone();
     let place = |name: &str| variables.iter().position(|v| v["name"] == name);
     assert!(place("REDIS_PASSWORD") < place("REDIS_URL"));
@@ -352,6 +355,29 @@ services:
     assert!(value("DATABASE_URL").contains(":$(MYSQLPASSWORD)@"));
     assert!(value("EVENTS_MONGO_URL").contains(":$(EVENTS_MONGOPASSWORD)@"));
     assert!(value("EVENTS_MONGO_URL").contains("authSource="));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "a variable as Compose writes it"
+)]
+async fn zero_replicas_need_a_choice_before_import() {
+    for field in [
+        "scale: 0",
+        "deploy: {replicas: 0}",
+        "scale: \"0\"",
+        "deploy: {replicas: \"${COUNT:-0}\"}",
+    ] {
+        let file = format!(
+            "services:\n  db:\n    image: postgres:16\n    volumes: [data:/data]\n    {field}"
+        );
+        for managed in [&[][..], &["db"][..]] {
+            let error = opened(&file, managed, &json!({})).await.unwrap_err();
+            assert_eq!(error.0.status, 400);
+            assert!(error.0.detail.contains("db") && error.0.detail.contains("pause"));
+        }
+    }
 }
 
 #[tokio::test]

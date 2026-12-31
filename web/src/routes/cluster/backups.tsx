@@ -3,7 +3,7 @@
 // Velero, one form turns backups on.
 import { useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { isStatus, toProblem, type Schemas, isUnread } from "@/api/client"
 import { backupProjectsQuery, clusterBackupsQuery, deletedBackupProjectsQuery } from "@/api/queries"
@@ -11,8 +11,8 @@ import { useOpenComponent } from "@/components/component-installs"
 import { gateOf, type Gate } from "@/components/gate"
 import { LoadingRows } from "@/components/page"
 import { Problem } from "@/components/problem"
-import { RefusedKinds } from "@/components/refused"
-import { useT } from "@/i18n"
+import { RefusedKinds, Unusable } from "@/components/refused"
+import { useT, type Translate } from "@/i18n"
 import { isNotInstalled, isRefused } from "@/lib/status"
 import {
   causeOf,
@@ -36,7 +36,7 @@ import { ProjectRestores } from "@/routes/cluster/backup-restore-rows"
 import { Settings, type Editing } from "@/routes/cluster/backup-settings"
 import { TurnOn } from "@/routes/cluster/backup-setup"
 import { ClusterFrame } from "@/routes/cluster/frame"
-import { Forbidden } from "@/routes/cluster/forbidden"
+import { Forbidden } from "@/components/cluster-forbidden"
 import { S3Destinations } from "@/routes/cluster/s3-destinations"
 
 type Data = Schemas.ClusterBackups
@@ -74,9 +74,27 @@ function BackupsBody({ backups }: { backups: UseQueryResult<Data> }) {
 }
 
 /** The projects and the deleted ones, and what of them could not be read. */
-function useProjects(installed: boolean) {
+function useProjects(installed: boolean, restores: Data["restores"]) {
   const live = useQuery(backupProjectsQuery)
   const deleted = useQuery({ ...deletedBackupProjectsQuery, enabled: installed })
+  // A restore can create a project after the first read following Apply.
+  const previous = useRef(restores)
+  const { refetch } = live
+  useEffect(() => {
+    const before = previous.current
+    previous.current = restores
+    if (
+      before !== restores &&
+      "items" in before &&
+      "items" in restores &&
+      before.items.some(
+        (r) =>
+          r.outcome === "running" &&
+          !restores.items.some((next) => next.name === r.name && next.outcome === "running"),
+      )
+    )
+      void refetch({ cancelRefetch: false })
+  }, [restores, refetch])
   return {
     live,
     deleted,
@@ -110,7 +128,7 @@ function Body({ data }: { data: Data }) {
   const open: OnPlan = (request, title, action) => setPlan({ request, title, action })
   const gate = gateOf("changeBackups", data.canChange, "cluster")
   const restoreGate = gateOf("restoreBackups", data.canRestore, "cluster")
-  const projects = useProjects(installed)
+  const projects = useProjects(installed, data.restores)
   const turnOn = useTurnOn(installed, setPlan)
   return (
     <>
@@ -223,10 +241,18 @@ function Installed({
 }) {
   const t = useT()
   const [editing, setEditing] = useState<Editing>()
-  const cause = causeOf(data, projects.rows, projects.live.isSuccess)
+  const cause = causeOf(
+    data,
+    projects.rows,
+    projects.live.isSuccess,
+    projects.deleted.data?.otherKey,
+  )
   const step = useStep(data, cause, onPlan, setEditing)
+  const denied = [gate, restoreGate].flatMap((g) => (g.open ? [] : [t(`gate.action.${g.action}`)]))
   const unreadable = unreadableObjects(data)
-  const stopped = !["ok", "running", "waiting", "data", "unknown"].includes(cause.kind)
+  const stopped = !["ok", "running", "waiting", "data", "unknown", "otherKey", "unread"].includes(
+    cause.kind,
+  )
   return (
     <>
       {cause.kind === "unknown" && projects.live.isPending ? (
@@ -239,8 +265,12 @@ function Installed({
             </p>
           ) : null}
           <RefusedKinds errors={data.errors} />
+          <Unusable errors={data.errors} />
         </CauseCard>
       )}
+      {denied.length > 0 ? (
+        <p className="type-meta text-secondary">{t("gate.askCluster", t("common.list", denied))}</p>
+      ) : null}
       <ProjectRestores data={data} gate={restoreGate} onPlan={onPlan} />
       <ProjectsSection
         projects={projects}
@@ -285,6 +315,12 @@ function ProjectsSection({
   )
 }
 
+/** Which backups were not searched for deleted projects. */
+const notSearched = (t: Translate, { otherKey, total, searched }: Schemas.DeletedProjects) => [
+  ...(otherKey ? [t("clusterBackups.table.otherKey")] : []),
+  ...(total > searched ? [t("clusterBackups.table.searched", searched, total)] : []),
+]
+
 /** Whether every deleted project was looked for. */
 function DeletedNote({ deleted }: { deleted: Projects["deleted"] }) {
   const t = useT()
@@ -297,9 +333,7 @@ function DeletedNote({ deleted }: { deleted: Projects["deleted"] }) {
       ? t("clusterBackups.table.deletedUnread", toProblem(deleted.error).detail)
       : undefined,
     ...(data?.errors ?? []).map((e) => t("clusterBackups.table.deletedUnread", e.message ?? "")),
-    data && data.total > data.searched
-      ? t("clusterBackups.table.searched", data.searched, data.total)
-      : undefined,
+    ...(data ? notSearched(t, data) : []),
   ].filter((note) => note !== undefined)
   return notes.map((note) => (
     <p key={note} className="type-meta text-secondary">

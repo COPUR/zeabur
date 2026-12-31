@@ -6,6 +6,9 @@ import type { PlanAsk, PlanHooks } from "@/components/plan/planner"
 import type { Reviewed } from "@/components/plan/replan"
 import type { Stopped } from "@/components/plan/stopped"
 
+/** What the page that asked does once `plan` is applied. */
+export type OnApplied = (plan: Pick<Schemas.PlanResponse, "objects">) => void
+
 export interface Open {
   project: string
   ask: PlanAsk
@@ -13,17 +16,16 @@ export interface Open {
   attempt: number
   /** The plan an apply refused because the project moved on since. */
   reviewed?: Reviewed
-  /** The write of that plan whose answer was lost. */
-  uncertain?: Schemas.AppliedObject
+  /** A draft already read this plan. */
+  initial?: Schemas.PlanResponse
   /** What the page that asked does once the change is applied, as it was when it asked. */
-  onApplied?: () => void
+  onApplied?: OnApplied
   hooks?: PlanHooks
 }
 
 /** What follows a plan, wherever it shows. */
-export type After = Pick<Open, "uncertain" | "onApplied" | "hooks">
+export type After = Pick<Open, "onApplied" | "hooks">
 
-/** What follows the plan made again: the lost answer was said once. */
 export const afterOf = ({ onApplied, hooks }: Open): After => ({ onApplied, hooks })
 
 let attempts = 0

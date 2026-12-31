@@ -3,7 +3,7 @@
 //! shows the result; a system namespace and a refused patch get typed problems.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::Router;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
@@ -16,7 +16,7 @@ mod tests {
     use zeabur_kube::{AccessRule, AccessRules, Identity, WriteBody};
 
     use crate::common::{app, apply_body, plan_and_apply, send};
-    use crate::support::{TestApi, resume_of};
+    use crate::support::TestApi;
 
     fn namespace(name: &str, labels: &Value) -> Namespace {
         serde_json::from_value(json!({"apiVersion": "v1", "kind": "Namespace",
@@ -90,16 +90,15 @@ mod tests {
         assert_eq!(writes[0].target.namespace, "");
         assert_eq!(
             writes[0].body,
-            WriteBody::JsonPatch(json!([
-                {"op": "test", "path": "/metadata/uid", "value": "uid-Namespace--shop"},
-                {"op": "test", "path": "/metadata/resourceVersion", "value": "5"},
-                {"op": "add", "path": "/metadata/labels/zeabur.com~1project", "value": "true"}
-            ]))
-        );
-        assert_eq!(
-            cluster.inspect(|s| s.dry_runs),
-            Some(2),
-            "the plan and the apply each dry-run the patch"
+            WriteBody::JsonPatch(
+                serde_json::from_value(json!([
+                    {"op": "test", "path": "/metadata/uid", "value": "uid-Namespace--shop"},
+                    {"op": "test", "path": "/metadata/resourceVersion", "value": "5"},
+                    {"op": "test", "path": "/metadata/labels", "value": {"team":"web"}},
+                    {"op": "add", "path": "/metadata/labels/zeabur.com~1project", "value": "true"}
+                ]))
+                .unwrap()
+            )
         );
 
         let (status, applied) = plan_and_apply(
@@ -521,30 +520,30 @@ mod tests {
     }
 
     /// Given a cluster that refuses objects in a namespace that does not exist, when a new project
-    /// is applied, then the Namespace is written first and every write inside it is dry-run after
-    /// that and before it is sent.
+    /// is planned, then only the Namespace is tried.
     #[tokio::test]
-    async fn a_new_projects_writes_are_each_dry_run_once_its_namespace_exists() {
+    async fn the_review_of_a_new_project_tries_only_its_namespace() {
         let cluster = cluster();
         cluster.update(|s| s.namespace_lifecycle = true);
         let app = app(&cluster);
-        let (status, applied) = plan_and_apply(
-            &app,
-            "my-app",
-            json!([{"op": "createProject", "displayName": "My app"}]),
-        )
-        .await;
+        let changes = json!([{"op": "createProject", "displayName": "My app"}]);
+        let plan = "/api/v1/projects/my-app/plan";
+        let (status, planned) = send(&app, "POST", plan, Some(&json!({"changes": changes}))).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        assert!(
+            planned["objects"].as_array().unwrap().len() > 1,
+            "{planned}"
+        );
+        let tried = cluster.inspect(|s| s.tried.iter().map(|t| t.target.kind.clone()).collect());
+        assert_eq!(tried, Some(vec!["Namespace".to_owned()]));
+        let (status, applied) = plan_and_apply(&app, "my-app", changes).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
-        let (writes, dry_runs) = cluster.inspect(|s| (s.writes.len(), s.dry_runs)).unwrap();
-        assert!(writes > 1, "{applied}");
-        assert_eq!(dry_runs, writes, "every write is dry-run first");
     }
 
     /// Given kube-apiserver made the new namespace's `default` ServiceAccount before the apply
-    /// reaches it, when the project is applied, then the dry run and the write patch its token
-    /// off instead of refusing the create.
+    /// reaches it, when the project is applied, then the same write turns its token off.
     #[tokio::test]
-    async fn a_new_project_whose_default_account_is_already_made_patches_it() {
+    async fn a_new_project_whose_default_account_is_already_made_changes_it() {
         let cluster = cluster();
         let app = app(&cluster);
         let changes = json!([{"op": "createProject", "displayName": "My app"}]);
@@ -576,10 +575,7 @@ mod tests {
             .iter()
             .find(|w| w.target.kind == "ServiceAccount")
             .expect("the default ServiceAccount is written");
-        assert!(
-            matches!(account.body, WriteBody::JsonPatch(_)),
-            "{account:?}"
-        );
+        assert!(matches!(account.body, WriteBody::Apply(_)), "{account:?}");
     }
 
     #[tokio::test]
@@ -612,7 +608,7 @@ mod tests {
             ("my-app", "default")
         );
         assert!(
-            matches!(&account.body, WriteBody::Create(b) if b["automountServiceAccountToken"] == false),
+            matches!(&account.body, WriteBody::Apply(b) if b["automountServiceAccountToken"] == false),
             "{account:?}"
         );
         let created = summary(&app, "my-app").await;
@@ -758,7 +754,7 @@ mod tests {
     }
 
     /// A cluster with a platform namespace, so a new project gets a `NetworkPolicy` too.
-    fn cluster_with_platform() -> MemoryCluster {
+    pub(crate) fn cluster_with_platform() -> MemoryCluster {
         let cluster = cluster();
         cluster.update(|s| {
             s.namespace_lifecycle = true;
@@ -768,72 +764,6 @@ mod tests {
             ));
         });
         cluster
-    }
-
-    /// The plan of what is left of a new project whose apply stopped after its Namespace, and
-    /// the `resume` it was made with.
-    async fn left_of_a_new_project(
-        cluster: &MemoryCluster,
-        app: &Router,
-        meanwhile: impl FnOnce(&mut State),
-    ) -> (StatusCode, Value, Vec<Value>) {
-        let plan = "/api/v1/projects/my-app/plan";
-        let changes = new_project();
-        let (_, planned) = send(app, "POST", plan, Some(&json!({"changes": changes}))).await;
-        cluster.update(|s| {
-            s.write_refusals.insert(
-                "ServiceAccount/default".to_owned(),
-                Status::new(500, "InternalError", "etcd is slow"),
-            );
-        });
-        let body = apply_body(&changes, &planned);
-        let (_, problem) = send(app, "POST", "/api/v1/projects/my-app/apply", Some(&body)).await;
-        assert_eq!(problem["applied"][0]["kind"], "Namespace", "{problem}");
-        assert_eq!(problem["failed"]["step"], 1, "{problem}");
-        cluster.update(|s| {
-            s.write_refusals.clear();
-            meanwhile(s);
-        });
-        let resume = resume_of(&planned, &problem, &[]);
-        let left = json!({"changes": changes, "resume": resume});
-        let (status, left) = send(app, "POST", plan, Some(&left)).await;
-        (status, left, resume)
-    }
-
-    /// Given a new project whose apply stopped after its Namespace, when what is left is planned
-    /// and applied, then the project has all its objects.
-    #[tokio::test]
-    async fn a_new_project_that_stopped_halfway_can_be_finished() {
-        let cluster = cluster_with_platform();
-        let app = app(&cluster);
-        let (status, left, resume) = left_of_a_new_project(&cluster, &app, |_| {}).await;
-        assert_eq!(status, StatusCode::OK, "{left}");
-        let mut body = apply_body(&new_project(), &left);
-        body["resume"] = json!(resume);
-        let (status, applied) =
-            send(&app, "POST", "/api/v1/projects/my-app/apply", Some(&body)).await;
-        assert_eq!(status, StatusCode::OK, "{applied}");
-        let written: Vec<String> = cluster
-            .inspect(|s| s.writes.iter().map(|w| w.target.kind.clone()).collect())
-            .unwrap();
-        assert_eq!(written, ["Namespace", "ServiceAccount", "NetworkPolicy"]);
-        assert_eq!(summary(&app, "my-app").await["displayName"], "My app");
-    }
-
-    /// A namespace someone made again under the name is not the project the person started.
-    #[tokio::test]
-    async fn what_is_left_of_a_new_project_never_goes_into_another_namespace() {
-        let cluster = cluster_with_platform();
-        let app = app(&cluster);
-        let (status, refused, _) = left_of_a_new_project(&cluster, &app, |s| {
-            for namespace in &mut s.namespaces {
-                if namespace.metadata.name.as_deref() == Some("my-app") {
-                    namespace.metadata.uid = Some("another".to_owned());
-                }
-            }
-        })
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     }
 
     /// Given the `default` ServiceAccount Kubernetes made, which the person may create but not
@@ -895,9 +825,12 @@ mod tests {
             });
             let (_, plan) = send(&app(&cluster), "POST", path, Some(&request)).await;
             assert!(!policy(&plan), "{plan}");
-            assert_eq!(
-                plan["warnings"],
-                json!([{"type": "networkPolicyUnknown"}]),
+            assert!(
+                plan["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w["type"] == "networkPolicyUnknown"),
                 "{plan}"
             );
             let (status, applied) = plan_and_apply(&app(&cluster), "my-app", changes.clone()).await;

@@ -10,9 +10,9 @@ import {
 
 import type { Schemas } from "@/api/client"
 import type { PlanAsk } from "@/components/plan/planner"
-import { useT } from "@/i18n"
+import { useT, type Translate } from "@/i18n"
 import { draftable, dropChanges, editCount, leftAfter, mergeChanges, partOf } from "@/model/draft"
-import type { DraftPart } from "@/routes/search"
+import type { DraftPart } from "@/lib/page-places"
 
 /** Which staged changes a form's edits stand in for: these ops, of this workload (and probe). */
 interface Scope {
@@ -20,6 +20,21 @@ interface Scope {
   workload: Schemas.WorkloadRef
   probe?: Schemas.ProbeKind
 }
+
+/** An edit in a few words, for the bar. */
+export interface SaidEdit {
+  name: string
+  /** What it becomes: `1.4.2 → 1.5.0`. */
+  value?: string
+}
+
+export const saidEdit = (name: string, before: string, after: string): SaidEdit => ({
+  name,
+  value: `${before} → ${after}`,
+})
+
+export const saidSwitch = (t: Translate, name: string, on: boolean) =>
+  saidEdit(name, t(on ? "common.off" : "common.on"), t(on ? "common.on" : "common.off"))
 
 /** A form's edits as typed, which stand in for the staged changes in its scope. */
 export interface Held {
@@ -29,8 +44,8 @@ export interface Held {
   part?: DraftPart
   /** Why they cannot be saved yet. */
   blocked?: string
-  /** Each edit in a few words, for the bar: `Version 1.4.2 → 1.5.0`. */
-  said?: string[]
+  /** Each edit in words. */
+  said?: SaidEdit[]
   /** Sentences for the plan that the changes cannot say themselves. */
   notes?: string[]
   /** These edits are applied: the form keeps only what was typed since. */
@@ -50,7 +65,7 @@ export interface Draft {
   count: number
   parts: DraftPart[]
   /** The edits in words, and the parts whose edits have none. */
-  said: string[]
+  said: SaidEdit[]
   unsaid: DraftPart[]
   /** Changes when the draft is discarded, so forms start again from the cluster. */
   generation: number
@@ -108,10 +123,13 @@ export function useDraftState(): Draft {
   ]
   return {
     changes,
-    // An object a form makes is no edit of its own beside the others, but alone it is one.
+    // Unfinished input still needs a prompt before leaving.
     count:
       editCount(kept) +
-      held.reduce((n, h) => n + (h.changes.length && Math.max(editCount(h.changes), 1)), 0),
+      held.reduce(
+        (n, h) => n + (h.changes.length || h.blocked ? Math.max(editCount(h.changes), 1) : 0),
+        0,
+      ),
     parts: partsIn(held),
     said: held.flatMap((h) => h.said ?? []),
     unsaid: partsIn(held.filter((h) => !h.said)),
@@ -129,6 +147,10 @@ export function useDraftState(): Draft {
     },
     applied: () => {
       setChanges((staged) => leftAfter(staged, changes))
+      // Drop the submitted edits before the forms report their next values.
+      setHolds((current) =>
+        Object.fromEntries(Object.entries(current).filter(([key, value]) => value !== holds[key])),
+      )
       for (const { applied } of held) applied()
     },
     blocked: held.find((h) => h.blocked)?.blocked,

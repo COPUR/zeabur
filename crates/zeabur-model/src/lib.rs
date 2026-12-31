@@ -20,6 +20,7 @@ pub mod gateway;
 mod health;
 pub mod http_route;
 pub mod id;
+pub mod image;
 mod image_updates;
 /// Names, quantities, JSON Patch and the values every layer shares.
 pub mod kernel;
@@ -35,6 +36,7 @@ mod provenance;
 pub mod readiness;
 mod reload;
 mod source;
+mod start_command;
 pub mod starting;
 pub mod status;
 pub mod table;
@@ -50,8 +52,8 @@ pub use container::{
 };
 pub use details::{DESCRIPTION_MAX, DISPLAY_NAME_MAX, ProjectDetails, ProjectIcon, display_name};
 pub use diagnosis::{
-    AffectedNode, AffectedService, Diagnosis, DiagnosisKind, DiagnosisSeverity, Fault, FaultLayer,
-    Fixer, ListedProblem, Message, PortFix, Remedy,
+    AffectedNode, AffectedService, Diagnosis, DiagnosisKind, DiagnosisReason, DiagnosisSeverity,
+    Fault, FaultLayer, Fixer, ListedProblem, Message, PortFix, Remedy,
 };
 pub use gap::{Citation, Fix, Gap, GapGroup, GapRule, Severity, SkippedSuggestions};
 pub use health::{Health, PodCause, ProjectHealth, ServiceStatus, StatusWord};
@@ -63,20 +65,22 @@ pub use image_updates::{
 pub use kernel::quantity::ResourceList;
 pub use network::{
     Endpoint, OpenedPort, Port, PortAddress, PortAddressKind, PortProtocol, Route, RouteMiddleware,
-    RouteRule, RouteTls, TransportProtocol,
+    RouteRule, RouteTls, TransportProtocol, tls_entry,
 };
 pub use pod_security::{PodSecurityLevel, PodSecuritySetting, RunAs};
 pub use project::{
-    Connection, ConnectionEvidence, DataStore, Owner, PageServer, Project, Relation, RelationKind,
-    Resource, ResourceKind, Service, ServiceRole, WorkloadSelector,
+    BuildMatchReason, BuildSourceMatch, Connection, ConnectionEvidence, DataStore, Owner,
+    PageServer, Project, Reader, ReaderPart, Relation, RelationKind, Resource, ResourceKind,
+    Service, ServiceRole, WorkloadSelector,
 };
 pub use provenance::{Provenance, Tool};
 pub use reload::ConfigReload;
 pub use source::{Evidence, ObjectRef, ObjectReference, Source, SourceKind};
+pub use start_command::StartCommand;
 pub use status::{AccessReview, Listed, Loaded, Status, StatusCause, StatusDetails};
 pub use trace::{
-    AddressKind, CertificateCheck, DnsRecord, DnsState, DomainCheck, DomainSetup, Hop, HopStatus,
-    HopStep, RouteTrace, is_sslip, reads_as_address,
+    AddressKind, AddressState, CertificateCheck, DnsRecord, DnsState, DomainCheck, DomainSetup,
+    Hop, HopStatus, HopStep, RouteTrace, is_sslip, reads_as_address,
 };
 pub use workload::{
     Classification, ContainerStatusSummary, ContainerTermination, ContainerWaiting, POD_TEMPLATES,

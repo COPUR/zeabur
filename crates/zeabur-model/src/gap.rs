@@ -31,6 +31,8 @@ pub enum GapGroup {
     Broken,
     /// Data can be lost.
     DataLoss,
+    /// A server outage can interrupt service.
+    Availability,
     /// More can reach or do something than it needs to.
     Security,
 }
@@ -42,6 +44,8 @@ pub enum GapGroup {
 pub enum GapRule {
     /// A `NetworkPolicy` that blocks a connection between two services.
     BlockedConnection,
+    /// Projects without a grant to Zeabur Builder.
+    BuildsPermission,
     /// A claim whose volume is gone.
     ClaimLost,
     /// A route whose traffic arrives nowhere.
@@ -76,6 +80,10 @@ pub enum GapRule {
     StoreOpen,
     /// A store from Zeabur Catalog whose policy is not the one Zeabur writes.
     StorePolicy,
+    /// New volumes could have more copies.
+    LonghornCopies,
+    /// Another replica could serve traffic.
+    TraefikReplicas,
     /// A claim that no backup schedule covers.
     VolumeWithoutBackup,
 }
@@ -86,6 +94,7 @@ impl GapRule {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BlockedConnection => "blocked-connection",
+            Self::BuildsPermission => "builds-permission",
             Self::ClaimLost => "claim-lost",
             Self::DanglingRoute => "dangling-route",
             Self::DatabaseWithoutBackup => "database-without-backup",
@@ -102,6 +111,8 @@ impl GapRule {
             Self::RetiredIngressController => "retired-ingress-controller",
             Self::ServiceSelector => "service-selector",
             Self::StoreOpen => "store-open",
+            Self::LonghornCopies => "longhorn-copies",
+            Self::TraefikReplicas => "traefik-replicas",
             Self::StorePolicy => "store-policy",
             Self::VolumeWithoutBackup => "volume-without-backup",
         }
@@ -114,10 +125,12 @@ impl GapRule {
             Self::EphemeralData | Self::DatabaseWithoutBackup | Self::VolumeWithoutBackup => {
                 GapGroup::DataLoss
             }
+            Self::LonghornCopies | Self::TraefikReplicas => GapGroup::Availability,
             Self::NoNetworkPolicy
             | Self::ProjectWithoutNetworkPolicy
             | Self::PodSecurityWarn
             | Self::NetworkPolicyNotEnforced
+            | Self::BuildsPermission
             | Self::StoreOpen
             | Self::StorePolicy
             | Self::RetiredIngressController => GapGroup::Security,
@@ -157,6 +170,8 @@ pub struct Citation {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Fix {
+    /// Grant Builder its role in each project that lacks it.
+    AllowBuilds,
     /// Let one service reach another, where the connection rules of `workload` are.
     AllowConnection {
         /// The id of the service that connects.
@@ -197,6 +212,15 @@ pub enum Fix {
         /// The workload that mounts it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workload: Option<WorkloadRef>,
+    },
+    /// Review a suggested value in the component's settings.
+    ReviewSetting {
+        /// The component's id.
+        component: String,
+        /// The input in the catalog.
+        input: String,
+        /// The proposed value.
+        value: i64,
     },
     /// Install a component from Zeabur Catalog.
     InstallComponent {

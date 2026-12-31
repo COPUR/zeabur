@@ -6,7 +6,7 @@
 //! invitation's token is made at planning: its hash is in the `Invitation` write and its link in
 //! the plan, which works once the writes are applied.
 //!
-//! API tokens ([`super::tokens`]) are planned the same way.
+//! API tokens ([`super::tokens`]) and connected apps ([`super::apps`]) are planned the same way.
 
 use std::collections::BTreeSet;
 
@@ -15,22 +15,25 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
+use zeabur_core::message::Message;
 use zeabur_core::problem::{AppliedObject, Denied, FailedWrite, Kind, Problem};
 use zeabur_identity_api::invitation::Invitation;
 use zeabur_identity_api::user::User;
 use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, ServiceAccount};
 use zeabur_kube::k8s_openapi::api::rbac::v1::{RoleRef, Subject};
 use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use zeabur_kube::{Cluster, ResourceRef, WriteBody, WriteRequest};
+use zeabur_kube::{Cluster, DynamicObject, ResourceRef, WriteBody, WriteRequest};
+use zeabur_plan::json::test;
 use zeabur_plan::members::{self, ClusterRoleBinding, MemberChange, Refusal, RoleBinding};
 use zeabur_plan::{FILLED_AT_APPLY, Fill, Write, api_token};
 
 use super::access::{self, Binding, Holder, ProjectGrant, ProjectRole, RBAC_GROUP, Step};
-use super::directory::{IdentityKind, Named, setup_links};
+use super::apps::{self, AppCredentials};
+use super::directory::{IdentityKind, Named, Read, read, read_error, setup_links};
 use super::handlers::{directory, issuer_of};
 use super::tokens::{self, IssuedTokenView};
 use super::writes::{
-    INVITE_SECONDS, SetupLinkView, admin_patch, bad, end_others, is_username, link,
+    INVITE_SECONDS, SetupLinkView, admin_patch, bad, end_others, is_test, is_username, link,
     made_invitation, new_user, refuse, user_object,
 };
 use crate::error::{ApiError, Problems, read_problem, to_json};
@@ -72,12 +75,15 @@ pub struct MemberApplied {
     /// For a new or renewed API token: the token, shown once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued: Option<IssuedTokenView>,
+    /// For a connected app, or one with a new secret: what to enter in the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<AppCredentials>,
 }
 
 /// The writes a change needs.
 #[derive(Debug, Clone, Default)]
-struct Computed {
-    writes: Vec<ClusterWrite>,
+pub(crate) struct Computed {
+    pub(crate) writes: Vec<ClusterWrite>,
     link: Option<SetupLinkView>,
     new_member: bool,
 }
@@ -112,60 +118,45 @@ impl Computed {
         reason = "a plan write carries the raw object of any kind"
     )]
     fn create(&mut self, target: WriteTarget, body: Value) {
-        let after_yaml = yaml(&body);
-        self.writes.push(ClusterWrite {
-            after_yaml,
-            ..ClusterWrite::new(target, Write::Create { body }, None, None)
-        });
+        self.writes.push(ClusterWrite::create(target, body));
     }
 
-    /// A deletion that holds only while the object has `uid`; `before` is shown, `None` for
-    /// objects whose contents are not shown (credentials).
-    #[expect(
-        clippy::disallowed_types,
-        reason = "a plan write carries the raw object of any kind"
-    )]
-    fn delete(&mut self, target: WriteTarget, uid: Option<String>, before: Option<Value>) {
-        self.writes.push(ClusterWrite {
-            before_yaml: before.and_then(|before| yaml(&before)),
-            ..ClusterWrite::delete(target, uid, None)
-        });
+    /// A deletion that holds only while the object has `uid`.
+    fn delete(&mut self, target: WriteTarget, uid: Option<String>) {
+        self.writes.push(ClusterWrite::delete(target, uid));
     }
 
-    /// A patch that only tests that `object` is the one read, so what follows is refused once it is
-    /// gone; with `version`, also once it changed.
-    fn still<T: Serialize>(
-        &mut self,
-        target: WriteTarget,
-        object: &T,
-        uid: Option<&String>,
-        version: Option<&String>,
-    ) {
-        let shown = plain(object);
+    /// A patch that only tests that the object still has `uid`, so what follows is refused once it
+    /// is gone; with `version`, also once it changed.
+    fn still(&mut self, target: WriteTarget, uid: Option<&String>, version: Option<&String>) {
         let operations = version
-            .map(|v| json!({"op": "test", "path": "/metadata/resourceVersion", "value": v}))
+            .map(|v| test("/metadata/resourceVersion", json!(v)))
             .into_iter()
             .collect();
         self.writes.push(ClusterWrite::new(
             target,
             Write::patch(uid.map(String::as_str), operations),
-            Some(&shown),
-            Some(&shown),
         ));
     }
 
-    /// The baseline binding, created when it is not there yet.
+    /// The baseline binding, created when it is not there yet and replaced when it does not give
+    /// the holder the baseline role.
     fn baseline(&mut self, holder: &Holder, held: Option<&ClusterRoleBinding>) {
-        if held.is_none() {
-            self.create(
-                WriteTarget::of(
-                    &ResourceRef::of::<ClusterRoleBinding>(),
-                    "",
-                    &holder.binding_name(),
-                ),
-                plain(access::baseline_binding(holder)),
-            );
+        let wanted = access::baseline_binding(holder);
+        if held.is_some_and(|held| {
+            held.role_ref == wanted.role_ref && holder.named_in(held.subjects.as_deref(), None)
+        }) {
+            return;
         }
+        let target = WriteTarget::of(
+            &ResourceRef::of::<ClusterRoleBinding>(),
+            "",
+            &holder.binding_name(),
+        );
+        if let Some(held) = held {
+            self.delete(target.clone(), held.metadata.uid.clone());
+        }
+        self.create(target, plain(wanted));
     }
 
     /// The project bindings that take `current` to `wanted`, and the binding in the build
@@ -182,60 +173,71 @@ impl Computed {
     }
 
     /// Makes `steps`, with the binding in the build registry's namespace while the holder
-    /// `reaches` it. Creates come first, so a refused one leaves the holder what they had.
+    /// `reaches` it. The deletions after the last create stay last, so a refused create leaves the
+    /// holder what they had.
     fn steps(
         &mut self,
         holder: &Holder,
-        steps: Vec<Step>,
+        mut steps: Vec<Step>,
         reaches: bool,
         registry: Option<&Registry>,
     ) {
-        let role_bindings = ResourceRef::of::<RoleBinding>();
-        let mut unwanted = Vec::new();
+        let last = steps
+            .iter()
+            .rposition(|step| matches!(step, Step::Create(_)));
+        let unwanted = steps.split_off(last.map_or(0, |last| last + 1));
         for step in steps {
-            match step {
-                Step::Create(grant) => self.create(
-                    WriteTarget::of(
-                        &role_bindings,
-                        &grant.project,
-                        &holder.project_binding_name(grant.role),
-                    ),
-                    plain(access::role_binding(&grant.project, holder, grant.role)),
-                ),
-                Step::Delete(binding) => unwanted.push(binding),
-            }
+            self.step(holder, step);
         }
         let registry = registry.map(|registry| {
             let name = holder.registry_binding_name();
-            let target = WriteTarget::of(&role_bindings, &registry.namespace, &name);
+            let bindings = ResourceRef::of::<RoleBinding>();
+            let target = WriteTarget::of(&bindings, &registry.namespace, &name);
             (registry, target)
         });
         if let Some((registry, target)) = &registry
-            && registry.held.is_none()
             && reaches
         {
-            self.create(
-                target.clone(),
-                plain(access::registry_binding(&registry.namespace, holder)),
-            );
-        }
-        for binding in unwanted {
-            let before = binding.role.map(|role| {
-                let mut before = access::role_binding(&binding.project, holder, role);
-                before.metadata.name = Some(binding.name.clone());
-                plain(before)
+            let wanted = access::registry_binding(&registry.namespace, holder);
+            let held = registry.held.as_ref();
+            let gives = held.is_some_and(|held| {
+                held.role_ref == wanted.role_ref
+                    && holder.named_in(held.subjects.as_deref(), Some(&registry.namespace))
             });
-            self.delete(
-                WriteTarget::of(&role_bindings, &binding.project, &binding.name),
-                binding.uid,
-                before,
-            );
+            if !gives {
+                if let Some(held) = held {
+                    let uid = held.metadata.uid.clone();
+                    self.delete(target.clone(), uid);
+                }
+                self.create(target.clone(), plain(wanted));
+            }
+        }
+        for step in unwanted {
+            self.step(holder, step);
         }
         if let Some((registry, target)) = registry
             && let Some(held) = &registry.held
             && !reaches
         {
-            self.delete(target, held.metadata.uid.clone(), Some(plain(held)));
+            self.delete(target, held.metadata.uid.clone());
+        }
+    }
+
+    fn step(&mut self, holder: &Holder, step: Step) {
+        let bindings = ResourceRef::of::<RoleBinding>();
+        match step {
+            Step::Create(grant) => self.create(
+                WriteTarget::of(
+                    &bindings,
+                    &grant.project,
+                    &holder.project_binding_name(grant.role),
+                ),
+                plain(access::role_binding(&grant.project, holder, grant.role)),
+            ),
+            Step::Delete(binding) => self.delete(
+                WriteTarget::of(&bindings, &binding.project, &binding.name),
+                binding.uid,
+            ),
         }
     }
 
@@ -245,25 +247,14 @@ impl Computed {
             return;
         };
         let target = identity_target(IdentityKind::User, namespace, user.name());
-        let before = plain(user);
-        let mut after = before.clone();
-        if let Ok(patch) = json_patch::Patch::deserialize(&operations) {
-            // A failed patch leaves `after` as it was.
-            json_patch::patch(&mut after, &patch).unwrap_or_default();
-        }
-        let Value::Array(operations) = operations else {
-            return;
-        };
         self.writes.push(ClusterWrite::new(
             target,
             Write::patch(user.metadata.uid.as_deref(), operations),
-            Some(&before),
-            Some(&after),
         ));
     }
 }
 
-fn identity_target(kind: IdentityKind, namespace: &str, name: &str) -> WriteTarget {
+pub(crate) fn identity_target(kind: IdentityKind, namespace: &str, name: &str) -> WriteTarget {
     WriteTarget::of(&kind.resource(), namespace, name)
 }
 
@@ -272,7 +263,7 @@ fn identity_target(kind: IdentityKind, namespace: &str, name: &str) -> WriteTarg
     clippy::disallowed_types,
     reason = "a plan write carries the raw object of any kind"
 )]
-fn plain(object: impl Serialize) -> Value {
+pub(crate) fn plain(object: impl Serialize) -> Value {
     serde_json::to_value(object).unwrap_or_default()
 }
 
@@ -291,7 +282,7 @@ async fn baseline_of(
 }
 
 /// The object `name` as a `K`, `None` when it is missing or is not a `K`.
-async fn get<K: kube::Resource + DeserializeOwned>(
+pub(crate) async fn get<K: kube::Resource + DeserializeOwned>(
     cluster: &dyn Cluster,
     resource: &ResourceRef,
     namespace: Option<&str>,
@@ -429,6 +420,13 @@ async fn compute(
             expiration_seconds,
         } => renew_token(cluster, name, *expiration_seconds).await,
         MemberChange::DeleteToken { name } => delete_token(cluster, registry, name).await,
+        MemberChange::ConnectApp { .. }
+        | MemberChange::EditApp { .. }
+        | MemberChange::ReplaceAppSecret { .. }
+        | MemberChange::DisconnectApp { .. } => Ok(Computed {
+            writes: apps::compute(cluster, identity, change).await?,
+            ..Computed::default()
+        }),
     }
 }
 
@@ -447,7 +445,7 @@ async fn create_token(
             Kind::Conflict,
             format!("There is already an API token {name}."),
         );
-        problem.summary = zeabur_core::message::Message::new("apiTokens.taken");
+        problem.summary = Message::new("apiTokens.taken");
         return Err(ApiError::from(problem));
     }
     let account = api_token::service_account(name, person);
@@ -471,7 +469,6 @@ async fn renew_token(
     let meta = &account.metadata;
     computed.still(
         account_target(name),
-        &account,
         meta.uid.as_ref(),
         meta.resource_version.as_ref(),
     );
@@ -492,7 +489,10 @@ fn token_request(name: &str, seconds: i64) -> ClusterWrite {
     request.metadata.name = Some(name.to_owned());
     request.metadata.namespace = Some(api_token::NAMESPACE.to_owned());
     let body = plain(request);
-    ClusterWrite::create(target, body.clone(), &body)
+    ClusterWrite {
+        after_yaml: yaml(&body),
+        ..ClusterWrite::create(target, body)
+    }
 }
 
 async fn delete_token(
@@ -506,22 +506,7 @@ async fn delete_token(
     let current = access::bindings_for(cluster, &holder).await?;
     let registry = registry_of(cluster, &holder, registry).await?;
     computed.bindings(&holder, &current, &[], registry.as_ref());
-    if let Some(held) = baseline_of(cluster, &holder).await? {
-        computed.delete(
-            WriteTarget::of(
-                &ResourceRef::of::<ClusterRoleBinding>(),
-                "",
-                &holder.binding_name(),
-            ),
-            held.metadata.uid.clone(),
-            Some(plain(held)),
-        );
-    }
-    computed.delete(
-        account_target(name),
-        account.metadata.uid.clone(),
-        Some(plain(account)),
-    );
+    computed.delete(account_target(name), account.metadata.uid);
     Ok(computed)
 }
 
@@ -548,7 +533,7 @@ fn token_projects(
     wanted_projects(false, projects, true)
 }
 
-/// The token's bindings as wanted: the baseline and a role in each of `projects`.
+/// The token's bindings as wanted: a role in each of `projects`.
 async fn token_access(
     cluster: &dyn Cluster,
     registry: Option<&str>,
@@ -558,11 +543,40 @@ async fn token_access(
 ) -> Result<(), ApiError> {
     let holder = Holder::token(name);
     let current = access::bindings_for(cluster, &holder).await?;
-    let held = baseline_of(cluster, &holder).await?;
     let registry = registry_of(cluster, &holder, registry).await?;
     computed.bindings(&holder, &current, projects, registry.as_ref());
-    computed.baseline(&holder, held.as_ref());
     Ok(())
+}
+
+/// Refuses a new member whose username an existing `User` with another object name has: the two
+/// would be one person to Kubernetes.
+async fn username_is_free(
+    cluster: &dyn Cluster,
+    namespace: &str,
+    username: &str,
+) -> Result<(), ApiError> {
+    let kind = IdentityKind::User;
+    let users = match read::<User>(cluster, namespace, kind).await {
+        Ok(Read::Objects(users)) => users.objects,
+        Ok(Read::NotInstalled) => Vec::new(),
+        Err(error) => return Err(read_error(error, namespace, kind)),
+    };
+    let Some(user) = users.iter().find(|user| user.spec.username == username) else {
+        return Ok(());
+    };
+    let object = user.name();
+    let mut problem = Problem::new(
+        Kind::Conflict,
+        format!("The User {object} already has the username {username}."),
+    );
+    problem.summary = Message::new("members.usernameTaken")
+        .with("name", username)
+        .with("object", object);
+    problem.fix_for_occasion(
+        format!("Choose another username, or invite {object}."),
+        Message::new("members.usernameTaken.fix").with("object", object),
+    );
+    Err(ApiError::from(problem))
 }
 
 /// An invitation: the member made first when new, the `Invitation` with the hash of a token
@@ -600,12 +614,12 @@ async fn invite(
         // Refused when the member is removed meanwhile: the invitation would belong to nobody.
         computed.still(
             identity_target(IdentityKind::User, namespace, username),
-            &user,
             user.metadata.uid.as_ref(),
             None,
         );
         user.metadata
     } else {
+        username_is_free(cluster, namespace, username).await?;
         computed.new_member = true;
         let user = new_user(namespace, username, display_name, admin);
         computed.create(
@@ -639,7 +653,6 @@ async fn invite(
         computed.delete(
             identity_target(IdentityKind::Invitation, namespace, &name),
             uid,
-            None,
         );
     }
     computed.link = Some(SetupLinkView::new(
@@ -666,10 +679,8 @@ async fn access_change(
         return Err(no_member(username));
     };
     let mut computed = Computed::default();
-    // What is taken away goes first, so a failure half-way never leaves more than was asked.
-    if !admin {
-        computed.patch_admin(namespace, &user, false);
-    }
+    // Refused when the `User` changed since the review, so it goes first: nothing is written then.
+    computed.patch_admin(namespace, &user, admin);
     if identity.project_roles {
         let holder = Holder::member(username);
         let current = access::bindings_for(cluster, &holder).await?;
@@ -677,9 +688,6 @@ async fn access_change(
         let registry = registry_of(cluster, &holder, registry).await?;
         computed.baseline(&holder, held.as_ref());
         computed.bindings(&holder, &current, projects, registry.as_ref());
-    }
-    if admin {
-        computed.patch_admin(namespace, &user, true);
     }
     Ok(computed)
 }
@@ -725,6 +733,11 @@ async fn project_change(
     Ok(computed)
 }
 
+/// The role bindings go first, since they give access until they are gone. Then the `User`: Zeabur
+/// Identity refuses the sessions, passkeys and links of a `User` that is gone, and the garbage
+/// collector deletes them by their owner reference [k8s-gc].
+///
+/// [k8s-gc]: https://kubernetes.io/docs/concepts/architecture/garbage-collection/#owners-dependents
 async fn remove(
     identity: &IdentitySettings,
     cluster: &dyn Cluster,
@@ -732,11 +745,9 @@ async fn remove(
     username: &str,
 ) -> Result<Computed, ApiError> {
     let namespace = identity.namespace.as_str();
-    let directory = directory(cluster, namespace).await?;
-    let Some(user) = directory.user(username) else {
+    let Some(user) = user_object(cluster, namespace, username).await? else {
         return Err(no_member(username));
     };
-    directory.all_read(namespace, username)?;
     let mut computed = Computed::default();
     let holder = Holder::member(username);
     let current = access::bindings_for(cluster, &holder).await?;
@@ -749,38 +760,12 @@ async fn remove(
                 "",
                 &holder.binding_name(),
             ),
-            held.metadata.uid.clone(),
-            Some(plain(held)),
+            held.metadata.uid,
         );
     }
-    let invitations = directory
-        .invitations
-        .iter()
-        .filter(|i| i.spec.user == username)
-        .map(|i| (IdentityKind::Invitation, &i.metadata));
-    let credentials = directory
-        .credentials
-        .iter()
-        .filter(|c| c.spec.user == username)
-        .map(|c| (IdentityKind::Credential, &c.metadata));
-    let grants = directory
-        .grants
-        .iter()
-        .filter(|g| g.spec.user == username)
-        .map(|g| (IdentityKind::Grant, &g.metadata));
-    for (kind, metadata) in invitations.chain(credentials).chain(grants) {
-        let name = metadata.name.as_deref().unwrap_or_default();
-        computed.delete(
-            identity_target(kind, namespace, name),
-            metadata.uid.clone(),
-            None,
-        );
-    }
-    let before = user_object(cluster, namespace, username).await?.map(plain);
     computed.delete(
         identity_target(IdentityKind::User, namespace, user.name()),
         user.metadata.uid.clone(),
-        before,
     );
     Ok(computed)
 }
@@ -794,21 +779,29 @@ fn username_of(change: &MemberChange) -> &str {
         MemberChange::CreateToken { name, .. }
         | MemberChange::TokenAccess { name, .. }
         | MemberChange::RenewToken { name, .. }
-        | MemberChange::DeleteToken { name } => name,
+        | MemberChange::DeleteToken { name }
+        | MemberChange::ConnectApp { name, .. } => name,
+        MemberChange::EditApp { client_id, .. }
+        | MemberChange::ReplaceAppSecret { client_id }
+        | MemberChange::DisconnectApp { client_id } => client_id,
     }
 }
 
-/// Whose bindings a change writes.
-fn holder_of(change: &MemberChange) -> Holder {
+/// Whose bindings a change writes; `None` for an app, which has none.
+fn holder_of(change: &MemberChange) -> Option<Holder> {
     match change {
         MemberChange::Invite { .. }
         | MemberChange::Access { .. }
         | MemberChange::Project { .. }
-        | MemberChange::Remove { .. } => Holder::member(username_of(change)),
+        | MemberChange::Remove { .. } => Some(Holder::member(username_of(change))),
         MemberChange::CreateToken { .. }
         | MemberChange::TokenAccess { .. }
         | MemberChange::RenewToken { .. }
-        | MemberChange::DeleteToken { .. } => Holder::token(username_of(change)),
+        | MemberChange::DeleteToken { .. } => Some(Holder::token(username_of(change))),
+        MemberChange::ConnectApp { .. }
+        | MemberChange::EditApp { .. }
+        | MemberChange::ReplaceAppSecret { .. }
+        | MemberChange::DisconnectApp { .. } => None,
     }
 }
 
@@ -829,7 +822,20 @@ pub(crate) async fn plan(
         .whoami()
         .await
         .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
-    let computed = compute(&state, cluster.as_ref(), &identity.username, &change).await?;
+    apps::check(cluster.as_ref(), &state.settings.identity, &change).await?;
+    let mut computed = compute(&state, cluster.as_ref(), &identity.username, &change).await?;
+    // A token exists only in the answer that issues it, so nothing tries its request.
+    let writes = &mut computed.writes;
+    let tried = writes.iter().take_while(|w| !is_token_request(w)).count();
+    crate::writes::review(cluster.as_ref(), writes.split_at_mut(tried).0).await?;
+    // An invitation holds the hash of a one-time link, so its content is not shown.
+    for write in writes
+        .iter_mut()
+        .filter(|w| w.target.is(super::GROUP, "invitations"))
+    {
+        write.before_yaml = None;
+    }
+    apps::name_new_secret(&change, writes);
     Ok(Json(MemberPlan {
         writes: computed.writes,
         link: computed.link,
@@ -851,7 +857,10 @@ fn out_of_scope(
         return Some("a member plan fills in only the owner of an invitation");
     }
     let name = username_of(change);
-    let holder = holder_of(change);
+    let Some(holder) = holder_of(change) else {
+        return (!apps::makes(namespace, change, write))
+            .then_some("a change to an app does not make that write");
+    };
     let creates = matches!(write.write, Write::Create { .. });
     let deletes = matches!(write.write, Write::Delete { .. });
     let inviting = matches!(change, MemberChange::Invite { .. });
@@ -870,20 +879,19 @@ fn out_of_scope(
                             | MemberChange::CreateToken { .. }
                             | MemberChange::TokenAccess { .. }
                             | MemberChange::RenewToken { .. }
-                            | MemberChange::DeleteToken { .. } => false,
+                            | MemberChange::DeleteToken { .. }
+                            | MemberChange::ConnectApp { .. }
+                            | MemberChange::EditApp { .. }
+                            | MemberChange::ReplaceAppSecret { .. }
+                            | MemberChange::DisconnectApp { .. } => false,
                         }
                 }
-                "invitations" => {
-                    (deletes && (inviting || matches!(change, MemberChange::Remove { .. })))
-                        || (creates && inviting && invites(write, name))
-                }
-                "credentials" | "grants" => {
-                    deletes && matches!(change, MemberChange::Remove { .. })
-                }
+                "invitations" => inviting && (deletes || (creates && invites(write, name))),
                 _ => false,
             }
     } else if target.is(RBAC_GROUP, "clusterrolebindings") {
-        target.name == holder.binding_name()
+        matches!(holder, Holder::Member(_))
+            && target.name == holder.binding_name()
             && (deletes || binds_alone(write, &holder, &[access::BASELINE_ROLE]))
     } else if target.is(RBAC_GROUP, "rolebindings") {
         // A deletion may name a binding of any name: `present` reads whose it is.
@@ -915,7 +923,11 @@ fn out_of_scope(
                 | MemberChange::Access { .. }
                 | MemberChange::Project { .. }
                 | MemberChange::Remove { .. }
-                | MemberChange::TokenAccess { .. } => false,
+                | MemberChange::TokenAccess { .. }
+                | MemberChange::ConnectApp { .. }
+                | MemberChange::EditApp { .. }
+                | MemberChange::ReplaceAppSecret { .. }
+                | MemberChange::DisconnectApp { .. } => false,
             }
     };
     (!fits).then_some("a member plan does not make that write")
@@ -932,7 +944,7 @@ fn in_project(change: &MemberChange, namespace: &str) -> bool {
     reason = "a plan write carries the raw object of any kind"
 )]
 fn binds_alone(write: &ClusterWrite, holder: &Holder, roles: &[&str]) -> bool {
-    let Write::Create { body } = &write.write else {
+    let Write::Create { body, .. } = &write.write else {
         return false;
     };
     let subjects = body
@@ -957,7 +969,7 @@ fn is_token_request(write: &ClusterWrite) -> bool {
 
 /// Whether `write` makes an invitation for `username`, owned by their `User`.
 fn invites(write: &ClusterWrite, username: &str) -> bool {
-    let Write::Create { body } = &write.write else {
+    let Write::Create { body, .. } = &write.write else {
         return false;
     };
     let Ok(invitation) = Invitation::deserialize(body) else {
@@ -971,31 +983,25 @@ fn invites(write: &ClusterWrite, username: &str) -> bool {
 /// Whether `write` changes nothing: a patch that only tests the object as read.
 fn tests_only(write: &ClusterWrite) -> bool {
     matches!(&write.write, Write::Patch { operations, .. }
-        if operations.iter().all(|op| op["op"] == "test"))
+        if operations.iter().all(is_test))
 }
 
-/// `writes` without the deletions of objects already gone. A deletion of an invitation, passkey,
-/// grant or role binding is refused when the object, read now as the person, belongs to another
-/// than `holder`.
-///
-/// A change of role replaces a project binding by one of another name. Where one is gone, the
-/// holder's bindings there now go instead, except the one `change` wants [`replacements`].
+/// `writes` without the deletions of objects already gone. A deletion of an invitation or project
+/// binding is refused when the object, read now as the person, belongs to someone else than
+/// `change` is about.
 #[expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "a plan write carries the raw object of any kind"
 )]
 async fn present(
-    state: &AppState,
     cluster: &dyn Cluster,
     change: &MemberChange,
     writes: Vec<ClusterWrite>,
 ) -> Result<Vec<ClusterWrite>, ApiError> {
     let username = username_of(change);
-    let holder = &holder_of(change);
+    let holder = holder_of(change);
     let mut kept = Vec::new();
-    let mut gone = BTreeSet::new();
-    let mut gone_at = 0;
     for (index, write) in writes.into_iter().enumerate() {
         if !matches!(write.write, Write::Delete { .. }) {
             kept.push(write);
@@ -1008,42 +1014,14 @@ async fn present(
             .unwrap_or(("", target.api_version.as_str()));
         let resource = ResourceRef::new(target.group(), version, &target.plural, &target.kind);
         let namespace = (!target.namespace.is_empty()).then_some(target.namespace.as_str());
-        let found = match cluster.get_object(&resource, namespace, &target.name).await {
-            Ok(found) => found,
-            Err(error) if error.code() == Some(404) => None,
-            Err(error) => {
-                return Err(read_problem(
-                    error,
-                    &format!("{} {}", target.kind, target.name),
-                    Denied::new(
-                        "get",
-                        target.group(),
-                        &target.plural,
-                        namespace,
-                        Some(&target.name),
-                    ),
-                ));
-            }
-        };
-        let project_binding =
-            target.is(RBAC_GROUP, "rolebindings") && target.name != holder.registry_binding_name();
-        let Some(found) = found else {
-            if project_binding {
-                if gone.is_empty() {
-                    gone_at = kept.len();
-                }
-                gone.insert(target.namespace.clone());
-            }
-            continue;
-        };
-        let member_owned = target.group() == super::GROUP
-            && matches!(
-                target.plural.as_str(),
-                "invitations" | "credentials" | "grants"
-            );
-        let another = (member_owned
+        let found = get::<DynamicObject>(cluster, &resource, namespace, &target.name).await?;
+        let Some(found) = found else { continue };
+        let project_binding = holder.as_ref().is_some_and(|holder| {
+            target.is(RBAC_GROUP, "rolebindings") && target.name != holder.registry_binding_name()
+        });
+        let another = (target.is(super::GROUP, "invitations")
             && found.data.pointer("/spec/user").and_then(Value::as_str) != Some(username))
-            || (project_binding && Holder::of(&found.metadata).as_ref() != Some(holder));
+            || (project_binding && Holder::of(&found.metadata) != holder);
         if another {
             return Err(ApiError::from(Problem::new(
                 Kind::BadRequest,
@@ -1056,63 +1034,67 @@ async fn present(
         }
         kept.push(write);
     }
-    if !gone.is_empty() {
-        let mut more = replacements(state, cluster, change, &gone).await?;
-        more.retain(|write| !kept.iter().any(|planned| planned.target == write.target));
-        kept.splice(gone_at..gone_at, more);
-    }
     Ok(kept)
 }
 
-/// The deletions that leave the holder of `change` only the role it wants in `projects`, and in the
-/// build registry's namespace no binding that no role needs.
-async fn replacements(
-    state: &AppState,
+/// Sends `writes`. The account that `change` removes and its baseline go last, and only once it has
+/// no role in a project: a role that someone gave since the review stays and keeps working, and
+/// Members still shows it.
+async fn carry_out(
     cluster: &dyn Cluster,
     change: &MemberChange,
-    projects: &BTreeSet<String>,
-) -> Result<Vec<ClusterWrite>, ApiError> {
-    let wanted = wanted_by(change);
-    let holder = holder_of(change);
-    let registry = registry_namespace(cluster, state.settings.builds.registry.as_deref()).await?;
-    let registry = registry_of(cluster, &holder, registry.as_deref()).await?;
-    let (here, elsewhere): (Vec<Binding>, Vec<Binding>) = access::bindings_for(cluster, &holder)
-        .await?
-        .into_iter()
-        .partition(|binding| projects.contains(&binding.project));
-    let reaches = access::reaches_registry(&wanted)
-        || access::reaches_registry(&access::grants_of(&elsewhere, &holder));
-    let mut computed = Computed::default();
-    computed.steps(
-        &holder,
-        access::steps(&holder, &here, &wanted),
-        reaches,
-        registry.as_ref(),
+    writes: &[ClusterWrite],
+) -> Result<Vec<AppliedObject>, ApiError> {
+    let removed = matches!(
+        change,
+        MemberChange::Remove { .. } | MemberChange::DeleteToken { .. }
     );
-    computed
-        .writes
-        .retain(|write| matches!(write.write, Write::Delete { .. }));
-    Ok(computed.writes)
+    let Some(holder) = holder_of(change).filter(|_| removed) else {
+        return Ok(zeabur_apply::run(cluster, &zeabur_apply::steps(writes)).await?);
+    };
+    let bindings = writes
+        .iter()
+        .take_while(|w| w.target.is(RBAC_GROUP, "rolebindings"))
+        .count();
+    let (bindings, account) = writes.split_at(bindings);
+    let mut applied = zeabur_apply::run(cluster, &zeabur_apply::steps(bindings)).await?;
+    if let Err(error) = holds_no_role(cluster, &holder).await {
+        return Err(crate::writes::after(error, applied));
+    }
+    match zeabur_apply::run(cluster, &zeabur_apply::steps(account)).await {
+        Ok(made) => applied.extend(made),
+        Err(mut problem) => {
+            if let Some(failed) = &mut problem.failed {
+                failed.step += applied.len();
+            }
+            applied.append(&mut problem.applied);
+            return Err(crate::writes::after(problem.into(), applied));
+        }
+    }
+    Ok(applied)
 }
 
-/// The project roles `change` asks for.
-fn wanted_by(change: &MemberChange) -> Vec<ProjectGrant> {
-    match change {
-        MemberChange::Invite { projects, .. }
-        | MemberChange::Access { projects, .. }
-        | MemberChange::CreateToken { projects, .. }
-        | MemberChange::TokenAccess { projects, .. } => projects.clone(),
-        MemberChange::Project { project, role, .. } => role
-            .map(|role| ProjectGrant {
-                project: project.clone(),
-                role,
-            })
-            .into_iter()
-            .collect(),
-        MemberChange::Remove { .. }
-        | MemberChange::RenewToken { .. }
-        | MemberChange::DeleteToken { .. } => Vec::new(),
+/// Refuses while `holder` has a role in a project.
+async fn holds_no_role(cluster: &dyn Cluster, holder: &Holder) -> Result<(), ApiError> {
+    let left = access::bindings_for(cluster, holder).await?;
+    if left.is_empty() {
+        return Ok(());
     }
+    let projects: BTreeSet<_> = left.iter().map(|b| b.project.as_str()).collect();
+    let projects = projects.into_iter().collect::<Vec<_>>().join(", ");
+    let (Holder::Member(name) | Holder::Token(name)) = holder;
+    let mut problem = Problem::new(
+        Kind::Conflict,
+        format!("{name} got a role in {projects} after the review, so the account is not removed."),
+    );
+    problem.summary = Message::new("members.newRole")
+        .with("name", name)
+        .with("projects", projects);
+    problem.fix_for_occasion(
+        "Review the change again, then apply it.",
+        Message::new("members.newRole.fix"),
+    );
+    Err(ApiError::from(problem))
 }
 
 /// Carries out a member plan: checks each write is one this change makes, sends them, then issues
@@ -1133,8 +1115,9 @@ pub(crate) async fn apply(
     let cluster = shared.as_ref();
     let namespace = state.settings.identity.namespace.as_str();
     let MemberApply { change, writes } = apply;
+    apps::check(cluster, &state.settings.identity, &change).await?;
     crate::writes::in_scope(&writes, |w| out_of_scope(namespace, &change, w))?;
-    let (requests, writes): (Vec<_>, Vec<_>) = writes.into_iter().partition(is_token_request);
+    let (requests, mut writes): (Vec<_>, Vec<_>) = writes.into_iter().partition(is_token_request);
     let requested = match requests.as_slice() {
         [] => None,
         [request] => Some(requested_token(request)?),
@@ -1148,59 +1131,73 @@ pub(crate) async fn apply(
     match &change {
         MemberChange::TokenAccess { name, .. }
         | MemberChange::RenewToken { name, .. }
-        | MemberChange::DeleteToken { name } => api_token_account(cluster, name).await?,
+        | MemberChange::DeleteToken { name } => {
+            api_token_account(cluster, name).await?;
+        }
         MemberChange::Invite { .. }
         | MemberChange::Access { .. }
         | MemberChange::Project { .. }
         | MemberChange::Remove { .. }
-        | MemberChange::CreateToken { .. } => {}
+        | MemberChange::CreateToken { .. }
+        | MemberChange::ConnectApp { .. }
+        | MemberChange::EditApp { .. }
+        | MemberChange::ReplaceAppSecret { .. }
+        | MemberChange::DisconnectApp { .. } => {}
     }
-    let writes = present(&state, cluster, &change, writes).await?;
-    let applied = crate::writes::carry_out(&shared, &writes).await?;
-    let invitation = writes.iter().rfind(|w| {
-        w.target.is(super::GROUP, "invitations") && matches!(w.write, Write::Create { .. })
-    });
-    if let Some(invitation) = invitation {
-        if let Some(used) = &state.used {
-            used(zeabur_telemetry::Feature::MemberInvited);
+    let app = apps::fill(&change, &mut writes)?;
+    let writes = present(cluster, &change, writes).await?;
+    zeabur_apply::to_end(async move {
+        let cluster = shared.as_ref();
+        let namespace = state.settings.identity.namespace.as_str();
+        let applied = carry_out(cluster, &change, &writes).await?;
+        let invitation = writes.iter().rfind(|w| {
+            w.target.is(super::GROUP, "invitations") && matches!(w.write, Write::Create { .. })
+        });
+        if let Some(invitation) = invitation {
+            if let Some(used) = &state.used {
+                used(zeabur_telemetry::Feature::MemberInvited);
+            }
+            // The plan deletes the links it read; another one may be made since.
+            let made = &invitation.target.name;
+            if let Err(error) = end_others(cluster, namespace, username_of(&change), made).await {
+                return Err(crate::writes::after(error, applied));
+            }
         }
-        // The plan deletes the links it read; another one may be made since.
-        let made = &invitation.target.name;
-        if let Err(error) = end_others(cluster, namespace, username_of(&change), made).await {
-            return Err(crate::writes::after(error, applied));
-        }
-    }
-    let issued = match requested {
-        Some((name, seconds)) => {
-            let (addresses, _) =
-                crate::settings::public_addresses::read(cluster, &state.settings).await;
-            let server = addresses.api_server;
-            Some(
-                issue_token(cluster, name, seconds, server.as_deref(), applied.len())
-                    .await
-                    .map_err(|error| crate::writes::after(error, applied))?,
-            )
-        }
-        None => None,
-    };
-    Ok(Json(MemberApplied { issued }))
+        let issued = match requested {
+            Some((name, seconds)) => {
+                let (addresses, _) =
+                    crate::settings::public_addresses::read(cluster, &state.settings).await;
+                let server = addresses.api_server;
+                Some(
+                    issue_token(cluster, &name, seconds, server.as_deref(), applied.len())
+                        .await
+                        .map_err(|error| crate::writes::after(error, applied))?,
+                )
+            }
+            None => None,
+        };
+        Ok(Json(MemberApplied { issued, app }))
+    })
+    .await
 }
 
-/// Refuses a ServiceAccount that is not a Zeabur API token: it belongs to someone else.
-async fn api_token_account(cluster: &dyn Cluster, name: &str) -> Result<(), ApiError> {
+/// The API token `name`. Refuses a ServiceAccount that is not one: it belongs to someone else.
+async fn api_token_account(
+    cluster: &dyn Cluster,
+    name: &str,
+) -> Result<api_token::Token, ApiError> {
     let Some(account) = tokens::account(cluster, name).await? else {
         return Err(tokens::no_token(name));
     };
-    if api_token::read(&account).is_none() {
-        return Err(ApiError::from(Problem::new(
+    api_token::read(&account).ok_or_else(|| {
+        ApiError::from(Problem::new(
             Kind::Conflict,
             format!(
                 "ServiceAccount {name} in {} is not a Zeabur API token.",
                 api_token::NAMESPACE
             ),
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 /// The ServiceAccount and lifetime a `TokenRequest` write asks for.
@@ -1209,8 +1206,8 @@ async fn api_token_account(cluster: &dyn Cluster, name: &str) -> Result<(), ApiE
     clippy::disallowed_types,
     reason = "a plan write carries the raw object of any kind"
 )]
-fn requested_token(request: &ClusterWrite) -> Result<(&str, i64), ApiError> {
-    let Write::Create { body } = &request.write else {
+fn requested_token(request: &ClusterWrite) -> Result<(String, i64), ApiError> {
+    let Write::Create { body, .. } = &request.write else {
         return Err(bad("A token request must be a create."));
     };
     let seconds = body
@@ -1218,10 +1215,11 @@ fn requested_token(request: &ClusterWrite) -> Result<(&str, i64), ApiError> {
         .and_then(Value::as_i64)
         .ok_or_else(|| bad("A token request needs spec.expirationSeconds."))?;
     api_token::check_seconds(seconds).map_err(tokens::refusal)?;
-    Ok((request.target.name.as_str(), seconds))
+    Ok((request.target.name.clone(), seconds))
 }
 
-/// Requests a token for `name`, then records its expiry; a failed record does not hide the token.
+/// Requests a token for `name`, then records when the last token of `name` expires, since the
+/// earlier ones keep working; a failed record does not hide the token.
 /// A ServiceAccount that is not a Zeabur API token belongs to someone else and gets none. The
 /// request is the write `step` of the plan.
 async fn issue_token(
@@ -1232,7 +1230,7 @@ async fn issue_token(
     step: usize,
 ) -> Result<IssuedTokenView, ApiError> {
     let namespace = api_token::NAMESPACE;
-    api_token_account(cluster, name).await?;
+    let earlier = api_token_account(cluster, name).await?.expires_at;
     let token = cluster
         .request_token(namespace, name, seconds)
         .await
@@ -1269,7 +1267,10 @@ async fn issue_token(
         })?;
     let record = WriteRequest {
         target: account_target(name).object(),
-        body: WriteBody::JsonPatch(json!(api_token::expiry_patch(name, token.expires_at))),
+        body: WriteBody::JsonPatch(api_token::expiry_patch(
+            name,
+            earlier.map_or(token.expires_at, |earlier| earlier.max(token.expires_at)),
+        )),
         dry_run: false,
     };
     let recorded = cluster.write(&record).await.is_ok();
@@ -1367,20 +1368,10 @@ mod tests {
             matches!(&writes[2].write, Write::Delete { uid, .. } if uid.as_deref() == Some("uid-shop")),
             "a binding replaced is deleted only while it is the one read"
         );
-        assert!(
-            writes[2]
-                .before_yaml
-                .as_deref()
-                .unwrap()
-                .contains("zeabur-project-viewer")
-        );
-        assert!(
-            writes[1]
-                .after_yaml
-                .as_deref()
-                .unwrap()
-                .contains("zeabur-project-developer")
-        );
+        let Write::Create { body, .. } = &writes[1].write else {
+            panic!("the new binding is created");
+        };
+        assert_eq!(body["roleRef"]["name"], "zeabur-project-developer");
         assert_eq!(writes[0].target.namespace, "");
     }
 
@@ -1411,9 +1402,12 @@ mod tests {
             .writes
             .iter()
             .find(|w| w.target.namespace == "zot")
-            .and_then(|w| w.after_yaml.as_deref())
-            .unwrap();
-        assert!(made.contains(access::REGISTRY_ROLE) && made.contains("zeabur:bob"));
+            .map(|w| &w.write);
+        let Some(Write::Create { body, .. }) = made else {
+            panic!("the binding is created: {made:?}");
+        };
+        assert_eq!(body["roleRef"]["name"], access::REGISTRY_ROLE);
+        assert_eq!(body["subjects"][0]["name"], "zeabur:bob");
 
         let mut computed = Computed::default();
         computed.bindings(
@@ -1448,12 +1442,46 @@ mod tests {
     #[test]
     fn a_held_baseline_is_not_created_again() {
         let mut computed = Computed::default();
-        computed.baseline(&Holder::member("bob"), Some(&ClusterRoleBinding::default()));
+        let bob = Holder::member("bob");
+        let held = access::baseline_binding(&bob);
+        computed.baseline(&bob, Some(&held));
         assert_eq!(computed.writes, []);
     }
 
+    /// Given bindings that were edited by hand and no longer name the holder, when their access is
+    /// saved, then each is replaced under its own name.
     #[test]
-    fn making_an_admin_patches_the_account_type_and_shows_both_sides() {
+    fn bindings_that_do_not_name_the_holder_are_replaced() {
+        let bob = Holder::member("bob");
+        let mut computed = Computed::default();
+        let mut baseline = access::baseline_binding(&bob);
+        baseline.subjects = None;
+        computed.baseline(&bob, Some(&baseline));
+        let mut registry = registry(true);
+        registry.held.as_mut().unwrap().subjects = Some(Holder::member("cy").subjects());
+        let mut project = access::role_binding("shop", &bob, ProjectRole::Developer);
+        project.subjects = Some(Vec::new());
+        computed.bindings(
+            &bob,
+            &members::bindings_of(vec![project]),
+            &[grant("shop", ProjectRole::Developer)],
+            Some(&registry),
+        );
+        assert_eq!(
+            listed(&computed),
+            [
+                "delete ClusterRoleBinding//zeabur-member-bob",
+                "create ClusterRoleBinding//zeabur-member-bob",
+                "delete RoleBinding/shop/zeabur-member-bob:developer",
+                "create RoleBinding/shop/zeabur-member-bob:developer",
+                "delete RoleBinding/zot/zeabur-registry-zeabur-member-bob",
+                "create RoleBinding/zot/zeabur-registry-zeabur-member-bob",
+            ]
+        );
+    }
+
+    #[test]
+    fn making_an_admin_patches_the_user_as_read() {
         let user = json!({
             "apiVersion": "identity.zeabur.com/v1alpha1", "kind": "User",
             "metadata": {"name": "bob", "namespace": "ns", "uid": "u", "resourceVersion": "7"},
@@ -1467,13 +1495,10 @@ mod tests {
         let writes = &computed.writes;
         assert!(
             matches!(&writes[0].write, Write::Patch { operations, .. } if operations.contains(
-                &json!({"op": "test", "path": "/metadata/resourceVersion", "value": "7"})
+                &test("/metadata/resourceVersion", json!("7"))
             )),
             "the patch holds only while the User is the one read"
         );
-        let after = writes[0].after_yaml.as_deref().unwrap();
-        assert!(after.contains("accountType: Admin"), "{after}");
-        assert!(!writes[0].before_yaml.as_deref().unwrap().contains("Admin"));
     }
 
     fn invitation_write(owner_uid: &str) -> ClusterWrite {
@@ -1491,8 +1516,7 @@ mod tests {
         );
         ClusterWrite::create(
             identity_target(IdentityKind::Invitation, "ns", made.invitation.name()),
-            body.clone(),
-            &body,
+            body,
         )
     }
 
@@ -1520,7 +1544,7 @@ mod tests {
         moved.target.namespace = "other".to_owned();
         assert!(out_of_scope("ns", &invite, &moved).is_some());
         let mut for_another = invitation.clone();
-        if let Write::Create { body } = &mut for_another.write {
+        if let Write::Create { body, .. } = &mut for_another.write {
             body["spec"]["user"] = json!("bob");
         }
         assert!(out_of_scope("ns", &invite, &for_another).is_some());
@@ -1529,7 +1553,6 @@ mod tests {
         assert!(out_of_scope("ns", &invite, &filled).is_some());
         let secret = ClusterWrite::delete(
             WriteTarget::of(&ResourceRef::new("", "v1", "secrets", "Secret"), "ns", "cy"),
-            None,
             None,
         );
         assert!(out_of_scope("ns", &remove, &secret).is_some());

@@ -1,17 +1,21 @@
 //! Reading Zeabur Identity's people: the objects, and the views made from them.
 
-use kube::Resource;
+use std::collections::BTreeSet;
+
+use kube::{Resource, ResourceExt};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use utoipa::ToSchema;
 use zeabur_core::message::Message;
 use zeabur_core::problem::{Denied, Kind, Problem, Status};
+use zeabur_graph::OwnerGraph;
 use zeabur_identity_api::credential::{Credential, CredentialKind};
 use zeabur_identity_api::grant::Grant;
 use zeabur_identity_api::invitation::Invitation;
 use zeabur_identity_api::upstream::ExternalId;
 use zeabur_identity_api::user::{AccountType, User};
 use zeabur_kube::k8s_openapi::api::apps::v1::Deployment;
+use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, ClusterError, DynamicObject, ResourceRef};
 use zeabur_model::{AccessReview, Listed, ObjectReference};
@@ -28,6 +32,7 @@ pub(crate) enum IdentityKind {
     Credential,
     Invitation,
     Grant,
+    OAuthClient,
 }
 
 impl IdentityKind {
@@ -37,6 +42,7 @@ impl IdentityKind {
             Self::Credential => "Credential",
             Self::Invitation => "Invitation",
             Self::Grant => "Grant",
+            Self::OAuthClient => "OAuthClient",
         }
     }
 
@@ -46,6 +52,7 @@ impl IdentityKind {
             Self::Credential => "credentials",
             Self::Invitation => "invitations",
             Self::Grant => "grants",
+            Self::OAuthClient => "oauthclients",
         }
     }
 
@@ -202,19 +209,29 @@ impl Directory {
         };
         let mut undecoded = users.undecoded;
         // Without them nobody would seem to have a way to sign in.
-        let Read::Objects(credentials) = credentials.map_err(|e| (IdentityKind::Credential, e))?
+        let Read::Objects(mut credentials) =
+            credentials.map_err(|e| (IdentityKind::Credential, e))?
         else {
             return Ok(None);
         };
         undecoded.extend(credentials.undecoded);
-        let (invitations, invitations_error) = optional(
+        let (mut invitations, invitations_error) = optional(
             invitations,
             namespace,
             IdentityKind::Invitation,
             &mut undecoded,
         );
-        let (grants, grants_error) =
+        let (mut grants, grants_error) =
             optional(grants, namespace, IdentityKind::Grant, &mut undecoded);
+        // What a removed `User` owned is dead before the garbage collector deletes it.
+        let uids: BTreeSet<_> = users.objects.iter().filter_map(ResourceExt::uid).collect();
+        let alive = |meta: &ObjectMeta| {
+            let mut owners = OwnerGraph::references(meta).iter();
+            owners.all(|owner| owner.kind != "User" || uids.contains(&owner.uid))
+        };
+        credentials.objects.retain(|c| alive(&c.metadata));
+        invitations.retain(|i| alive(&i.metadata));
+        grants.retain(|g| alive(&g.metadata));
         Ok(Some(Self {
             users: users.objects,
             credentials: credentials.objects,
@@ -685,10 +702,10 @@ pub struct MemberView {
     /// Their password, if they set one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<PasswordView>,
-    /// The latest sign-in Zeabur Identity knows of: from live sessions and recorded last use.
+    /// The latest sign-in Zeabur Identity knows of: from stored grants and recorded last use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_sign_in_at: Option<Timestamp>,
-    /// Signed-in sessions (grants) that can still renew.
+    /// Stored grants, including sessions that can no longer renew.
     pub sessions: usize,
     /// Whether this is the person asking.
     pub you: bool,
@@ -820,7 +837,10 @@ mod tests {
             grants: vec![object(json!({"metadata": {"name": "g-1"},
                 "spec": {"user": "ada", "client": "web", "audience": "zeabur", "authTime": 1_760_947_200,
                     "expiresAt": 2_000_000_000, "initialIdleExpiresAt": 2_000_000_000,
-                    "initialHash": format!("sha256:{}", "0".repeat(64))}}))],
+                    "initialHash": format!("sha256:{}", "0".repeat(64))},
+                "status": {"currentHash": format!("sha256:{}", "1".repeat(64)),
+                    "reauth": {"authTime": 1_760_947_300, "credential": "c-1",
+                               "credentialVersion": "uid-c-1/1"}}}))],
             invitations_error: None,
             errors: Vec::new(),
             projects: None,
@@ -910,8 +930,9 @@ mod tests {
         let mut directory = directory();
         directory.users.push(user("cy", false));
         directory.credentials.push(object(json!({
-            "metadata": {"name": "password-cy", "creationTimestamp": "2026-10-04T00:00:00Z"},
-            "status": {"lastUsedAt": 1_792_483_200},
+            "metadata": {"name": "password-cy", "generation": 2,
+                         "creationTimestamp": "2026-10-04T00:00:00Z"},
+            "status": {"observedGeneration": 2, "lastUsedAt": 1_792_483_200},
             "spec": {"user": "cy", "password": {"hash": "$p$i=1$s$h",
                      "totp": {"secret": "sealed", "recovery": [], "enrolledStep": 1}}}
         })));

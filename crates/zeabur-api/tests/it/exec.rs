@@ -5,34 +5,24 @@
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
 
     use axum::Router;
-    use axum::http::request::Parts;
-    use futures_util::{SinkExt as _, StreamExt as _};
+    use futures_util::SinkExt as _;
     use serde_json::{Value, json};
-    use tokio::net::TcpStream;
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+    use tower::ServiceExt as _;
     use zeabur_api::Options;
-    use zeabur_api::access::ClusterAccess;
-    use zeabur_core::problem::Problem;
     use zeabur_kube::k8s_openapi::api::core::v1::Pod;
     use zeabur_kube::k8s_openapi::jiff::Timestamp;
     use zeabur_kube::memory::{MemoryCluster, State};
-    use zeabur_kube::{Cluster, NamespaceObjects, TerminalSize};
+    use zeabur_kube::{NamespaceObjects, TerminalSize};
     use zeabur_telemetry::Feature;
 
+    use crate::socket::{self, Socket, WAIT, close_code, connect_from, frame, next, skip};
     use crate::support::{TestApi, recorder, taken};
-
-    type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-    /// How long any one expected message may take.
-    const WAIT: Duration = Duration::from_secs(5);
 
     fn now() -> Timestamp {
         "2026-10-16T09:00:00Z".parse().unwrap()
@@ -54,6 +44,7 @@ mod tests {
         }))
         .unwrap();
         MemoryCluster::new(State {
+            logs: BTreeMap::from([("shop/web-1".to_owned(), "one\ntwo\n".to_owned())]),
             objects: BTreeMap::from([(
                 "shop".to_owned(),
                 NamespaceObjects {
@@ -66,58 +57,16 @@ mod tests {
         })
     }
 
-    async fn serve(router: Router) -> SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        address
-    }
-
     fn app(cluster: &MemoryCluster) -> Router {
         TestApi::new(cluster).with_clock(now).router()
     }
 
-    async fn connect_from(
-        router: Router,
-        query: &str,
-        origin: Option<&str>,
-    ) -> Result<Socket, WsError> {
-        let address = serve(router).await;
-        let mut request = format!("ws://{address}/api/v1/projects/shop/pods/web-1/exec{query}")
-            .into_client_request()
-            .unwrap();
-        let origin = origin.map_or_else(|| format!("http://{address}"), str::to_owned);
-        request
-            .headers_mut()
-            .insert("origin", origin.parse().unwrap());
-        tokio_tungstenite::connect_async(request)
-            .await
-            .map(|(socket, _)| socket)
+    fn at(query: &str) -> String {
+        format!("/api/v1/projects/shop/pods/web-1/exec{query}")
     }
 
     async fn connect(router: Router, query: &str) -> Socket {
-        connect_from(router, query, None).await.unwrap()
-    }
-
-    async fn next(socket: &mut Socket) -> Message {
-        tokio::time::timeout(WAIT, socket.next())
-            .await
-            .expect("no message in time")
-            .expect("the socket ended")
-            .unwrap()
-    }
-
-    async fn frame(socket: &mut Socket) -> Value {
-        loop {
-            let message = next(socket).await;
-            if let Message::Text(text) = &message {
-                return serde_json::from_str(text).unwrap();
-            }
-            assert!(
-                message.is_binary(),
-                "expected a control frame, got {message:?}"
-            );
-        }
+        socket::connect(router, &at(query)).await
     }
 
     /// Reads terminal bytes until they contain `expected`; fails with what was seen.
@@ -129,14 +78,6 @@ mod tests {
                 panic!("expected {expected:?} after {seen:?}, got {message:?}");
             };
             seen.push_str(&String::from_utf8_lossy(bytes));
-        }
-    }
-
-    async fn close_code(socket: &mut Socket) -> (CloseCode, String) {
-        loop {
-            if let Message::Close(Some(close)) = next(socket).await {
-                return (close.code, close.reason.to_string());
-            }
         }
     }
 
@@ -205,36 +146,29 @@ mod tests {
     async fn an_idle_terminal_is_closed() {
         let router = TestApi::new(&cluster())
             .with_clock(now)
-            .with_terminal_idle(Duration::from_millis(300))
+            .with_terminal_idle(Duration::from_mins(15))
             .router();
         let mut socket = connect(router, "").await;
         assert_eq!(frame(&mut socket).await["type"], "ready");
+        output_until(&mut socket, "$ ").await;
+        for input in ["first", "second"] {
+            skip(Duration::from_mins(14)).await;
+            socket
+                .send(Message::binary(format!("{input}\r").into_bytes()))
+                .await
+                .unwrap();
+            output_until(&mut socket, &format!("{input}\r\n$ ")).await;
+        }
+        skip(Duration::from_mins(15)).await;
         assert_eq!(close_code(&mut socket).await.0, CloseCode::from(4001));
     }
 
-    /// A router whose session ends when `signed_out` turns `true` or closes.
     fn signed_in(signed_out: tokio::sync::watch::Receiver<bool>) -> Router {
-        struct Access {
-            cluster: Arc<dyn Cluster>,
-            signed_out: tokio::sync::watch::Receiver<bool>,
-        }
-        impl ClusterAccess for Access {
-            fn for_request(&self, _parts: &Parts) -> Result<Arc<dyn Cluster>, Box<Problem>> {
-                Ok(Arc::clone(&self.cluster))
-            }
-            fn signed_out(&self, _parts: &Parts) -> Option<tokio::sync::watch::Receiver<bool>> {
-                Some(self.signed_out.clone())
-            }
-        }
-        let access = Arc::new(Access {
-            cluster: Arc::new(cluster()),
-            signed_out,
-        });
         let options = Options {
             clock: now,
             ..Options::default()
         };
-        zeabur_api::router_with(access, options)
+        socket::signed_in(cluster(), || Arc::new(cluster()), signed_out, options)
     }
 
     #[tokio::test]
@@ -254,6 +188,20 @@ mod tests {
         assert_eq!(frame(&mut socket).await["type"], "ready");
         drop(session);
         assert_eq!(close_code(&mut socket).await.0, CloseCode::from(4002));
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_an_open_log_stream() {
+        let (sign_out, signed_out) = tokio::sync::watch::channel(false);
+        let request = axum::http::Request::get("/api/v1/projects/shop/pods/web-1/logs/follow")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = signed_in(signed_out).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        sign_out.send_replace(true);
+        let rest = axum::body::to_bytes(response.into_body(), 1 << 20);
+        let rest = tokio::time::timeout(WAIT, rest).await.unwrap().unwrap();
+        assert_eq!(rest, "", "no line comes after the sign-out");
     }
 
     /// A refusal names the permission.
@@ -342,7 +290,7 @@ mod tests {
     #[tokio::test]
     async fn another_origin_cannot_open_a_terminal() {
         for origin in ["https://attacker.example", "null"] {
-            let refused = connect_from(app(&cluster()), "", Some(origin)).await;
+            let refused = connect_from(app(&cluster()), &at(""), Some(origin)).await;
             let Err(WsError::Http(response)) = refused else {
                 panic!("{origin}: the handshake was not refused");
             };

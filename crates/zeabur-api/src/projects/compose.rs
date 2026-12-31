@@ -15,13 +15,14 @@ use zeabur_catalog::Catalog;
 use zeabur_core::problem::{Kind, Problem};
 use zeabur_kube::k8s_openapi::api::core::v1::Node;
 use zeabur_kube::{Cluster, ClusterExt as _};
-use zeabur_model::PodSecurityLevel;
+use zeabur_model::{PodSecurityLevel, StartCommand};
 use zeabur_plan::compose::{
     ComposeChange, ComposeRequest, ComposeService, ComposeVariable, Conversion, Counterpart,
     convert,
 };
 use zeabur_plan::{
-    Change, HostPort, ImageServiceChange, PlanRequest, ServiceVariable, ServiceVolume, WaitFor,
+    Change, HostPort, ImageServiceChange, PlanRequest, ServiceValue, ServiceVariable,
+    ServiceVolume, WaitFor,
 };
 
 pub(crate) use self::managed::template_of;
@@ -140,6 +141,12 @@ fn services(
     index: usize,
 ) -> Result<Vec<Change>, ApiError> {
     let refused = |detail: String| at(index, Problem::new(Kind::BadRequest, detail));
+    if let Some(service) = conversion.services.iter().find(|s| s.replicas == 0) {
+        return Err(refused(format!(
+            "Can't import {} with 0 replicas. Leave it out of the file, or set it to 1 and pause it after import.",
+            service.compose_name
+        )));
+    }
     let find = |name: &str| conversion.services.iter().find(|s| s.name == name);
     let mut changes = Vec::new();
     let mut targets = BTreeMap::new();
@@ -226,12 +233,14 @@ fn image_service(
             1
         },
         volumes,
-        registry: None,
-        pull_secret: None,
+        pull: None,
         // Compose images often run as root; Baseline lets them start.
         security: PodSecurityLevel::Baseline,
-        command: service.command.clone(),
-        args: service.args.clone(),
+        start_command: Some(StartCommand::Program {
+            command: service.command.clone(),
+            args: service.args.clone(),
+        })
+        .filter(|command| !command.is_empty()),
         wait_for: None,
     }
 }
@@ -253,17 +262,13 @@ fn variables(
                         .get(r.service.as_str())?
                         .rewrite(variable, variables, r.part)
                 })
-                .unwrap_or_else(|| {
-                    vec![ServiceVariable {
-                        name: variable.name.clone(),
-                        value: variable.value.clone(),
-                        value_from: None,
-                        expands: false,
-                    }]
-                })
+                .unwrap_or_else(|| vec![ServiceVariable::literal(&variable.name, &variable.value)])
         })
         .collect();
-    let filled = |v: &ServiceVariable| v.value_from.is_some() || !v.value.is_empty();
+    let filled = |v: &ServiceVariable| match &v.value {
+        ServiceValue::Text { value, .. } => !value.is_empty(),
+        ServiceValue::Secret { .. } => true,
+    };
     let with_value: BTreeSet<String> = rewritten
         .iter()
         .filter(|v| filled(v))

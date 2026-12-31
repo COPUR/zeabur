@@ -16,6 +16,7 @@ mod problem;
 mod rules;
 mod trace;
 
+pub use diagnose::fault::diagnosis;
 pub use diagnose::traffic::{TargetPort, same_protocol, target_port};
 pub use diagnose::{
     Namespace, Owner, RECENT, diagnose, failed_job_owners, missing_claim, refused_port, shortage,
@@ -28,8 +29,8 @@ pub use problem::{
 };
 pub use rules::{
     BUILTIN, ClusterTraits, DanglingRoute, IngressClassFact, Input, NamespaceFact, OpenStore,
-    ProjectPolicy, RETIRED_INGRESS_CONTROLLERS, Rule, cluster_gaps, evaluate, pod_security_warn,
-    policies_not_enforced,
+    ProjectPolicy, RETIRED_INGRESS_CONTROLLERS, Rule, SERVER_SETTINGS, ServerSetting,
+    builds_permission, cluster_gaps, evaluate, pod_security_warn, policies_not_enforced,
 };
 pub use trace::{
     Certificate, Certificates, Challenge, Resolved, TraceInput, diagnoses as trace_diagnoses,

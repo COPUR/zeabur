@@ -1,89 +1,144 @@
 // The backups of a project's data: a row for each database and disk, how far back each comes, what
 // a person can do with it, and the causes that stop several. The server concludes; this joins it.
 import type { Schemas } from "@/api/client"
+import { fails } from "@/model/backup-state"
 import { backupsOn, type Database } from "@/model/databases"
-import { diskName, type ProjectDisk } from "@/model/project-disks"
+import { diskName, type ListedDisk } from "@/model/project-disks"
 import { serviceTitle } from "@/model/service"
 import type { ProviderState } from "@/lib/status"
 import { k8upState, labelable, scheduleOf } from "@/model/volume-backups"
+import { storedBackups, type StoredBackups } from "@/model/volume-restores"
 
 type Data = Schemas.ProjectBackups
 
 /** `restore` what there is; else `setUp` backups, or start one `now` when they are scheduled. */
 export type Offer = "restore" | "setUp" | "now"
 
-export interface BackupRow {
-  key: string
+/** A backup that may fail, and where it is written. */
+export interface Failure {
   name: string
-  restorableTo?: string
-  /** `none`: no backup covers it. `waiting`: scheduled, and none has finished. */
-  standing: "restorable" | "none" | "waiting" | "unknown" | "unsupported"
   failing: boolean
   failingSince?: string
-  schedules: { cron: string; paused: boolean }[]
-  offer?: Offer
-  /** The component that backs it up is not installed. */
-  uninstalled: boolean
   /** Where its failing backups are written, to tell one cause from another. */
   location?: string
+}
+
+export interface BackupRow extends Failure {
+  key: string
+  restorableTo?: string
+  /** `none`: no backup covers it. `waiting`: scheduled, and none has finished. */
+  standing: "restorable" | "none" | "waiting" | "reading" | "unknown" | "unsupported"
+  schedules: { cron: string; paused: boolean }[]
+  offers: Offer[]
+  /** The component that backs it up is not installed. */
+  uninstalled: boolean
 }
 
 export type DatabaseRow = BackupRow & { kind: "database"; database: Database }
 export type DiskRow = BackupRow & {
   kind: "disk"
   claim: string
-  disk: ProjectDisk
-  /** The whole-project backup covers its files. */
-  inProject: boolean
-  /** A finished whole-project backup covers them. */
+  disk: ListedDisk
+  /** The last complete project backup requested a copy of the files. */
   projectCopy: boolean
+  /** It has stored backups and no schedule makes new ones. */
+  stopped?: boolean
+  /** What is stored of it, read when the project's backups name none to restore. */
+  stored?: StoredBackups
+}
+
+/** What `volumes/{claim}/restores` says of a disk. */
+export type StoredRead = "reading" | "unread" | Schemas.VolumeRestores
+
+/** The project's backups only name a time to restore to in the place a schedule names now. A disk
+ * without one may still have stored backups. */
+export const mayHaveStored = (row: DatabaseRow | DiskRow): row is DiskRow =>
+  row.kind === "disk" && !row.uninstalled && (row.standing === "none" || row.standing === "waiting")
+
+export function withStored(row: DiskRow, read: StoredRead): DiskRow {
+  if (read === "reading") return { ...row, standing: "reading", offers: [] }
+  if (read === "unread" || read.error) return { ...row, standing: "unknown", offers: [] }
+  const stored = storedBackups(read)
+  const [newest] = stored.restorable
+  if (!newest) return { ...row, stored }
+  const stopped = !read.schedule
+  return {
+    ...row,
+    stored,
+    stopped,
+    restorableTo: newest.takenAt,
+    standing: "restorable",
+    offers: stopped ? ["restore", ...row.offers] : ["restore"],
+  }
 }
 
 export interface ProjectBackupsSource {
   data: Data | undefined
   databases: readonly Database[]
-  disks: readonly ProjectDisk[]
+  disks: readonly ListedDisk[]
   /** Whether a database's backups can be started: they are known to be off. */
   startable: (database: Database) => boolean
 }
 
-export function backupRows(source: ProjectBackupsSource): (DatabaseRow | DiskRow)[] {
+function diskRows(data: Data | undefined, disks: readonly ListedDisk[]): DiskRow[] {
   const volumes = new Map(
-    source.data?.coverage.filter((c) => c.target.kind === "volume").map((c) => [c.target.name, c]),
+    data?.coverage.filter((c) => c.target.kind === "volume").map((c) => [c.target.name, c]),
   )
-  const disks = source.disks.flatMap((disk) =>
+  return disks.flatMap((disk) =>
     disk.disk.claims
       .filter((claim) => disk.kind !== "database" || volumes.has(claim))
-      .map((claim) => diskRow(source.data, disk, claim, volumes.get(claim))),
+      .map((claim) => diskRow(data, disk, claim, volumes.get(claim))),
   )
+}
+
+export function backupRows(source: ProjectBackupsSource): (DatabaseRow | DiskRow)[] {
+  const disks = diskRows(source.data, source.disks)
   // A database Zeabur cannot back up is backed up by its disks, when those are volumes.
-  const listed = new Set(disks.map((row) => (row.disk.kind === "database" ? row.disk.database : 0)))
+  const listed = new Set(
+    disks.flatMap(({ disk }) => (disk.kind === "database" ? [databaseKey(disk.database)] : [])),
+  )
   const databases = source.databases
-    .filter((database) => supported(database) || !listed.has(database))
+    .filter((database) => supported(database) || !listed.has(databaseKey(database)))
     .map((database) => databaseRow(source, database))
   return [...databases, ...disks]
 }
+
+const listed = (offer: Offer | undefined) => (offer ? [offer] : [])
+
+const databaseKey = (database: Pick<Database, "engine" | "provider" | "name">) =>
+  `database/${database.engine}/${database.provider}/${database.name}`
 
 const supported = (database: Database) => !database.unmanaged && !!database.backupAbilities
 
 function databaseRow(source: ProjectBackupsSource, database: Database): DatabaseRow {
   const { standing, schedules, store } = database.backups
   const restorableTo = standing.restorableTo ?? undefined
-  const failing = standing.state === "failing" || standing.state === "stalled"
   return {
+    ...databaseFailure(source.data, database.name, standing, store),
     kind: "database",
-    key: `database/${database.engine}/${database.provider}/${database.name}`,
+    key: databaseKey(database),
     database,
-    name: database.name,
     restorableTo,
     standing: databaseStanding(database),
+    schedules: schedules.map(({ cron, paused }) => ({ cron, paused })),
+    offers: listed(databaseOffer(source, database)),
+    uninstalled: standing.state === "notInstalled",
+  }
+}
+
+function databaseFailure(
+  data: Data | undefined,
+  name: string,
+  standing: Schemas.DatabaseBackupStanding,
+  store: Schemas.DatabaseBackupStore | null | undefined,
+): Failure {
+  const failing = fails(standing)
+  return {
+    name,
     failing,
     failingSince: standing.failingSince ?? undefined,
-    schedules: schedules.map(({ cron, paused }) => ({ cron, paused })),
-    offer: databaseOffer(source, database),
-    uninstalled: standing.state === "notInstalled",
     location: failing
-      ? locationOf(source.data, store?.secretName ?? undefined, store?.endpoint ?? undefined)
+      ? locationOf(data, store?.secretName ?? undefined, store?.endpoint ?? undefined)
       : undefined,
   }
 }
@@ -106,7 +161,7 @@ function databaseOffer(source: ProjectBackupsSource, database: Database): Offer 
 
 function diskRow(
   data: Data | undefined,
-  disk: ProjectDisk,
+  disk: ListedDisk,
   claim: string,
   coverage: Schemas.BackupCoverage | undefined,
 ): DiskRow {
@@ -125,16 +180,12 @@ function diskRow(
     standing: diskStanding(coverage, schedule),
     failing,
     schedules: scheduleWords(schedule),
-    offer: diskOffer(claim, coverage, schedule, tool === "installed"),
+    offers: listed(diskOffer(claim, coverage, schedule, tool === "installed")),
     uninstalled: uninstalled(tool, restorableTo),
     location: failing ? diskLocation(data, claim, schedule) : undefined,
-    inProject: copiedByVelero(coverage),
-    projectCopy: copiedByVelero(coverage) && projectRestorable(data),
+    projectCopy: coverage?.projectCopy === true,
   }
 }
-
-const projectRestorable = (data: Data | undefined) =>
-  data?.coverage.some((c) => c.target.kind === "namespace" && !!c.restorableTo) ?? false
 
 const diskLocation = (
   data: Data | undefined,
@@ -147,9 +198,6 @@ const uninstalled = (tool: ProviderState | undefined, restorableTo: string | und
 
 const scheduleWords = (schedule: Schemas.BackupSchedule | undefined) =>
   schedule ? [{ cron: schedule.cron, paused: schedule.paused }] : []
-
-const copiedByVelero = (coverage: Schemas.BackupCoverage | undefined) =>
-  coverage?.scheduledBy.some((by) => by.startsWith("velero:")) ?? false
 
 function diskStanding(
   coverage: Schemas.BackupCoverage | undefined,
@@ -180,33 +228,43 @@ const locationOf = (
   endpoint: string | undefined,
 ) => (secret ? data?.keysFrom[secret] : undefined) ?? endpoint
 
-export interface Outage {
+export interface Outage<Row extends Failure> {
   location: string
   /** The earliest time one of them stopped, when known. */
   since?: string
-  rows: (DatabaseRow | DiskRow)[]
+  rows: Row[]
 }
 
-/** The targets that none of `rows` is about. */
-export function unlisted(
-  coverage: readonly Schemas.BackupCoverage[],
-  rows: readonly (DatabaseRow | DiskRow)[],
-): Schemas.BackupCoverage[] {
-  const target = (kind: string, name: string, engine?: string | null) =>
-    [kind, engine ?? "", name].join("/")
-  const listed = new Set(
-    rows.map((row) =>
-      row.kind === "disk"
-        ? target("volume", row.claim)
-        : target("database", row.database.name, row.database.engine),
-    ),
+/** The targets whose backups fail, for Needs attention. */
+export const failingCoverage = (coverage: readonly Schemas.BackupCoverage[]) =>
+  coverage.filter(fails)
+
+/** The failing backups of each database and disk, and the failing targets that no disk's own
+ * schedule stands for, by the name of the disk. */
+export function failures(data: Data, disks: readonly ListedDisk[]) {
+  const failing = failingCoverage(data.coverage)
+  const all = diskRows(data, disks)
+  const named = new Map(all.map((row) => [row.claim, row]))
+  const diskOf = ({ kind, name }: Schemas.BackupTarget) =>
+    kind === "volume" ? named.get(name) : undefined
+  const databases = failing.flatMap(({ target, standing, store }) =>
+    standing ? [databaseFailure(data, target.name, standing, store)] : [],
   )
-  return coverage.filter(({ target: t }) => !listed.has(target(t.kind, t.name, t.engine)))
+  const rows: Failure[] = [...databases, ...all.filter((row) => row.failing)]
+  return {
+    rows,
+    others: failing
+      .filter((c) => !c.standing && !diskOf(c.target)?.failing)
+      .map((coverage) => ({
+        coverage,
+        name: diskOf(coverage.target)?.name ?? coverage.target.name,
+      })),
+  }
 }
 
 /** Places where the backups of two or more are failing: one cause, said once. */
-export function outages(rows: (DatabaseRow | DiskRow)[]): Outage[] {
-  const places = new Map<string, (DatabaseRow | DiskRow)[]>()
+export function outages<Row extends Failure>(rows: readonly Row[]): Outage<Row>[] {
+  const places = new Map<string, Row[]>()
   for (const row of rows) {
     if (row.location === undefined) continue
     places.set(row.location, [...(places.get(row.location) ?? []), row])

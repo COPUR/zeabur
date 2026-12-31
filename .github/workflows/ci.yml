@@ -38,12 +38,12 @@ jobs:
           persist-credentials: false
           fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '1' }}
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Check release dependencies
         if: github.head_ref == 'release/next' || github.event_name == 'merge_group'
-        uses: zeabur-oss/.github/actions/release-check@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/release-check@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
       - name: Install dependencies
         run: nix develop -c bun install --frozen-lockfile
       - parallel:
@@ -70,11 +70,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Run tests
-        uses: zeabur-oss/.github/actions/ci-test@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-test@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
 
   ui:
     name: Web UI
@@ -88,32 +88,36 @@ jobs:
           # fallow audit compares HEAD with HEAD^.
           fetch-depth: 2
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Check web UI
         run: nix develop -c scripts/ci/ui.sh
 
   demo:
-    name: Demo browser tests
+    name: Demo browser tests (${{ matrix.half }}/2)
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2]
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Test the demo server in a browser
-        run: nix develop -c scripts/ci/demo.sh
+        run: nix develop -c scripts/ci/demo.sh --shard=${{ matrix.half }}/2
       - name: Keep the traces of failed tests
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: demo-test-results
+          name: demo-test-results-${{ matrix.half }}
           path: web/test-results
           if-no-files-found: ignore
           retention-days: 7
@@ -129,7 +133,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Check desktop workspace
@@ -146,44 +150,48 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Build without embedded UI
         run: nix develop -c scripts/ci/no-ui.sh
 
+  # `timeout` stops the script of a cluster job before GitHub stops the job, which leaves it no time
+  # to print what the cluster was doing.
   cluster:
     name: Cluster integration
     if: github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Run cluster tests
-        run: nix develop -c scripts/ci/cluster.sh
+        run: nix develop -c timeout --verbose --kill-after=4m 28m scripts/ci/cluster.sh
 
   cluster-ui:
     name: Cluster browser tests
+    # A push to main fills the caches that the cluster jobs of the merge queue read.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Run browser tests on a cluster
-        run: nix develop -c scripts/ci/cluster-ui.sh
+        run: nix develop -c timeout --verbose --kill-after=4m 28m scripts/ci/cluster-ui.sh
       - name: Keep the traces of failed tests
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -197,18 +205,18 @@ jobs:
     name: End-to-end tests
     if: github.event_name == 'merge_group' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Nix
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           rust-cache: true
       - name: Run end-to-end tests
-        run: nix develop -c scripts/ci/e2e.sh
+        run: nix develop -c timeout --verbose --kill-after=4m 28m scripts/ci/e2e.sh
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -265,7 +273,7 @@ jobs:
           persist-credentials: false
       - name: Set up Nix
         if: steps.changed.outputs.run == 'true'
-        uses: zeabur-oss/.github/actions/ci-setup@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-setup@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
       - name: Read tool versions and build web assets
         id: versions
         if: steps.changed.outputs.run == 'true'
@@ -348,6 +356,6 @@ jobs:
       actions: read
     steps:
       - name: Report failed jobs
-        uses: zeabur-oss/.github/actions/ci-result@04f6352ae505034516bbe14e08f1727367a897ec # main
+        uses: zeabur-oss/.github/actions/ci-result@0a44550c8505667011a18ed5b763e1dbfa08da44 # main
         with:
           results: ${{ toJSON(needs) }}

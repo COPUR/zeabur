@@ -149,6 +149,36 @@ test.describe(() => {
     await shot({ clip: dialog })
   })
 })
+// Apps that members sign in to (docs/zh-TW/cluster/connected-apps.mdx).
+test("connected-apps-list", async ({ page, shot }) => {
+  await page.goto("/members/apps", { waitUntil: "networkidle" })
+  await expect(page.locator("main section li").first()).toBeVisible()
+  await shot({ clip: "main" })
+})
+test.describe(() => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto("/members/apps", { waitUntil: "networkidle" })
+    await page.locator('[data-slot="page-header"] [data-slot="button"]').click()
+    await page.locator(`${dialog} input[data-slot="input"]`).first().fill("Outline")
+    await page
+      .locator(`${dialog} input[inputmode="url"]`)
+      .first()
+      .fill("https://wiki.example.com/auth/oidc.callback")
+  })
+  test("connected-app-form", async ({ page, shot }) => {
+    await expect(page.locator(dialog)).toBeVisible()
+    await shot({ clip: dialog })
+  })
+  test("connected-app-values", async ({ page, shot }) => {
+    await page.locator(footerButton).click()
+    await expect(page.locator(`${dialog} button:text-is("YAML")`)).toBeVisible()
+    await page.locator(footerButton).click()
+    const values = `${dialog} [data-slot="copy-input"] input`
+    await expect(page.locator(values).first()).toBeVisible()
+    // The client ID and the secret are new on every run.
+    await shot({ clip: dialog, blank: values })
+  })
+})
 test("members-reset", async ({ page, shot }) => {
   await page.goto("/members", { waitUntil: "networkidle" })
   await page.locator("main button", { hasText: "Carol Lin" }).click()
@@ -293,7 +323,7 @@ const reviewMaintenance = async (page: Page) => {
   await openSetting(page, "maintenance")
   await expect(page.locator(`${drawer} textarea`)).toBeVisible()
   await page.locator('[data-slot="dialog-footer"] button:last-child').click()
-  await page.locator('[data-slot="draft-bar"] button:last-child').click()
+  await page.locator('[data-slot="draft-bar"] button:first-child').click()
 }
 test("domain-cert", async ({ page, shot }) => {
   await openSetting(page, "certificate")
@@ -461,7 +491,7 @@ test("variables-secret", async ({ page, shot }) => {
 })
 test("variables-review", async ({ page, shot }) => {
   await changeNodeEnv(page)
-  await page.locator('[data-slot="draft-bar"] button:last-child').click()
+  await page.locator('[data-slot="draft-bar"] button:first-child').click()
   await expect(page.locator('[data-slot="dialog-content"] [role="group"]')).toBeVisible()
   await shot({ clip: '[data-slot="dialog-content"]' })
 })
@@ -491,7 +521,7 @@ test("domain-review", async ({ page, shot }) => {
   await page.locator('#net-public [data-slot="container-header"] button').click()
   await page.locator("[role=dialog] form input").first().fill("app.example.com")
   await page.locator('[role=dialog] form button[type="submit"]').click()
-  await page.locator('[data-slot="draft-bar"] button:last-child').click()
+  await page.locator('[data-slot="draft-bar"] button:first-child').click()
   await expect(page.locator('[data-slot="dialog-content"] button:text-is("YAML")')).toBeVisible()
   await shot({ clip: '[data-slot="dialog-content"]' })
 })
@@ -537,7 +567,7 @@ async function pickImageUpdates(page: Page) {
   await pickOption(page, selects.nth(1), 2)
 }
 async function reviewDraft(page: Page) {
-  await page.locator('[data-slot="draft-bar"] button:last-child').click()
+  await page.locator('[data-slot="draft-bar"] button:first-child').click()
   await expect(page.locator('[data-slot="dialog-content"] button:text-is("YAML")')).toBeVisible()
 }
 test.describe(() => {
@@ -581,7 +611,7 @@ test("compute-review", async ({ page, shot }) => {
   })
   await expect(page.locator("#compute input").first()).toBeVisible()
   await page.locator("#compute input").first().fill("3")
-  await page.locator('[data-slot="draft-bar"] button:last-child').click()
+  await page.locator('[data-slot="draft-bar"] button:first-child').click()
   await expect(page.locator('[data-slot="dialog-content"] [role="group"]')).toBeVisible()
   await shot({ clip: '[data-slot="dialog-content"]' })
 })
@@ -723,7 +753,8 @@ test("terminal-no-shell", async ({ page, shot }) => {
 // YAML objects (docs/zh-TW/configure/objects-yaml.mdx).
 test("objects-map", async ({ page, shot }) => {
   await page.goto("/projects/shop/objects?of=apps/Deployment/api", { waitUntil: "networkidle" })
-  await expect(page.locator("main svg path").first()).toBeAttached()
+  await expect(page.locator(".cm-content")).toBeVisible()
+  await expect(page.locator("main footer")).toContainText("spec.")
   await shot({ clip: "main" })
 })
 test("objects-edit", async ({ page, shot }) => {
@@ -736,7 +767,7 @@ test("objects-edit", async ({ page, shot }) => {
   await page.keyboard.press("Enter")
   await page.keyboard.type("minReadySecond: 5")
   await page.keyboard.press("Escape")
-  await expect(page.locator(".cm-mark-fail").first()).toBeVisible()
+  await expect(page.locator("main footer")).toContainText("minReadySeconds")
   await shot({ clip: "main" })
 })
 test("objects-create", async ({ page, shot }) => {
@@ -907,7 +938,7 @@ test("cluster", async ({ page, shot }) => {
 // Change NODE_ENV, save, and open the technical details of the review.
 test("change-review", async ({ page, shot }) => {
   await changeNodeEnv(page)
-  await page.locator('[data-slot="draft-bar"] button[data-slot="button"]:last-child').click()
+  await page.locator('[data-slot="draft-bar"] button:first-child').click()
   await page.locator('[role="dialog"] button:text-is("YAML")').click()
   await expect(page.locator('[role="dialog"] pre, [role="dialog"] code').first()).toBeVisible()
   await shot({ clip: '[role="dialog"]' })

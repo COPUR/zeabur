@@ -17,6 +17,7 @@
   pages:
     steps: 升級 Zeabur 開源版
     notes: 升級須知
+    catalog-v4: 為 v0.4.0 調整元件和自己架設的 Catalog
 - group: deploy
   label: 部署服務
   pages:
@@ -51,15 +52,17 @@
 - group: cluster
   label: 管理叢集
   pages:
+    server-permissions: 伺服器自己的權限
     settings: 調整叢集名稱、網域與用量歷史
     members: 邀請成員並分配專案權限
+    connected-apps: 讓成員登入你的應用程式
     github-app: 用 GitHub App 部署私有儲存庫
     notifications: 把叢集警示送到通知管道
     backups: 備份叢集並從備份還原
     nodes: 新增與維護節點
     components: 檢視與安裝叢集元件
     external-secrets: 從外部機密庫同步機密
-    s3-destinations: 登錄共用的 S3 備份目的地
+    s3-destinations: 登錄共用的備份存放位置
     diagnosis: 看懂狀態、警告與診斷
 - group: reference
   label: 參考

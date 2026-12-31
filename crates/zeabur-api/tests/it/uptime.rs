@@ -2,7 +2,7 @@
 //! the metrics store measured.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use axum::http::StatusCode;
@@ -13,7 +13,7 @@ mod tests {
     use zeabur_kube::memory::MemoryCluster;
     use zeabur_kube::{Cluster as _, Identity, NamespaceObjects, ServedResource};
 
-    use crate::common::send;
+    use crate::common::{apply_body, send};
     use crate::support::{TestApi, planned_and_applied};
 
     /// The end of a step of every range.
@@ -113,6 +113,7 @@ mod tests {
             },
             namespaces: vec![
                 serde_json::from_value(json!({"metadata": {"name": "shop",
+                    "creationTimestamp": "2026-01-01T00:00:00Z",
                     "labels": {"zeabur.com/project": "true"}}}))
                 .unwrap(),
             ],
@@ -247,7 +248,7 @@ mod tests {
     }
 
     /// The Ingress `name` of the shop, for `hosts`.
-    fn ingress(name: &str, hosts: &[&str]) -> Ingress {
+    pub(crate) fn ingress(name: &str, hosts: &[&str]) -> Ingress {
         let rules: Vec<Value> = hosts
             .iter()
             .map(|host| {
@@ -265,7 +266,7 @@ mod tests {
 
     /// A shop whose Ingresses have these hosts, with a check for `shop.example.com` and a probe
     /// a person wrote.
-    fn checked_shop(ingresses: Vec<Ingress>) -> MemoryCluster {
+    pub(crate) fn checked_shop(ingresses: Vec<Ingress>) -> MemoryCluster {
         let url = "https://shop.example.com";
         let ours = zeabur_modules::blackbox_exporter::probe("shop", "shop.example.com", url);
         let mut ours = serde_json::to_value(ours).unwrap();
@@ -320,11 +321,89 @@ mod tests {
             assert_eq!(probes(&cluster).await, ["mine"], "{change}");
         }
 
+        let cluster = checked_shop(vec![ingress("web", &hosts)]);
+        let recorded = zeabur_kube::recording::Recording::new(cluster);
+        let app = TestApi::new(&recorded).with_clock(now).router();
+        let path = "/api/v1/projects/shop/plan";
+        let request = json!({"changes": removed});
+        let (status, planned) = send(&app, "POST", path, Some(&request)).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        assert_eq!(planned["objects"].as_array().unwrap().len(), 2, "{planned}");
+        assert_eq!(recorded.tally()["namespace_objects shop"], 1);
+
         // Another route still has the host.
         let cluster = checked_shop(vec![ingress("web", &hosts), ingress("api", &hosts)]);
         let app = TestApi::new(&cluster).with_clock(now).router();
         planned_and_applied(&app, "shop", removed).await;
         assert_eq!(probes(&cluster).await.len(), 2);
+    }
+
+    /// A route goes with its last domain. When it got another one since the review, it stays.
+    #[tokio::test]
+    async fn a_route_that_got_another_domain_is_not_deleted_with_its_last_one() {
+        let cluster = checked_shop(vec![ingress("web", &["shop.example.com"])]);
+        let app = TestApi::new(&cluster).with_clock(now).router();
+        let changes = json!([{"op": "removeDomain", "hostname": "shop.example.com",
+            "route": {"kind": "Ingress", "name": "web"}}]);
+        let path = "/api/v1/projects/shop";
+        let request = json!({"changes": changes});
+        let (status, planned) = send(&app, "POST", &format!("{path}/plan"), Some(&request)).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        cluster.update(|s| {
+            let mut route = ingress("web", &["shop.example.com", "www.example.com"]);
+            route.metadata.resource_version = Some("900".to_owned());
+            s.objects.get_mut("shop").unwrap().ingresses = vec![route];
+        });
+        let body = apply_body(&changes, &planned);
+        let (status, problem) = send(&app, "POST", &format!("{path}/apply"), Some(&body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(
+            cluster.inspect(|s| s.objects["shop"].ingresses.len()),
+            Some(1)
+        );
+    }
+
+    /// Given a check that does not read, removing its domain fails and names it: its alert would
+    /// fire for ever. A probe a person wrote that does not read is not in the way.
+    #[tokio::test]
+    async fn a_check_that_does_not_read_is_not_left_behind_unsaid() {
+        let request = json!({"changes": [{"op": "removeDomain", "hostname": "shop.example.com",
+            "route": {"kind": "Ingress", "name": "web"}}]});
+        for (odd, expected) in [
+            ("shop.example.com", StatusCode::UNPROCESSABLE_ENTITY),
+            ("mine", StatusCode::OK),
+        ] {
+            let cluster = checked_shop(vec![ingress("web", &["shop.example.com"])]);
+            cluster.update(|s| {
+                let probe = s
+                    .dynamic
+                    .iter_mut()
+                    .find(|o| o.metadata.name.as_deref() == Some(odd))
+                    .unwrap();
+                probe.data["spec"]["targets"] = json!("shop.example.com");
+            });
+            let app = TestApi::new(&cluster).with_clock(now).router();
+            let path = "/api/v1/projects/shop/plan";
+            let (status, answer) = send(&app, "POST", path, Some(&request)).await;
+            assert_eq!(status, expected, "{answer}");
+            assert_eq!(
+                answer["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("\"shop.example.com\" is invalid")),
+                expected != StatusCode::OK,
+                "{answer}"
+            );
+
+            // The request may delete the check itself.
+            let mut both = request.clone();
+            both["changes"].as_array_mut().unwrap().push(
+                json!({"op": "delete", "name": odd, "resource":
+                {"group": "operator.victoriametrics.com", "version": "v1beta1",
+                 "resource": "vmprobes"}}),
+            );
+            let (status, answer) = send(&app, "POST", path, Some(&both)).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
     }
 
     #[tokio::test]
@@ -342,48 +421,6 @@ mod tests {
         assert_eq!(
             body["domains"][0]["check"]["object"]["name"],
             "store.example.com"
-        );
-    }
-
-    /// Given a renamed domain whose check is not moved yet, when what is left is planned, then the
-    /// new check is created before the old one, which says what to check, is deleted.
-    #[tokio::test]
-    async fn a_rename_that_stopped_before_its_check_still_moves_it() {
-        let cluster = checked_shop(vec![ingress("web", &["shop.example.com"])]);
-        let app = TestApi::new(&cluster).with_clock(now).router();
-        let changes = json!([{"op": "renameDomain", "from": "shop.example.com",
-            "to": "store.example.com", "route": {"kind": "Ingress", "name": "web"}}]);
-        let path = "/api/v1/projects/shop/plan";
-        let (_, planned) = send(&app, "POST", path, Some(&json!({"changes": changes}))).await;
-        let resume: Vec<Value> = planned["objects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| {
-                json!({"target": o["target"], "uid": o["uid"],
-                    "deletes": o["write"]["type"] == "delete",
-                    "done": o["target"]["kind"] == "Ingress"})
-            })
-            .collect();
-        cluster.update(|s| {
-            let ingresses = &mut s.objects.get_mut("shop").unwrap().ingresses;
-            *ingresses = vec![ingress("web", &["store.example.com"])];
-        });
-        let request = json!({"changes": changes, "resume": resume});
-        let (status, left) = send(&app, "POST", path, Some(&request)).await;
-        assert_eq!(status, StatusCode::OK, "{left}");
-        let writes: Vec<(&Value, &Value)> = left["objects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| (&o["target"]["name"], &o["write"]["type"]))
-            .collect();
-        assert_eq!(
-            writes,
-            [
-                (&json!("store.example.com"), &json!("create")),
-                (&json!("shop.example.com"), &json!("delete"))
-            ]
         );
     }
 

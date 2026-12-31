@@ -9,15 +9,17 @@ import type { Schemas } from "@/api/client"
 import { projectGapsQuery } from "@/api/queries"
 import { AttentionRow } from "@/components/attention-row"
 import { OpenComponentButton } from "@/components/component-installs"
+import { BuildPermissionsDialog } from "@/components/build-permissions"
 import { Citations } from "@/components/citations"
 import { useDeploy } from "@/components/plan/deploy"
 import { FormDrawer } from "@/components/plan/plan-drawer"
 import { usePlanner } from "@/components/plan/planner"
 import { StoreFenceDialog } from "@/components/store-fence"
-import { useSentence, useT } from "@/i18n"
+import { useSentence, useT, type Translate } from "@/i18n"
 import { yamlLink } from "@/lib/place"
 import { useOutside } from "@/lib/project-name"
 import { connectionsForm, fixForm, type FixForm } from "@/model/fixes"
+import { useClusterAdmin } from "@/components/gate"
 import { rowsOf, skipChange, stepOf, warningsAbout, type SuggestionRow } from "@/model/suggestions"
 import { Button, buttonVariants } from "@zeabur-oss/design-system/components/button"
 import { Card } from "@zeabur-oss/design-system/components/card"
@@ -33,11 +35,33 @@ type Unexplained = Extract<Rule, "no-network-policy" | "project-without-network-
 const explained = (rule: Rule): rule is Exclude<Rule, Unexplained> =>
   rule !== "no-network-policy" && rule !== "project-without-network-policy"
 
+/** The rules whose one gap says the title itself. */
+type OwnTitle = "longhorn-copies" | "traefik-replicas" | "builds-permission"
+
+const hasOwnTitle = (rule: Rule): rule is OwnTitle =>
+  rule === "longhorn-copies" || rule === "traefik-replicas" || rule === "builds-permission"
+
+function ownDetail(t: Translate, rule: OwnTitle, message: Schemas.Gap["message"]) {
+  if (rule === "builds-permission") {
+    // The title names a single project.
+    const names = message.params?.projects?.split(", ") ?? []
+    return names.length > 1 ? t("common.list", names) : undefined
+  }
+  return rule === "longhorn-copies" && message.params?.current === "2"
+    ? t("gap.twoCopies")
+    : t(`gap.why.${rule}`)
+}
+
 /** What a row says: what is wrong, and what can happen. */
 export function useRowText() {
+  const write = useSentence()
   const t = useT()
   return (row: SuggestionRow): { title: string; why?: string } => {
     const { rule, names, noun } = row
+    if (hasOwnTitle(rule)) {
+      const [gap] = row.gaps as [Schemas.ListedGap]
+      return { title: write(gap.message), why: ownDetail(t, rule, gap.message) }
+    }
     const who = t("gap.who", names, noun)
     const why = explained(rule) ? t(`gap.why.${rule}`) : undefined
     // The title has the count alone when there are many.
@@ -324,10 +348,33 @@ function Ways({
 export function ClusterGaps({ gaps }: { gaps: Schemas.ListedGap[] }) {
   return (
     <ul className="divide-y divide-v2-border">
-      {rowsOf(gaps).map((row) => (
-        <ClusterGapRow key={row.rule} row={row} />
-      ))}
+      {rowsOf(gaps).map((row) =>
+        row.rule === "builds-permission" ? (
+          <AllowBuildsRow key={row.rule} row={row} />
+        ) : (
+          <ClusterGapRow key={row.rule} row={row} />
+        ),
+      )}
     </ul>
+  )
+}
+
+function AllowBuildsRow({ row }: { row: SuggestionRow }) {
+  const t = useT()
+  const { title, why } = useRowText()(row)
+  const [open, setOpen] = useState(false)
+  const admin = useClusterAdmin()
+  return (
+    <AttentionRow title={title} detail={why}>
+      {admin ? (
+        <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+          {t("gap.allowBuilds")}
+        </Button>
+      ) : (
+        t("refused.ask")
+      )}
+      {open ? <BuildPermissionsDialog onClose={() => setOpen(false)} /> : null}
+    </AttentionRow>
   )
 }
 
@@ -336,7 +383,8 @@ function ClusterGapRow({ row }: { row: SuggestionRow }) {
   const { title, why } = useRowText()(row)
   const [open, setOpen] = useState<string | true>()
   const close = () => setOpen(undefined)
-  const [{ fix }] = row.gaps as [Schemas.ListedGap]
+  const admin = useClusterAdmin()
+  const [{ fix, message }] = row.gaps as [Schemas.ListedGap]
   let button: ReactNode = (
     <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
       {t("gap.look")}
@@ -349,6 +397,20 @@ function ClusterGapRow({ row }: { row: SuggestionRow }) {
         {t("gap.limitConnections")}
       </Button>
     )
+  if (fix.type === "reviewSetting") {
+    const { component, input } = fix
+    if (!admin)
+      return (
+        <AttentionRow title={title} detail={`${why} ${t("refused.ask")}`}>
+          {message.params?.current} → {fix.value}
+        </AttentionRow>
+      )
+    button = (
+      <Link className={outline} to="/cluster/components" search={{ component, input }}>
+        {t("gap.reviewSetting")}
+      </Link>
+    )
+  }
   if (fix.type === "installComponent")
     button = (
       <OpenComponentButton id={fix.component} className={outline}>

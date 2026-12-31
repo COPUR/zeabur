@@ -11,11 +11,9 @@ import { evidenceQuery, projectProblemsQuery, queryClient } from "@/api/queries"
 import { CopyText } from "@/components/copy-text"
 import { useOpenTerminal } from "@/components/open-terminal"
 import { fixLead, originSentence } from "@/components/origin"
-import { LineButton } from "@/components/overview-card"
 import { usePlanner } from "@/components/plan/planner"
 import { Layers, Raw, type RawRow } from "@/components/problem"
 import { RouteChecks } from "@/components/route-trace"
-import { StatusDot } from "@/components/status"
 import { Button, buttonVariants } from "@zeabur-oss/design-system/components/button"
 import { Drawer } from "@zeabur-oss/design-system/components/drawer"
 import { useSentence, useT, writeSentence, type Sentence, type Translate } from "@/i18n"
@@ -25,7 +23,7 @@ import { writeBundle } from "@/model/bundle"
 import { originOf } from "@/model/origin"
 import { isTask, type Service } from "@/model/service"
 import { nextStep, PortFixButton, quiet, type ButtonLook } from "@/components/wrong-port"
-import type { ServicePlace } from "@/routes/search"
+import type { ServicePlace } from "@/lib/page-places"
 
 export type Diagnosis = Schemas.Diagnosis
 
@@ -110,10 +108,9 @@ const firstPod = (d: Diagnosis) => ({ pod: d.pods[0] })
 const opens: Partial<Record<DiagnosisAction["tab"], (d: Diagnosis) => Partial<DiagnosisAction>>> = {
   logs: firstPod,
   events: firstPod,
-  networking: ({ cause }) => {
+  networking: ({ reason, cause }) => {
     // The Kubernetes Service to create has no domain and no YAML yet.
-    if (cause.key === "diagnosis.unreachable.cause.noGoverning")
-      return { label: "diagnosis.action.networkingTab" }
+    if (reason === "noGoverning") return { label: "diagnosis.action.networkingTab" }
     const address = cause.params?.address
     return typeof address === "string" ? { domain: address } : {}
   },
@@ -326,7 +323,7 @@ function DiagnosisActions({
 }
 
 /** Whether the replicas' logs can say more; they know nothing of a build or of the way to them. */
-export const aboutReplicas = (d: Diagnosis) =>
+const aboutReplicas = (d: Diagnosis) =>
   d.kind !== "unreachable" && d.remedy !== "setNetworking" && d.remedy !== "readBuild"
 
 function CopyDiagnosis({
@@ -356,18 +353,20 @@ function CopyDiagnosis({
 }
 
 /** The one step that removes `d`, as the page's main button: the change the server worked out, what
- * to hand to the person who must act, or the tab where it is done. Nothing when that tab is Logs,
- * which has a button of its own. */
+ * to hand to the person who must act, or the tab where it is done. */
 export function NextFix({
   d,
   project,
   service,
   route,
+  toLogs = null,
 }: {
   d: Diagnosis
   project: string
   service: Service
   route?: Schemas.RouteTraceView
+  /** The button that leads to the logs, for when they are where to go. */
+  toLogs?: ReactNode
 }) {
   const t = useT()
   const logs = useLogsReadable(project)
@@ -376,7 +375,7 @@ export function NextFix({
   if (fixLead(t, originOf(d).fixer))
     return <CopyDiagnosis d={d} service={service} project={project} primary size="default" />
   const action = diagnosisAction(d, logs)
-  if (action.tab === "logs") return null
+  if (action.tab === "logs") return toLogs
   return (
     <Link {...actionLink(project, service, action)} className={buttonVariants(nextStep)}>
       {t(action.label)}
@@ -472,22 +471,5 @@ function LogsAndTerminal({
         </Button>
       ) : null}
     </>
-  )
-}
-
-/** One more thing that is wrong, below a card's main state; it opens what the server says. */
-export function DiagnosisLine({
-  diagnosis,
-  onOpen,
-}: {
-  diagnosis: Schemas.Diagnosis
-  onOpen: (d: Schemas.Diagnosis) => void
-}) {
-  const write = useSentence()
-  return (
-    <LineButton onClick={() => onOpen(diagnosis)}>
-      <StatusDot health={diagnosis.severity} />
-      <span className="min-w-0 font-medium break-words">{write(diagnosis.cause)}</span>
-    </LineButton>
   )
 }

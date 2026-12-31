@@ -30,6 +30,7 @@
 
 use std::collections::BTreeMap;
 
+use json_patch::PatchOperation;
 use k8s_openapi::api::core::v1::{ConfigMap, Service};
 use k8s_openapi::api::networking::v1::{
     HTTPIngressPath, HTTPIngressRuleValue, Ingress, IngressBackend, IngressRule,
@@ -41,9 +42,10 @@ use zeabur_model::adapters::error_pages::{
     MAINTENANCE_PORT, PAGE_SERVER_LABEL, PAGES_PORT, PageServer, is_page_server, page_server,
 };
 use zeabur_model::adapters::traefik;
-use zeabur_model::http_route::{HttpRoute, HttpRouteRulesBackendRefs};
+use zeabur_model::http_route::{HttpRoute, maintenance_backend};
+use zeabur_model::{Message, tls_entry};
 
-use crate::access::{middleware_resource, owner_of};
+use crate::access::{middleware_resource, owner_of, redirect_rule};
 use crate::change::{Change, ErrorPageHtml, RouteKind, RouteRef, Target};
 use crate::checks::ResourceRef;
 use crate::json::{add, list_at, meta_of, pointer, remove, replace, test};
@@ -52,13 +54,11 @@ use crate::plan::{
     ErrorKind, PlanError, Planner, error, http_route_target, ingress_target, to_json,
 };
 use crate::route::read_http_route;
-use crate::route_backend::{Feature, backend, unsupported};
 use crate::rules::route_name;
 
 /// The prefix of the Traefik annotations on an Ingress that set up its router.
 const ROUTER_PREFIX: &str = "traefik.ingress.kubernetes.io/router.";
 const PRIORITY: &str = "traefik.ingress.kubernetes.io/router.priority";
-const NAME_MAX: usize = 253;
 
 /// The largest page, so that the ConfigMap stays far below its limit of 1 MiB.
 const PAGE_MAX: usize = 64 * 1024;
@@ -171,7 +171,7 @@ impl Planner<'_> {
         let name = found.metadata.name.clone().unwrap_or_default();
         Self::refuse_managed(&found.metadata, "ConfigMap", &name)?;
         let object = to_json(found)?;
-        let operations: Vec<Value> = given
+        let operations: Vec<PatchOperation> = given
             .iter()
             .filter(|(key, html)| {
                 object
@@ -183,7 +183,7 @@ impl Planner<'_> {
             .collect();
         if operations.is_empty() {
             return Err(error(
-                ErrorKind::BadRequest,
+                ErrorKind::Unchanged,
                 "same_pages",
                 "The pages already have this HTML.",
             ));
@@ -198,6 +198,7 @@ impl Planner<'_> {
     /// The project's page server: the one Service labelled [`PAGE_SERVER_LABEL`], in the project
     /// or among the objects this plan creates.
     pub(crate) fn page_server(&self) -> Result<PageServer, PlanError> {
+        self.refuse_unread("services", "it cannot find the page server")?;
         let requested: Vec<Service> = self
             .requested
             .iter()
@@ -235,14 +236,10 @@ impl Planner<'_> {
     }
 
     pub(crate) fn error_pages(&mut self, route: &RouteRef, enabled: bool) -> Result<(), PlanError> {
-        let writer = backend(route.kind);
-        if !writer.supports(Feature::ErrorPages) {
-            return Err(unsupported(
-                Feature::ErrorPages,
-                writer,
-                "Gateway API has no filter for error pages. Add them to a domain on an Ingress.",
-            ));
-        }
+        route.kind.needs_ingress(
+            "error pages",
+            "Gateway API has no filter for error pages. Add them to a domain on an Ingress.",
+        )?;
         let object = self.checked_route(route, "")?;
         self.refuse_without_traefik(&object, &route.name)?;
         let ingress = route.name.as_str();
@@ -291,20 +288,55 @@ impl Planner<'_> {
         enabled: bool,
     ) -> Result<(), PlanError> {
         let object = self.checked_route(route, hostname)?;
-        let writer = backend(route.kind);
-        let shown = writer.in_maintenance(self, &route.name, hostname, &object)?;
-        match (enabled, shown) {
-            (true, true) => Err(error(
+        let shown = match route.kind {
+            RouteKind::Ingress => self.maintenance_ingress(&route.name, hostname).is_some(),
+            RouteKind::HttpRoute => {
+                shows_maintenance(&read_http_route(&object)?, self.page_server().ok().as_ref())
+            }
+        };
+        match (route.kind, enabled, shown) {
+            (_, true, true) => Err(error(
                 ErrorKind::Conflict,
                 "in_maintenance",
                 format!("{hostname} already shows the maintenance page."),
             )),
-            (false, false) => Err(error(
+            (RouteKind::HttpRoute, false, false) => Err(crate::plan::refusal(
+                ErrorKind::Invalid,
+                "maintenance_backend_unknown",
+                format!(
+                    "Can't identify the maintenance Service and port for {hostname}. Deploy the error-pages template again, or edit the HTTPRoute with kubectl."
+                ),
+                Message::new("problem.summary.maintenance.backend").with("hostname", hostname),
+                Message::new("problem.maintenance.fix.backend"),
+            )),
+            (RouteKind::Ingress, false, false) => Err(error(
                 ErrorKind::NotFound,
                 "not_in_maintenance",
                 format!("{hostname} does not show the maintenance page."),
             )),
-            _ => writer.maintenance(self, &route.name, hostname, object, enabled),
+            (RouteKind::Ingress, false, true) => self.end_maintenance_ingress(route, hostname),
+            (RouteKind::Ingress, true, false) => {
+                let server = self.page_server()?;
+                self.refuse_without_traefik(&object, &route.name)?;
+                self.start_ingress_maintenance(&route.name, &object, hostname, &server)
+            }
+            (RouteKind::HttpRoute, false, true) => {
+                self.restore_backends(&route.name, &object, &self.page_server()?)
+            }
+            (RouteKind::HttpRoute, true, false) => {
+                if redirect_rule(&read_http_route(&object)?).is_some() {
+                    return Err(error(
+                        ErrorKind::Conflict,
+                        "redirecting",
+                        format!(
+                            "{hostname} redirects, so nobody would see the maintenance page; stop the redirect first."
+                        ),
+                    ));
+                }
+                let server = self.page_server()?;
+                let (name, object) = self.own_http_route(&route.name, object, hostname)?;
+                self.weigh_backends(&name, &object, &server)
+            }
         }
     }
 
@@ -327,16 +359,7 @@ impl Planner<'_> {
         if route.kind != RouteKind::Ingress {
             return Ok(());
         }
-        self.delete_maintenance_ingress(&route.name, hostname)
-    }
-
-    /// Deletes the maintenance Ingress of Ingress `owner` for `hostname`, when it has one.
-    pub(crate) fn delete_maintenance_ingress(
-        &mut self,
-        owner: &str,
-        hostname: &str,
-    ) -> Result<(), PlanError> {
-        self.maintenance_ingress(owner, hostname)
+        self.maintenance_ingress(&route.name, hostname)
             .map_or(Ok(()), |name| {
                 self.delete(&RouteKind::Ingress.resource(), &name, None)
             })
@@ -346,7 +369,7 @@ impl Planner<'_> {
         clippy::disallowed_types,
         reason = "a plan's working object is a Value edited by JSON Patch"
     )]
-    pub(crate) fn start_ingress_maintenance(
+    fn start_ingress_maintenance(
         &mut self,
         ingress: &str,
         object: &Value,
@@ -363,9 +386,8 @@ impl Planner<'_> {
         })?;
         let services = crate::route::ingress_services(object)?;
         let workload = self.behind(&services).into_iter().next();
-        let mut name = route_name(workload.as_ref().map_or(ingress, |w| &w.name), hostname);
-        name.truncate(NAME_MAX - SUFFIX.len());
-        name.push_str(SUFFIX);
+        let base = route_name(workload.as_ref().map_or(ingress, |w| &w.name), hostname);
+        let name = self.free_route_name(&base, SUFFIX);
         let mut annotations: BTreeMap<String, String> = meta
             .annotations
             .iter()
@@ -383,15 +405,12 @@ impl Planner<'_> {
         );
         let source: Ingress = crate::route::read_ingress(object)?;
         let source = source.spec.unwrap_or_default();
-        let tls = source
-            .tls
-            .into_iter()
-            .flatten()
-            .find(|t| t.hosts.iter().flatten().any(|h| h == hostname))
-            .map(|t| IngressTLS {
+        let tls = tls_entry(source.tls.as_deref().unwrap_or_default(), hostname).map(|(_, t)| {
+            IngressTLS {
                 hosts: Some(vec![hostname.to_owned()]),
-                secret_name: t.secret_name,
-            });
+                secret_name: t.secret_name.clone(),
+            }
+        });
         let rule = IngressRule {
             host: Some(hostname.to_owned()),
             http: Some(HTTPIngressRuleValue {
@@ -463,7 +482,7 @@ impl Planner<'_> {
         clippy::disallowed_types,
         reason = "a plan's working object is a Value edited by JSON Patch"
     )]
-    pub(crate) fn weigh_backends(
+    fn weigh_backends(
         &mut self,
         name: &str,
         object: &Value,
@@ -521,34 +540,32 @@ impl Planner<'_> {
         clippy::disallowed_types,
         reason = "a plan's working object is a Value edited by JSON Patch"
     )]
-    pub(crate) fn restore_backends(
+    fn restore_backends(
         &mut self,
         name: &str,
         object: &Value,
-        server: Option<&PageServer>,
+        server: &PageServer,
     ) -> Result<(), PlanError> {
         let mut operations = Vec::new();
         let mut removals = Vec::new();
         // Edge: the rules as read, which a `test` operation pins.
         let raw_rules = list_at::<Value>(object, "/spec/rules")?;
-        for (r, rule) in read_http_route(object)?
-            .spec
-            .rules
-            .iter()
-            .flatten()
-            .enumerate()
-        {
+        let route = read_http_route(object)?;
+        let is_page = |b| maintenance_backend(b, route.metadata.namespace.as_deref(), Some(server));
+        for (r, rule) in route.spec.rules.iter().flatten().enumerate() {
             let refs = rule.backend_refs.as_deref().unwrap_or_default();
+            if !refs.iter().any(is_page) {
+                continue;
+            }
             let raw_refs = match raw_rules.get(r) {
                 Some(rule) => list_at::<Value>(rule, "/backendRefs")?,
                 None => Vec::new(),
             };
-            let page = page_refs(refs, server);
             for (b, backend) in refs.iter().enumerate() {
                 let path = format!("/spec/rules/{r}/backendRefs/{b}");
-                if page.contains(&b) {
+                if is_page(backend) {
                     removals.push((path, raw_refs.get(b).cloned().unwrap_or_default()));
-                } else if !page.is_empty() && backend.weight == Some(0) {
+                } else if backend.weight == Some(0) {
                     let path = format!("{path}/weight");
                     operations.extend([test(&path, json!(0)), replace(&path, json!(1))]);
                 }
@@ -598,31 +615,6 @@ pub(crate) fn shows_maintenance(route: &HttpRoute, server: Option<&PageServer>) 
         .rules
         .iter()
         .flatten()
-        .any(|rule| !page_refs(rule.backend_refs.as_deref().unwrap_or_default(), server).is_empty())
-}
-
-/// The indexes of the `backendRefs` among `refs` that send to the maintenance port of `server`.
-/// Without a page server, it is the one of weight 1 next to others of weight 0.
-fn page_refs(refs: &[HttpRouteRulesBackendRefs], server: Option<&PageServer>) -> Vec<usize> {
-    let weight = |b: &HttpRouteRulesBackendRefs| b.weight.unwrap_or(1);
-    refs.iter()
-        .enumerate()
-        .filter(|(b, backend)| {
-            server.map_or_else(
-                || {
-                    refs.len() > 1
-                        && weight(backend) == 1
-                        && refs
-                            .iter()
-                            .enumerate()
-                            .all(|(o, other)| o == *b || weight(other) == 0)
-                },
-                |server| {
-                    backend.name.as_deref() == Some(server.name.as_str())
-                        && backend.port == Some(server.maintenance)
-                },
-            )
-        })
-        .map(|(b, _)| b)
-        .collect()
+        .flat_map(|rule| rule.backend_refs.iter().flatten())
+        .any(|b| maintenance_backend(b, route.metadata.namespace.as_deref(), server))
 }

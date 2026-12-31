@@ -58,6 +58,7 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
+trap 'exit 143' TERM
 
 "$root/scripts/dev-cluster.sh" up "$@"
 
@@ -69,7 +70,7 @@ if [[ -z "${ZEABUR_E2E_IMAGE:-}" ]]; then
   platform=$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.operatingSystem}/{.items[0].status.nodeInfo.architecture}')
   address=$(docker port zeabur-dev-registry 5000/tcp)
   address=${address%%$'\n'*}
-  crane copy --platform "$platform" "$ZEABUR_E2E_IMAGE" "127.0.0.1:${address##*:}/$ZEABUR_E2E_IMAGE"
+  timeout 5m crane copy --platform "$platform" "$ZEABUR_E2E_IMAGE" "127.0.0.1:${address##*:}/$ZEABUR_E2E_IMAGE"
 fi
 
 # The e2e users, made from scratch, and web/e2e/full.
@@ -79,32 +80,30 @@ restarted=$(kubectl -n "$project" get deployment/talker \
   -o jsonpath='{.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}')
 [[ -n "$restarted" ]] || { echo "error: deployment/talker was not restarted" >&2; exit 1; }
 
-# --- Zeabur's and Zeabur Proxy's own rights: none beyond what any service account has, except -----
+# --- Zeabur's own rights: none beyond what any service account has, except -----
 # --- Zeabur's pods in the terminal namespace and its catalog ConfigMap -----------------------------
 # kubectl adds no groups to --as; these are the ones a service account's token carries. A name
 # no object has stands for a fresh service account, to which only the cluster's defaults apply.
 groups=(--as-group=system:serviceaccounts "--as-group=system:serviceaccounts:$namespace"
   --as-group=system:authenticated)
 as_fresh=("--as=system:serviceaccount:$namespace:zeabur-e2e-fresh" "${groups[@]}")
-for account in zeabur zeabur-proxy; do
-  as_account=("--as=system:serviceaccount:$namespace:$account" "${groups[@]}")
-  impersonate=$(kubectl auth can-i impersonate users "${as_account[@]}" || true)
-  if [[ "$impersonate" != no ]]; then
-    echo "error: service account $account may impersonate users ($impersonate)" >&2
+as_zeabur=("--as=system:serviceaccount:$namespace:zeabur" "${groups[@]}")
+impersonate=$(kubectl auth can-i impersonate users "${as_zeabur[@]}" || true)
+if [[ "$impersonate" != no ]]; then
+  echo "error: service account zeabur may impersonate users ($impersonate)" >&2
+  exit 1
+fi
+for scope in "$namespace" default "$project" kube-system; do
+  # The server's own Roles in the release namespace.
+  if ! diff -w <(kubectl auth can-i --list -n "$scope" "${as_zeabur[@]}" |
+    rg -v '^configmaps +\[\] +\[zeabur-catalog\] +\[get patch\]' |
+    rg -v '^(logs|metrics)[.]history[.]zeabur[.]com +\[\] +\[\] +\[get\]') \
+    <(kubectl auth can-i --list -n "$scope" "${as_fresh[@]}"); then
+    echo "error: service account zeabur has rights a fresh one lacks (namespace $scope)" >&2
     exit 1
   fi
-  for scope in "$namespace" default "$project" kube-system; do
-    # deploy/chart/zeabur/templates/catalog.yaml
-    if ! diff <(kubectl auth can-i --list -n "$scope" "${as_account[@]}" |
-      rg -v '^configmaps +\[\] +\[zeabur-catalog\] +\[get patch\]') \
-      <(kubectl auth can-i --list -n "$scope" "${as_fresh[@]}"); then
-      echo "error: service account $account has rights a fresh one lacks (namespace $scope)" >&2
-      exit 1
-    fi
-  done
-  echo "service account $account: no rights beyond the defaults"
 done
-as_zeabur=("--as=system:serviceaccount:$namespace:zeabur" "${groups[@]}")
+echo "service account zeabur: only the expected release permissions"
 for right in "create pods" "create pods/exec" "delete pods"; do
   if [[ "$(kubectl auth can-i "${right% *}" "${right#* }" -n zeabur-terminals "${as_zeabur[@]}" || true)" != yes ]]; then
     echo "error: Zeabur may not $right in zeabur-terminals" >&2
@@ -117,7 +116,7 @@ for right in "create secrets" "create rolebindings" "patch pods"; do
     exit 1
   fi
 done
-echo "service account zeabur: pods in zeabur-terminals only"
+echo "service account zeabur: tools pod permissions checked"
 
 # --- An API token with Developer in the project (docs/reference/api-tokens.mdx) ----------------------
 # Made as the Members page makes one (crates/zeabur-api/src/members/), then used on its own: the
@@ -140,14 +139,6 @@ metadata:
   labels: {app.kubernetes.io/managed-by: zeabur, zeabur.com/api-token: $token_name}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zeabur-project-developer}
 subjects: [{kind: ServiceAccount, name: $token_name, namespace: zeabur-api-tokens}]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: zeabur-api-token-$token_name
-  labels: {app.kubernetes.io/managed-by: zeabur, zeabur.com/api-token: $token_name}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zeabur-member}
-subjects: [{kind: ServiceAccount, name: $token_name, namespace: zeabur-api-tokens}]
 YAML
 token=$(kubectl -n zeabur-api-tokens create token "$token_name" --duration=1h)
 # Its own kubeconfig: kube-apiserver's address and CA, and the token, without the admin's certificate.
@@ -160,6 +151,8 @@ kubectl config view --raw --minify -o json | jq --arg token "$token" --arg ns "$
 kt() { KUBECONFIG="$token_config" kubectl "$@"; }
 [[ "$(kt auth whoami -o jsonpath='{.status.userInfo.username}')" == "system:serviceaccount:zeabur-api-tokens:$token_name" ]] ||
   { echo "error: the API token is not its ServiceAccount" >&2; exit 1; }
+# What every member has, from the chart's binding (templates/api-tokens.yaml).
+kt get nodes >/dev/null
 kt create deployment token-probe --image=busybox:1.37 --replicas=0 >/dev/null
 kt set image deployment/token-probe busybox=busybox:1.36 >/dev/null
 kt create secret generic token-probe --from-literal=LOG_LEVEL=info >/dev/null
@@ -170,10 +163,11 @@ kt exec deployment/talker -- true
 kt rollout restart deployment/talker >/dev/null
 wait_for "$project" kubectl -n "$project" rollout status deployment/talker --timeout=180s
 if kubectl get crd builds.builder.zeabur.com >/dev/null 2>&1; then
-  [[ "$(kt auth can-i patch builds.builder.zeabur.com)" == yes ]] ||
+  [[ "$(kt auth can-i create buildruns.builder.zeabur.com)" == yes ]] ||
     { echo "error: the API token may not build again" >&2; exit 1; }
-  for build in $(kubectl -n "$project" get builds.builder.zeabur.com -o name); do
-    kt annotate "$build" --overwrite builder.zeabur.com/rebuild="$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
+  for build in $(kubectl -n "$project" get builds.builder.zeabur.com -o jsonpath='{.items[*].metadata.name}'); do
+    jq -n --arg build "$build" '{apiVersion: "builder.zeabur.com/v1alpha1", kind: "BuildRun",
+      metadata: {name: "\($build)-token"}, spec: {buildRef: $build}}' | kt create -f - >/dev/null
   done
 fi
 refused_token=(
@@ -201,14 +195,18 @@ kt expose deployment token-web --port=80 >/dev/null
 wait_for "$project" kubectl -n "$project" rollout status deployment/token-web --timeout=180s
 # The port-forward a database page shows (web/src/model/databases.ts, `outside`). Not through kt:
 # $! must be the pid of kubectl itself, or kill leaves it listening.
-KUBECONFIG="$token_config" kubectl -n "$project" port-forward svc/token-web 18080:80 >"$state/connect.log" 2>&1 &
-connect=$!
-answered=
+# It ends on the first refused connection, so it starts again while the container doesn't listen yet.
+: >"$state/connect.log"
+connect='' answered=
 for _ in $(seq 30); do
+  if [[ -z "$connect" ]] || ! kill -0 "$connect" 2>/dev/null; then
+    KUBECONFIG="$token_config" kubectl -n "$project" port-forward svc/token-web 18080:80 >>"$state/connect.log" 2>&1 &
+    connect=$!
+  fi
   if curl --max-time 10 -fsS http://127.0.0.1:18080/ 2>/dev/null | rg -q '^Hostname: token-web-'; then answered=1; break; fi
   sleep 1
 done
-kill "$connect"
+kill "$connect" 2>/dev/null || true
 wait "$connect" 2>/dev/null || true
 [[ -n "$answered" ]] || { cat "$state/connect.log" >&2; echo "error: kubectl port-forward did not reach token-web" >&2; exit 1; }
 if kubectl get crd builds.builder.zeabur.com >/dev/null 2>&1; then
@@ -233,6 +231,27 @@ YAML
     --ignore-not-found --timeout=180s >/dev/null
   # A deploy from Git with the token's kubeconfig only, as docs/deploy/kubectl.mdx teaches.
   "$root/scripts/e2e-git.sh" "$project" "$token_config"
+fi
+# A Middleware of a type that uses Traefik's own rights is an administrator's to create
+# (the chart's templates/middleware-policy.yaml).
+if kubectl get crd middlewares.traefik.io >/dev/null 2>&1; then
+  middleware() { # $1 = kubectl or kt, $2 = spec
+    jq -n --arg ns "$project" --argjson spec "$2" '{apiVersion: "traefik.io/v1alpha1", kind: "Middleware",
+      metadata: {name: "token-probe", namespace: $ns}, spec: $spec}' |
+      "$1" create --dry-run=server -f - 2>&1
+  }
+  forward='{"forwardAuth": {"address": "http://auth.example.test"}}'
+  for spec in "$forward" '{"plugin": {"any": {"key": "value"}}}'; do
+    if out=$(middleware kt "$spec"); then
+      echo "error: the API token may create the Middleware $spec" >&2
+      exit 1
+    fi
+    [[ "$out" == *zeabur-project-middlewares* ]] || { echo "error: unexpected refusal: $out" >&2; exit 1; }
+  done
+  out=$(middleware kt '{"ipAllowList": {"sourceRange": ["203.0.113.0/24"]}}') ||
+    { echo "error: the API token may not create an IP limit: $out" >&2; exit 1; }
+  out=$(middleware kubectl "$forward") ||
+    { echo "error: an administrator may not create a forwardAuth Middleware: $out" >&2; exit 1; }
 fi
 kubectl -n "$project" delete deployment/token-probe secret/token-probe deployment/token-web service/token-web --timeout=180s >/dev/null
 kubectl delete rolebindings,clusterrolebindings -A -l "zeabur.com/api-token=$token_name" --timeout=60s >/dev/null
@@ -315,6 +334,9 @@ kubectl annotate namespace "$project" zeabur.com/display-name-
 # The project stays, so its builds' daemon goes here (full profile only).
 if kubectl get namespace builder-system >/dev/null 2>&1; then
   wait_for builder-system kubectl -n builder-system delete statefulset "buildkitd-$project" --ignore-not-found --wait --timeout=180s
+  # e2e/full/ai-builder.spec.ts leaves its stand-in model and the builder that asks it.
+  kubectl delete clusterbuilder agent --ignore-not-found --timeout=60s
+  wait_for model-test kubectl delete namespace model-test --ignore-not-found --wait --timeout=180s
 fi
 # A volume's PersistentVolume goes after its claim, when the provisioner has cleaned the disk.
 for _ in $(seq 36); do

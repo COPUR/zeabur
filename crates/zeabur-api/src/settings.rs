@@ -18,11 +18,7 @@
 //! # The metrics store
 //!
 //! A Service port that serves the Prometheus HTTP API, as `namespace/name:port`, that usage
-//! history, node disk and volume use (`crate::cluster::disks`) are read from, as the person, who
-//! needs `get` on its `services/proxy`. Zeabur in the cluster reads the default store at its
-//! Service's address after asking kube-apiserver whether the person has that right
-//! (`store::store_text`); other stores, and every store on a person's computer, are read through
-//! kube-apiserver's service proxy (see `zeabur_kube::Cluster::proxy_get`). The default is where
+//! history, node disk and volume use are read from (see `crate::history`). The default is where
 //! Zeabur's recommendation installs VictoriaMetrics: the operator names a `VMSingle`'s Service
 //! `vmsingle-<name>`, and the k8s-stack chart names its `VMSingle` after the release
 //! (`vm-victoria-metrics-k8s-stack`), on port 8428, as the chart's own rendering shows
@@ -46,6 +42,9 @@ pub mod domains;
 pub mod public_addresses;
 pub mod sign_in;
 
+use std::sync::Arc;
+
+use zeabur_http::PrivateHost;
 use zeabur_kube::ServicePort;
 
 /// The ConfigMap people's settings are kept in, in Zeabur's namespace.
@@ -70,13 +69,15 @@ pub const PUBLIC_ADDRESSES_KEY: &str = "public-addresses";
 pub struct Settings {
     /// The metrics store when no one has chosen another.
     pub metrics_store: ServicePort,
-    /// The log store (VictoriaLogs) log history is read from when Zeabur has no Zeabur Proxy.
+    /// The log store (VictoriaLogs).
     pub logs_store: ServicePort,
     /// The namespace whose `zeabur-settings` ConfigMap keeps people's choices; `None` when
     /// Zeabur runs on a person's computer, where they cannot be changed.
     pub namespace: Option<String>,
     /// The debug container's and the tools pod's images and limits.
     pub terminal: TerminalSettings,
+    /// The projected token for the server’s ServiceAccount.
+    pub token_file: Option<std::path::PathBuf>,
     /// The cluster's name the server was started with (`ZEABUR_CLUSTER_NAME`).
     pub cluster_name: Option<String>,
     /// The host of the URL people open Zeabur at, when the server was started with one.
@@ -99,9 +100,8 @@ pub struct Settings {
     pub trusted_ca: Option<Vec<u8>>,
     /// The GitHub the cluster's GitHub App is made on (see [`crate::cluster::github_app`]).
     pub github: GitHubSettings,
-    /// Where Zeabur reaches the registry to push an uploaded folder, as `host:port` or a URL,
-    /// when that is not the host the upload Secret names: the port-forward of `zeaburctl up` in
-    /// local mode.
+    /// Where Zeabur reaches the registry of `builds` to push an uploaded folder, as `host:port` or
+    /// a URL, when that is not its own address: the port-forward of `zeaburctl up` in local mode.
     pub upload_address: Option<String>,
     /// Zeabur's own Deployment in `namespace` (`ZEABUR_DEPLOYMENT`), read to tell how Zeabur was
     /// installed; `None`: not known.
@@ -115,6 +115,10 @@ pub struct Settings {
     /// Whether Zeabur reads the templates of `catalog_url` (see [`crate::cluster::catalog`]):
     /// the chart's `templateFetch.enabled`. `false`: Zeabur offers no templates.
     pub template_fetch: bool,
+    /// Whether a component's install is done only after its ACME issuers have registered their
+    /// accounts. `false`: it is done once they are written, also on a server that can't reach
+    /// the ACME server.
+    pub acme_registration: bool,
 }
 
 /// The GitHub the cluster's GitHub App is made on: github.com by default.
@@ -154,6 +158,36 @@ impl Default for GitHubSettings {
 }
 
 impl Settings {
+    /// The cluster's outbound hosts, from the deployment only. A named Service port goes
+    /// through kube-apiserver and has no numeric port to declare here.
+    ///
+    /// # Errors
+    ///
+    /// A declaration is not a host and port, or a URL has no authority.
+    pub fn allowed_private_hosts(&self, extra: &[String]) -> Result<Arc<[PrivateHost]>, String> {
+        let mut hosts = Vec::new();
+        for host in extra.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            hosts.push(
+                host.parse()
+                    .map_err(|e| format!("--allowed-private-hosts: {e}"))?,
+            );
+        }
+        if let Some(registry) = &self.builds.registry {
+            hosts.push(registry.parse()?);
+        }
+        for service in [&self.metrics_store, &self.logs_store] {
+            if let Ok(port) = service.port.parse::<u16>() {
+                hosts.push(format!("{}.{}.svc:{port}", service.name, service.namespace).parse()?);
+            }
+        }
+        for url in [&self.catalog_url, &self.github.api_url] {
+            let uri: axum::http::Uri = url.parse().map_err(|e| format!("Invalid API URL: {e}"))?;
+            let authority = uri.authority().ok_or("The API URL has no host")?;
+            hosts.push(authority.as_str().parse()?);
+        }
+        Ok(hosts.into())
+    }
+
     /// Zeabur's own namespaces: its own, its members', its terminals'. None is deleted as a
     /// project.
     #[must_use]
@@ -197,7 +231,7 @@ pub struct BuildSettings {
 /// Where Zeabur Identity keeps its people, and the address its setup links open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentitySettings {
-    /// The namespace of its `User`, `Credential`, `Invitation` and `Grant` objects.
+    /// The namespace of its `User`, `Credential`, `Invitation`, `Grant` and `OAuthClient` objects.
     pub namespace: String,
     /// Its issuer URL (`https://identity.example.com`), which setup links start with; `None`
     /// where the server was not started with one, and the Identity Deployment's is read instead.
@@ -205,6 +239,8 @@ pub struct IdentitySettings {
     /// Whether the chart's member roles are installed, so members can be given Developer or
     /// Viewer in chosen projects (see [`crate::members::access`]).
     pub project_roles: bool,
+    /// The client ID Zeabur signs in with, whose `OAuthClient` nobody changes here.
+    pub client_id: String,
 }
 
 impl Default for IdentitySettings {
@@ -213,6 +249,7 @@ impl Default for IdentitySettings {
             namespace: crate::members::DEFAULT_NAMESPACE.to_owned(),
             issuer: None,
             project_roles: false,
+            client_id: "zeabur".to_owned(),
         }
     }
 }
@@ -224,6 +261,7 @@ impl Default for Settings {
             logs_store: default_logs_store(),
             namespace: None,
             terminal: TerminalSettings::default(),
+            token_file: None,
             cluster_name: None,
             public_host: None,
             public_url: None,
@@ -238,6 +276,7 @@ impl Default for Settings {
             update_check: false,
             catalog_url: zeabur_catalog::api::DEFAULT_URL.to_owned(),
             template_fetch: true,
+            acme_registration: true,
         }
     }
 }
@@ -263,9 +302,6 @@ pub struct TerminalSettings {
     pub tools_image: String,
     /// The namespace every tools pod goes in.
     pub namespace: String,
-    /// Zeabur's own service account token, which may use pods in `namespace` only; `None`
-    /// (local mode, tests): no tools terminal.
-    pub token_file: Option<std::path::PathBuf>,
     /// How long a tools pod may run at most, in seconds (`activeDeadlineSeconds`).
     pub tools_deadline_seconds: i64,
     /// How long after its last terminal closes a tools pod is deleted, for a reconnect.
@@ -280,7 +316,6 @@ impl Default for TerminalSettings {
             debug_image: DEBUG_IMAGE.to_owned(),
             tools_image: TOOLS_IMAGE.to_owned(),
             namespace: TERMINAL_NAMESPACE.to_owned(),
-            token_file: None,
             tools_deadline_seconds: 30 * 60,
             tools_grace: std::time::Duration::from_mins(1),
             tools_resources: zeabur_plan::terminal::ToolsResources::default(),
@@ -419,9 +454,7 @@ pub fn parse_cluster_name(text: &str) -> Result<String, String> {
 }
 
 pub use store::{MetricsStoreChange, MetricsStoreSetting, SettingSource};
-pub(crate) use store::{
-    StoreRead, can_change, metrics_store, read_stored, store_get, store_text, write_key,
-};
+pub(crate) use store::{can_change, metrics_store, read_stored, write_key};
 
 pub(crate) mod store;
 
@@ -454,6 +487,15 @@ mod tests {
         ] {
             assert_eq!(ServiceAddress::parse(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_github_api_setting_declares_only_its_authority() {
+        let mut settings = Settings::default();
+        settings.github.api_url = "https://git.internal:8443/api/v3".to_owned();
+        let hosts = settings.allowed_private_hosts(&[]).unwrap();
+        assert!(hosts.contains(&"git.internal:8443".parse().unwrap()));
+        assert!(!hosts.contains(&"git.internal".parse().unwrap()));
     }
 
     #[test]

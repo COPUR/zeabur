@@ -13,15 +13,17 @@ import { Explain, FoldedRows } from "@/components/section"
 import { releasesQuery, serviceTimelineQuery } from "@/api/queries"
 import { mergeErrors } from "@/lib/status"
 import { Button } from "@zeabur-oss/design-system/components/button"
+import { Card } from "@zeabur-oss/design-system/components/card"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
 import { useT } from "@/i18n"
-import { buildsOf, runsOf, type BuildRun } from "@/model/builds"
+import { SourceRow } from "@/routes/service/choose-source"
+import { buildChoices } from "@/model/builds"
 import { releasesOf } from "@/model/changes"
 import { historyOf, type BuildOf, type HistoryRow } from "@/model/deployments"
-import { writerOf } from "@/routes/project/side"
-import type { ServicePlace } from "@/routes/search"
+import { writerOf } from "@/model/changes"
+import type { ServicePlace } from "@/lib/page-places"
 import { phaseWord, RunRecord, RunRevision, useRunFacts } from "@/routes/service/build-run"
-import { Row } from "@/routes/service/deployment-row"
+import { Row } from "@/components/deployment-row"
 import { useReleaseWords } from "@/routes/service/release-words"
 import { Group } from "@/components/group"
 import { Comparison } from "@/routes/service/release-comparison"
@@ -55,8 +57,10 @@ export function DeploymentsTab({
   const { runs } = builds
   const { now, earlier } = historyOf(
     releasesOf(items, shownData(timeline)?.items),
-    buildsOf(service, builds.data?.builds),
+    builds.candidates,
     runs,
+    shownData(releases)?.repositories ?? {},
+    builds.chosen,
   )
   const current = items.find((r) => r.current)
   const rollBack = ({ revision }: Release) =>
@@ -68,14 +72,20 @@ export function DeploymentsTab({
 
   return (
     <div className="flex flex-col gap-5">
+      {buildChoices(service)
+        .filter((c) => !c.build)
+        .map((choice) => (
+          <Card key={choice.container} variant="list">
+            <SourceRow project={project} service={service} choice={choice} />
+          </Card>
+        ))}
       {built.map((b) => (
         <SourceSection
           key={`${b.container}/${b.build.name}`}
           project={project}
           service={service}
           built={b}
-          runs={runs}
-          several={built.length > 1}
+          several={service.containers.length > 1}
           onTab={onTab}
         />
       ))}
@@ -91,7 +101,11 @@ export function DeploymentsTab({
         <FoldedRows items={rows} limit={SHOWN} keyOf={rowKey}>
           {(entry) =>
             entry.kind === "build" ? (
-              <BuildRow project={project} made={entry} newest={isNewest(runs, entry)} />
+              <BuildRow
+                project={project}
+                made={entry}
+                newest={entry.build.currentRun === entry.run.name}
+              />
             ) : (
               <ReleaseItem
                 project={project}
@@ -150,9 +164,6 @@ function NoReleases({
 const rowKey = (entry: HistoryRow) =>
   entry.kind === "build" ? `build/${entry.run.name}` : `release/${entry.row.release.name}`
 
-const isNewest = (runs: readonly BuildRun[], { build, run }: BuildOf) =>
-  runsOf(runs, build)[0]?.name === run.name
-
 /** A build that made no release: under way, failed, cancelled, or not deployed. */
 function BuildRow({ project, made, newest }: { project: string; made: BuildOf; newest: boolean }) {
   const t = useT()
@@ -191,6 +202,7 @@ function ReleaseItem({
   const t = useT()
   const [compared, setCompared] = useState(false)
   const { release } = entry.row
+  const canRestore = !release.current && !release.placeholder
   return (
     <Row
       health={release.current ? podsHealth(release) : "idle"}
@@ -198,7 +210,7 @@ function ReleaseItem({
       facts={useReleaseFacts(entry)}
       aside={<Versions release={release} />}
       actions={
-        release.current ? undefined : (
+        !canRestore ? undefined : (
           <>
             {current ? (
               <Button
@@ -218,7 +230,7 @@ function ReleaseItem({
       {entry.builds.map(({ run, build }) => (
         <ReleaseBuild key={run.name} project={project} run={run} build={build} />
       ))}
-      {compared && current && !release.current ? (
+      {compared && current && canRestore ? (
         <Comparison release={release} current={current} />
       ) : null}
     </Row>

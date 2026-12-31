@@ -168,9 +168,15 @@ pub struct BackupSpec {
     /// When it runs; once when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
+    /// The time zone of the backup CronJob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
     /// How long backups stay, such as `720h`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retention: Option<String>,
+    /// How many successful Jobs stay. Kubernetes keeps 3 when it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successful_jobs_history_limit: Option<i32>,
     /// Where the backups go.
     pub storage: BackupStorage,
     /// How the backups are compressed, such as `gzip`.

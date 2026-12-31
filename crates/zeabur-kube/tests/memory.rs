@@ -13,6 +13,7 @@ mod contract;
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use futures_util::StreamExt as _;
@@ -20,7 +21,7 @@ mod tests {
     use zeabur_kube::files::{self, Failure, FileError, FilePath, Target, Transfer};
     use zeabur_kube::k8s_openapi::api::core::v1::Pod;
     use zeabur_kube::memory::{MemoryCluster, MemoryFiles, State};
-    use zeabur_kube::{Cluster as _, NamespaceObjects, ObjectTarget, WriteBody, WriteRequest};
+    use zeabur_kube::{Cluster, NamespaceObjects, ObjectTarget, WriteBody, WriteRequest};
 
     use super::contract;
 
@@ -102,8 +103,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_watch_follows_an_object_until_it_is_deleted() {
-        contract::a_watch_follows_an_object_until_it_is_deleted(&cluster(), NAMESPACE).await;
+    async fn apply_prunes_only_omitted_fields_owned_exclusively() {
+        contract::apply_prunes_only_omitted_fields_owned_exclusively(&cluster(), NAMESPACE).await;
+    }
+
+    #[tokio::test]
+    async fn namespace_reads_report_failures_for_the_requested_kinds() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.broken.insert("list services".to_owned());
+        });
+        assert!(cluster.namespace_workloads(NAMESPACE).await.is_ok());
+        let failed = cluster.namespace_objects(NAMESPACE).await.unwrap_err();
+        assert_eq!(failed.code(), Some(503));
+        cluster.update(|s| {
+            s.broken.clear();
+            s.granted_reads = Some(["list services".to_owned()].into());
+        });
+        assert!(cluster.namespace_objects(NAMESPACE).await.is_ok());
+        assert!(
+            cluster
+                .namespace_workloads(NAMESPACE)
+                .await
+                .unwrap_err()
+                .is_refused()
+        );
+        cluster.update(|s| s.granted_reads = Some(std::collections::BTreeSet::new()));
+        assert!(
+            cluster
+                .namespace_objects(NAMESPACE)
+                .await
+                .unwrap_err()
+                .is_refused()
+        );
     }
 
     #[tokio::test]
@@ -127,6 +159,50 @@ mod tests {
             NAMESPACE,
         )
         .await;
+    }
+
+    /// Given fields Zeabur wrote before, when it patches the object again, then its entry keeps
+    /// them, as in kube-apiserver. A lost field reads as one the patch took from its manager.
+    #[tokio::test]
+    async fn a_patch_keeps_the_fields_its_manager_has() {
+        let fields = json!({"f:data": {"f:a": {}}});
+        let object = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "app", "namespace": NAMESPACE, "resourceVersion": "1",
+                "managedFields": [{"manager": "zeabur", "operation": "Update",
+                    "apiVersion": "v1", "time": "2026-01-01T00:00:00Z",
+                    "fieldsType": "FieldsV1", "fieldsV1": fields}]},
+            "data": {"a": "1"}
+        }))
+        .unwrap();
+        let cluster = MemoryCluster::new(State {
+            dynamic: vec![object],
+            now: 1_800_000_000,
+            ..State::default()
+        });
+        let patch = WriteRequest {
+            target: ObjectTarget {
+                api_version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                plural: "configmaps".to_owned(),
+                namespace: NAMESPACE.to_owned(),
+                name: "app".to_owned(),
+            },
+            body: WriteBody::JsonPatch(
+                serde_json::from_value(json!([
+                    {"op": "replace", "path": "/data/a", "value": "2"}
+                ]))
+                .unwrap(),
+            ),
+            dry_run: false,
+        };
+
+        let written = cluster.write(&patch).await.unwrap().object.unwrap();
+
+        let entries = &written["metadata"]["managedFields"];
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["fieldsV1"], fields);
+        assert_eq!(entries[0]["time"], "2027-01-15T08:00:00Z");
     }
 
     /// A cluster with the pod `web`, which holds the file `/data/a.txt`.
@@ -185,12 +261,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_destination_needs_a_definite_stat_answer() {
+        let to = path("/data/b.txt");
+        let key = format!(
+            "shop/web {}",
+            files::stat_command(std::slice::from_ref(&to), false).join(" ")
+        );
+        for (stdout, stderr) in [
+            ("", None),
+            ("81a4 1 0 /data/b.txt\nextra", None),
+            (
+                "",
+                Some("stat: cannot stat '/data/b.txt': Permission denied"),
+            ),
+            ("", Some("")),
+        ] {
+            let cluster = with_pod(|s| {
+                s.stream_output
+                    .insert(key.clone(), stdout.as_bytes().to_vec());
+                if let Some(message) = stderr {
+                    s.stream_error
+                        .insert(key.clone(), message.as_bytes().to_vec());
+                }
+                s.files
+                    .get_mut("shop/web")
+                    .unwrap()
+                    .file(to.as_str(), "original");
+            });
+            if stderr.is_none() {
+                assert!(matches!(
+                    files::stat(web(&cluster), &to).await,
+                    Err(FileError::Protocol(_))
+                ));
+            }
+            for how in [Transfer::Rename, Transfer::Move, Transfer::Copy] {
+                let result =
+                    files::transfer(web(&cluster), how, &path("/data/a.txt"), &to, false).await;
+                assert!(result.is_err(), "{how:?} {stdout:?} {stderr:?}");
+                assert_eq!(
+                    files::read(web(&cluster), &to, 20).await.unwrap(),
+                    b"original"
+                );
+            }
+        }
+        let cluster = with_pod(|_| {});
+        assert_eq!(files::stat(web(&cluster), &to).await.unwrap(), None);
+        let stats = files::stat_all(web(&cluster), &[to, path("/data/a.txt")], false)
+            .await
+            .unwrap();
+        assert!(matches!(stats.as_slice(), [None, Some(file)] if file.size == 1));
+    }
+
+    #[tokio::test]
+    async fn a_download_stops_at_an_invalid_header() {
+        let cluster = with_pod(|s| {
+            s.stream_output
+                .insert("shop/web".to_owned(), vec![0xFF; 128 * 1024]);
+        });
+        let result = soon(files::download(web(&cluster), &path("/data/a.txt"), 10)).await;
+        assert!(matches!(result, Err(FileError::Protocol(_))));
+    }
+
+    #[tokio::test]
     async fn a_command_that_fails_with_a_long_error_is_refused_with_it() {
         let cluster = with_pod(|s| {
             s.stream_error.insert("shop/web".to_owned(), long_error());
         });
         let removed = soon(files::remove(web(&cluster), &path("/data"))).await;
         assert!(denied(&removed));
+    }
+
+    #[tokio::test]
+    async fn a_move_of_more_files_than_can_be_compared_keeps_them() {
+        let cluster = with_pod(|s| {
+            s.stream_output
+                .insert("shop/web find".to_owned(), vec![b'1'; (16 << 20) + 1]);
+        });
+        let (from, to) = (path("/data/a.txt"), path("/data/new.txt"));
+        let moved = files::transfer(web(&cluster), Transfer::Move, &from, &to, false).await;
+        assert!(matches!(moved, Err(FileError::Failed { .. })), "{moved:?}");
+        assert!(files::stat(web(&cluster), &from).await.unwrap().is_some());
+        assert_eq!(files::stat(web(&cluster), &to).await.unwrap(), None);
     }
 
     /// A folder such as `/tmp` takes new files but lets nobody rename another user's.
@@ -207,7 +358,7 @@ mod tests {
             nodes
         };
         let before = nodes();
-        for how in [Transfer::Move, Transfer::Copy] {
+        for how in [Transfer::Rename, Transfer::Move, Transfer::Copy] {
             let (from, to) = (path("/data/a.txt"), path("/data/b.txt"));
             let moved = soon(files::transfer(web(&cluster), how, &from, &to, true)).await;
             assert!(
@@ -239,13 +390,16 @@ mod tests {
         chunks: Vec<Result<Vec<u8>, &str>>,
     ) -> Result<(), FileError> {
         let body = Box::pin(futures_util::stream::iter(chunks));
-        let folder = path("/data");
+        let file = path("/data/b.bin");
+        let later: Arc<dyn Cluster> = Arc::new(cluster.clone());
+        let later = std::future::ready(later);
         soon(files::upload(
             web(cluster),
-            &folder,
-            "b.bin",
+            &file,
             size as u64,
             body,
+            false,
+            later,
         ))
         .await
     }
@@ -270,12 +424,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upload_whose_command_succeeds_before_the_last_bytes_are_written_is_done() {
+    async fn a_tar_that_succeeds_before_the_last_bytes_are_written_is_done() {
         let cluster = with_pod(|s| {
-            s.stream_output.insert("shop/web".to_owned(), Vec::new());
+            s.stream_output
+                .insert("shop/web tar".to_owned(), Vec::new());
         });
         let uploaded = upload(&cluster, 1 << 20, vec![Ok(vec![0; 1 << 20])]).await;
-        assert!(uploaded.is_ok(), "{uploaded:?}");
+        // This `tar` wrote nothing, so the error is that of `mv`, not of the broken pipe.
+        assert!(
+            matches!(&uploaded, Err(FileError::Failed { message, .. }) if message.starts_with("mv:")),
+            "{uploaded:?}"
+        );
     }
 
     #[tokio::test]
@@ -364,6 +523,34 @@ mod tests {
     #[tokio::test]
     async fn a_kind_is_described_with_every_schema_it_refers_to() {
         contract::a_kind_is_described_with_every_schema_it_refers_to(&cluster()).await;
+    }
+
+    #[tokio::test]
+    async fn an_unnamed_service_port_reaches_its_named_target() {
+        let cluster = with_pod(|s| {
+            let objects = s.objects.get_mut(NAMESPACE).unwrap();
+            objects.namespace = NAMESPACE.to_owned();
+            objects.services.push(
+                serde_json::from_value(json!({
+                    "metadata": {"name": "web", "namespace": NAMESPACE},
+                    "spec": {"ports": [{"port": 80, "targetPort": "http"}]}
+                }))
+                .unwrap(),
+            );
+            for name in ["other", "web"] {
+                s.dynamic.push(serde_json::from_value(json!({
+                    "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+                    "metadata": {"name": name, "namespace": NAMESPACE,
+                        "labels": {"kubernetes.io/service-name": name}},
+                    "addressType": "IPv4", "ports": [{"name": "", "port": 8080}],
+                    "endpoints": [{"addresses": ["10.0.0.1"], "targetRef": {"kind":"Pod", "name":name}}]
+                })).unwrap());
+            }
+        });
+        let target = zeabur_kube::forward::ready_pod(&cluster, NAMESPACE, "web", 80)
+            .await
+            .unwrap();
+        assert_eq!((target.pod.as_str(), target.port), ("web", 8080));
     }
 
     #[tokio::test]

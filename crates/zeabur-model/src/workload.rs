@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::provenance::Provenance;
 use crate::readiness::{Condition, Readiness};
 use crate::source::ObjectReference;
+use crate::start_command::StartCommand;
 
 /// One pod of a workload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +104,9 @@ pub struct ContainerTermination {
     /// `Error`, `Completed`, `OOMKilled`, `ContainerCannotRun`, …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The kernel stopped it for its memory (`OOMKilled`).
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub out_of_memory: bool,
     /// The process's exit code.
     pub exit_code: i32,
     /// When it started.
@@ -341,9 +345,10 @@ pub struct TaskSchedule {
     pub keep_succeeded: i32,
     /// How many failed runs Kubernetes keeps (`spec.failedJobsHistoryLimit`).
     pub keep_failed: i32,
-    /// The command, when the only container runs `/bin/sh -c <command>` as a task Zeabur made.
+    /// What a run starts; absent when the task has several containers or runs its image's own
+    /// command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
+    pub command: Option<StartCommand>,
 }
 
 /// A CronJob's `concurrencyPolicy` [k8s-concurrency].

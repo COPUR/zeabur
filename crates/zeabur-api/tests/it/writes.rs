@@ -3,13 +3,15 @@
 //! whose object changed since the plan; of many applies of one plan, one wins.
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
     use axum::Router;
     use axum::http::StatusCode;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use serde_json::{Value, json};
     use tokio::sync::Semaphore;
     use zeabur_kube::k8s_openapi::api::apps::v1::Deployment;
@@ -37,7 +39,7 @@ mod tests {
         .unwrap()
     }
 
-    fn cluster() -> MemoryCluster {
+    pub(crate) fn cluster() -> MemoryCluster {
         let namespace: Namespace = serde_json::from_value(json!({"metadata": {"name": "shop",
             "labels": {"zeabur.com/project": "true"}}}))
         .unwrap();
@@ -67,7 +69,279 @@ mod tests {
         send(&app, "POST", uri, Some(body)).await
     }
 
-    fn rename(workload: &str, name: &str) -> Value {
+    fn keep_file(path: &str, text: &str) -> Value {
+        json!({"op":"keepFile","workload":{"kind":"Deployment","name":"web"},
+            "container":"app","path":path,"content":{"text":text},"secret":true})
+    }
+
+    async fn file_version(app: &Router, secret: bool) -> String {
+        let (path, pointer) = if secret {
+            ("secrets", "/items/0/resourceVersion")
+        } else {
+            ("configmaps", "/items/0/origin/resourceVersion")
+        };
+        let (status, body) = send(app, "GET", &format!("/api/v1/projects/shop/{path}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        body.pointer(pointer).unwrap().as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_file_edit_respects_the_version_opened_before_review_and_apply() {
+        for secret in [false, true] {
+            let cluster = cluster();
+            let app = app(&cluster);
+            let mut kept = keep_file("/config", "original");
+            kept["secret"] = json!(secret);
+            let created = crate::support::planned_and_applied(&app, "shop", json!([kept])).await;
+            let name = created.pointer("/objects/0/target/name").unwrap();
+            let kind = if secret { "Secret" } else { "ConfigMap" };
+            let version = file_version(&app, secret).await;
+            let plan_url = "/api/v1/projects/shop/plan";
+            let (status, _) = post(app.clone(), plan_url, &json!({"changes":[kept]})).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            kept["content"] = json!({"text":"draft"});
+            kept["resourceVersion"] = json!(version);
+            let edit = |value: &str| {
+                json!({"op":"data","kind":kind,"name":name,"resourceVersion":version,
+                "changes":[{"op":"set","key":"file","value":value}]})
+            };
+            let draft = edit("draft");
+            let reviewed = plan(&app, &json!({"changes":[draft]})).await;
+            if secret {
+                assert!(!reviewed.to_string().contains("draft"));
+                assert!(!reviewed.to_string().contains(&STANDARD.encode("original")));
+            }
+            crate::support::planned_and_applied(&app, "shop", json!([edit("later")])).await;
+            for stale in [&draft, &kept] {
+                let (status, problem) =
+                    post(app.clone(), plan_url, &json!({"changes":[stale]})).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{kind}");
+                assert_eq!(problem.pointer("/code"), Some(&json!("file_changed")));
+            }
+            let (status, _) = post(
+                app.clone(),
+                "/api/v1/projects/shop/apply",
+                &apply_body(&json!([draft]), &reviewed),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            cluster
+                .inspect(|s| {
+                    if secret {
+                        let at = format!("shop/{}", name.as_str().unwrap());
+                        assert_eq!(s.secret_values[&at]["file"], b"later");
+                    } else {
+                        assert_eq!(
+                            s.objects["shop"].config_maps[0].data.as_ref().unwrap()["file"],
+                            "later"
+                        );
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_value_is_not_an_explicit_empty_edit() {
+        for secret in [false, true] {
+            let cluster = cluster();
+            let app = app(&cluster);
+            let mut kept = keep_file("/config", "original");
+            kept["secret"] = json!(secret);
+            let created = crate::support::planned_and_applied(&app, "shop", json!([kept])).await;
+            let name = created
+                .pointer("/objects/0/target/name")
+                .unwrap()
+                .as_str()
+                .unwrap();
+            let kind = if secret { "Secret" } else { "ConfigMap" };
+            let mut edit = json!({"op":"data","kind":kind,"name":name,
+                "resourceVersion":file_version(&app,secret).await,
+                "changes":[{"op":"set","key":"file"}]});
+            let (status, problem) = post(
+                app.clone(),
+                "/api/v1/projects/shop/plan",
+                &json!({"changes":[edit]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                problem["detail"],
+                "The request body has a wrong value at `changes[0]`: missing field `value`."
+            );
+            edit["changes"][0]["value"] = json!("");
+            crate::support::planned_and_applied(&app, "shop", json!([edit])).await;
+            cluster
+                .inspect(|s| {
+                    if secret {
+                        assert_eq!(s.secret_values[&format!("shop/{name}")]["file"], b"");
+                    } else {
+                        assert_eq!(
+                            s.objects["shop"].config_maps[0].data.as_ref().unwrap()["file"],
+                            ""
+                        );
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_file_is_filled_only_at_apply() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        for value in ["private-value", "new-private-value"] {
+            let mut change = keep_file("/token", value);
+            if value == "new-private-value" {
+                change["resourceVersion"] = json!(file_version(&app, true).await);
+            }
+            let planned = crate::support::planned_and_applied(&app, "shop", json!([change])).await;
+            let answer = planned.to_string();
+            assert!(!answer.contains(value));
+            assert!(!answer.contains(&STANDARD.encode(value)));
+            assert!(!answer.contains(&STANDARD.encode("private-value")));
+            assert!(
+                cluster
+                    .inspect(|s| s
+                        .secret_values
+                        .values()
+                        .any(|v| v.get("file").is_some_and(|b| b == value.as_bytes())))
+                    .unwrap()
+            );
+        }
+        let mut invalid = keep_file("/token", "");
+        invalid["content"] = json!({"base64":"bad-private-value"});
+        let (status, error) = post(
+            app.clone(),
+            "/api/v1/projects/shop/plan",
+            &json!({"changes":[invalid]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!error.to_string().contains("private-value"));
+        let stop = json!({"op":"stopKeepingFile","workload":{"kind":"Deployment","name":"web"},
+            "container":"app","path":"/token"});
+        crate::support::planned_and_applied(&app, "shop", json!([stop])).await;
+        assert!(cluster.inspect(|s| s.secret_values.is_empty()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn saving_again_replaces_replicas_and_unmounting_spares_a_shared_file() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let mut change = keep_file("/config", "original");
+        change["secret"] = json!(false);
+        let created = crate::support::planned_and_applied(&app, "shop", json!([change])).await;
+        let name = created["objects"][0]["target"]["name"].as_str().unwrap();
+        let bytes = vec![255; 1024 * 1024];
+        change["resourceVersion"] = json!(file_version(&app, false).await);
+        change["content"] = json!({"base64":STANDARD.encode(&bytes)});
+        crate::support::planned_and_applied(&app, "shop", json!([change])).await;
+        let stop = json!({"op":"stopKeepingFile","workload":{"kind":"Deployment","name":"web"},
+            "container":"app","path":"/config"});
+        let review = plan(&app, &json!({"changes":[stop]})).await;
+        cluster.update(|s| {
+            let objects = s.objects.get_mut("shop").unwrap();
+            let map = objects
+                .config_maps
+                .iter()
+                .find(|m| m.metadata.name.as_deref() == Some(name))
+                .unwrap();
+            assert_eq!(map.binary_data.as_ref().unwrap()["file"].0, bytes);
+            assert!(!map.data.as_ref().is_some_and(|d| d.contains_key("file")));
+            let template = &objects.deployments[0].spec.as_ref().unwrap().template;
+            assert!(
+                template
+                    .metadata
+                    .as_ref()
+                    .unwrap()
+                    .annotations
+                    .as_ref()
+                    .unwrap()
+                    .contains_key("kubectl.kubernetes.io/restartedAt")
+            );
+            let mut other = deployment("worker", &json!({}));
+            other
+                .spec
+                .as_mut()
+                .unwrap()
+                .template
+                .spec
+                .as_mut()
+                .unwrap()
+                .containers[0]
+                .env_from =
+                Some(serde_json::from_value(json!([{"configMapRef":{"name":name}}])).unwrap());
+            objects.deployments.push(other);
+        });
+        let (status, problem) = post(
+            app.clone(),
+            "/api/v1/projects/shop/apply",
+            &apply_body(&json!([stop]), &review),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        crate::support::planned_and_applied(&app, "shop", json!([stop])).await;
+        cluster
+            .inspect(|s| {
+                let objects = &s.objects["shop"];
+                assert!(
+                    objects
+                        .config_maps
+                        .iter()
+                        .any(|m| m.metadata.name.as_deref() == Some(name))
+                );
+                let spec = objects.deployments[0]
+                    .spec
+                    .as_ref()
+                    .unwrap()
+                    .template
+                    .spec
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(spec.volumes.as_deref().unwrap_or_default(), []);
+                assert_eq!(
+                    spec.containers[0]
+                        .volume_mounts
+                        .as_deref()
+                        .unwrap_or_default(),
+                    []
+                );
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_foreign_config_file_is_left_alone() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let change = json!({"op":"keepFile","workload":{"kind":"Deployment","name":"web"},
+            "container":"app","path":"/app.ini","content":{"text":"new"},"secret":false});
+        let body = json!({"changes":[change]});
+        let uri = "/api/v1/projects/shop/plan";
+        let (status, answer) = post(app.clone(), uri, &body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let name = answer
+            .pointer("/objects/0/target/name")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        cluster.update(|s| {
+            s.objects.get_mut("shop").unwrap().config_maps.push(
+                serde_json::from_value(
+                    json!({"metadata":{"name":name,"namespace":"shop"},"data":{"file":"mine"}}),
+                )
+                .unwrap(),
+            );
+        });
+        let (status, answer) = post(app, uri, &body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert!(answer.to_string().contains("file_taken"));
+        assert!(cluster.inspect(|s| s.writes.is_empty()).unwrap());
+    }
+
+    pub(crate) fn rename(workload: &str, name: &str) -> Value {
         json!({"op": "setServiceDisplayName",
             "workload": {"kind": "Deployment", "name": workload}, "displayName": name})
     }
@@ -174,23 +448,22 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         assert_eq!(applied["applied"][0]["resourceVersion"], "42");
-        let (writes, dry_runs) = cluster.inspect(|s| (s.writes.clone(), s.dry_runs)).unwrap();
-        assert_eq!(dry_runs, 2, "the plan and the apply each dry-run the write");
+        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
         assert_eq!(writes.len(), 1);
         let WriteBody::JsonPatch(operations) = &writes[0].body else {
             panic!("an env change is a JSON Patch");
         };
-        let (uid, reviewed) = operations.as_array().unwrap().split_first().unwrap();
-        assert_eq!(uid["value"], object["write"]["uid"]);
+        let (uid, reviewed) = operations.split_first().unwrap();
+        assert_eq!(json!(uid)["value"], object["write"]["uid"]);
         assert_eq!(json!(reviewed), object["write"]["operations"]);
         assert_eq!(
             reviewed[0],
-            json!({"op": "test", "path": "/metadata/resourceVersion", "value": "41"})
+            zeabur_plan::json::test("/metadata/resourceVersion", json!("41"))
         );
     }
 
     #[tokio::test]
-    async fn a_rebuild_reads_the_build_and_plans_its_annotation() {
+    async fn a_rebuild_reads_the_build_and_plans_a_run() {
         let cluster = cluster();
         let app = app(&cluster);
         let (status, problem) = post(
@@ -224,11 +497,33 @@ mod tests {
         )
         .await;
         let object = &planned["objects"][0];
-        assert_eq!(object["target"]["kind"], "Build");
-        assert_eq!(
-            object["changes"][0]["path"],
-            "metadata.annotations.builder.zeabur.com/rebuild"
-        );
+        assert_eq!(object["target"]["kind"], "BuildRun");
+        assert_eq!(object["after"]["spec"]["buildRef"], "web");
+    }
+
+    #[tokio::test]
+    async fn pasted_policies_have_the_same_risk_as_objects() {
+        let app = app(&cluster());
+        for (spec, risk) in [
+            (
+                json!({"podSelector": {}}),
+                json!({"level": "high", "reasons": [{"reason": "isolates"}]}),
+            ),
+            (
+                json!({"podSelector": {}, "ingress": [{}]}),
+                json!({"level": "normal", "reasons": []}),
+            ),
+        ] {
+            let policy = json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                "metadata": {"name": "web"}, "spec": spec});
+            for change in [
+                json!({"op": "create", "object": policy}),
+                json!({"op": "create", "yaml": serde_saphyr::to_string(&policy).unwrap()}),
+            ] {
+                let planned = plan(&app, &json!({"changes": [change]})).await;
+                assert_eq!(planned.get("risk"), Some(&risk), "{change}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -558,33 +853,33 @@ mod tests {
         assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn of_sixty_four_concurrent_applies_of_one_plan_exactly_one_succeeds() {
         let cluster = cluster();
         let app = app(&cluster);
         let planned = plan(&app, &set_env("web")).await;
         let body = apply_body(&set_env("web")["changes"], &planned);
-        let applies = (0..64).map(|_| {
-            let app = app.clone();
-            let body = body.clone();
-            tokio::spawn(async move { post(app, "/api/v1/projects/shop/apply", &body).await.0 })
-        });
-        let mut statuses = Vec::new();
-        for apply in applies {
-            statuses.push(apply.await.unwrap());
-        }
-        assert_eq!(
-            statuses.iter().filter(|s| **s == StatusCode::OK).count(),
-            1,
-            "{statuses:?}"
-        );
-        assert!(
-            statuses
-                .iter()
-                .all(|s| *s == StatusCode::OK || *s == StatusCode::CONFLICT),
-            "{statuses:?}"
-        );
-        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(1));
+        let mode = || {
+            cluster
+                .inspect(|s| {
+                    let web = &s.objects["shop"].deployments[0];
+                    let pod = web.spec.as_ref()?.template.spec.as_ref()?;
+                    pod.containers
+                        .first()?
+                        .env
+                        .as_ref()?
+                        .iter()
+                        .find(|var| var.name == "MODE")?
+                        .value
+                        .clone()
+                })
+                .flatten()
+        };
+        assert_eq!(mode().as_deref(), Some("production"));
+        let answers =
+            crate::common::apply_together(&app, "/api/v1/projects/shop/apply", &body, 64).await;
+        crate::common::winner(answers);
+        assert_eq!(mode().as_deref(), Some("maintenance"));
     }
 
     #[tokio::test]
@@ -613,6 +908,56 @@ mod tests {
                 .contains("kubectl.kubernetes.io~1restartedAt")
                 || op.to_string().contains("kubectl.kubernetes.io/restartedAt")),
             "{write}"
+        );
+    }
+
+    #[test]
+    fn extra_restarts_do_not_allocate_for_unrelated_workloads() {
+        use zeabur_plan::{Change, Input, PlanRequest, plan};
+        use zeabur_test_support::allocations::measure;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let extra = |size: usize| {
+            let mut snapshot = zeabur_graph::Snapshot {
+                namespace: "shop".to_owned(),
+                ..zeabur_graph::Snapshot::default()
+            };
+            for index in 0..size {
+                let name = format!("web-{index}");
+                snapshot
+                    .deployments
+                    .push(deployment(&name, &json!({"app": name})));
+            }
+            let allocated = |end: usize| {
+                let changes = (0..end)
+                    .map(|index| Change::Restart {
+                        workload: zeabur_model::WorkloadRef {
+                            kind: zeabur_model::WorkloadKind::Deployment,
+                            name: format!("web-{index}"),
+                        },
+                    })
+                    .collect();
+                let request = PlanRequest { changes };
+                let input = Input::new(&snapshot, "2026-12-25T00:00:00Z");
+                let (planned, allocations) =
+                    measure(&runtime, async { plan(input, &request).unwrap() });
+                assert!(
+                    planned
+                        .objects
+                        .iter()
+                        .any(|o| o.target.name == format!("web-{}", end - 1))
+                );
+                allocations.bytes_total
+            };
+            allocated(32) - allocated(1)
+        };
+        let small = extra(32);
+        let large = extra(512);
+        assert!(
+            large < small + small / 10,
+            "extra restart bytes: {small} in 32 workloads, {large} in 512"
         );
     }
 
@@ -745,6 +1090,32 @@ mod tests {
             json!({"change": 1, "field": "spec.replica"}),
             "{problem}"
         );
+        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Shared {
+        unknown_key: UnknownKey,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct UnknownKey {
+        yaml: String,
+        path: String,
+    }
+
+    /// The web interface's `yaml-check.test.ts` finds the same key on the same line.
+    #[tokio::test]
+    async fn an_unknown_key_of_a_new_object_is_named_by_its_path() {
+        let Shared { unknown_key } =
+            serde_json::from_str(include_str!("../../../../fixtures/yaml.json")).unwrap();
+        let request = json!({"changes": [{"op": "create", "yaml": unknown_key.yaml}]});
+        let cluster = cluster();
+        let (status, problem) = post(app(&cluster), "/api/v1/projects/shop/plan", &request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(problem["at"]["field"], unknown_key.path, "{problem}");
+        assert_eq!(problem["fields"][0]["field"], unknown_key.path, "{problem}");
         assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
     }
 
@@ -1121,7 +1492,8 @@ mod tests {
         let objects = [
             json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"},
                 "spec": {"selector": {"app": "web"}, "ports": [{"port": 8080}]}}),
-            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "other-public-8080"},
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "other-public-8080",
+                    "labels": {"app.kubernetes.io/name": "other", "zeabur.com/service": "other"}},
                 "spec": {"type": "LoadBalancer", "selector": {"app": "other"},
                     "ports": [{"port": 8080}]}}),
         ];
@@ -1214,11 +1586,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
-        let (writes, dry_runs) = cluster.inspect(|s| (s.writes.clone(), s.dry_runs)).unwrap();
-        assert_eq!(
-            dry_runs, 4,
-            "the creation and the deletion are each dry-run at their plan and their apply"
-        );
+        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
         let WriteBody::Delete(preconditions) = &writes[1].body else {
             panic!("an undo of a creation is a deletion: {writes:?}");
         };
@@ -1235,32 +1603,46 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
     }
 
-    /// Given a deletion planned against a Deployment, when the Deployment changes before the
-    /// apply, then the apply is refused with `409` and nothing is deleted; a deletion that names
-    /// a version the object has moved past is refused when planned.
+    /// Given a planned deletion of a Deployment, when a controller writes its status, then the
+    /// apply deletes it. One made again under its name stays, and so does one that has moved past
+    /// the version the request names.
     #[tokio::test]
-    async fn a_deletion_of_an_object_changed_after_the_plan_is_a_conflict() {
-        let cluster = cluster();
-        let app = app(&cluster);
-        let planned = plan(&app, &delete(&deployments(), "web", None)).await;
-        assert_eq!(planned["objects"][0]["write"]["resourceVersion"], "41");
-        set_meta(&cluster, "web", 1, "50");
-        let (status, problem) = post(
-            app.clone(),
-            "/api/v1/projects/shop/apply",
-            &apply_body(&delete(&deployments(), "web", None)["changes"], &planned),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
-        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
-
-        let (status, problem) = post(
-            app,
-            "/api/v1/projects/shop/plan",
-            &delete(&deployments(), "web", Some(&json!("41"))),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    async fn a_deletion_is_for_the_object_and_for_the_version_the_request_names() {
+        let again: fn(&MemoryCluster) = |cluster| {
+            cluster.update(|s| {
+                let deployments = &mut s.objects.get_mut("shop").unwrap().deployments;
+                let web = deployments
+                    .iter_mut()
+                    .find(|d| d.metadata.name.as_deref() == Some("web"));
+                web.unwrap().metadata.uid = Some("u-web-again".to_owned());
+            });
+        };
+        let status_written: fn(&MemoryCluster) = |cluster| set_meta(cluster, "web", 1, "50");
+        let version = json!("41");
+        for (named, meanwhile, expected) in [
+            (None, status_written, StatusCode::OK),
+            (None, again, StatusCode::CONFLICT),
+            (Some(&version), status_written, StatusCode::CONFLICT),
+        ] {
+            let cluster = cluster();
+            let app = app(&cluster);
+            let request = delete(&deployments(), "web", named);
+            let planned = plan(&app, &request).await;
+            meanwhile(&cluster);
+            let (status, answer) = post(
+                app.clone(),
+                "/api/v1/projects/shop/apply",
+                &apply_body(&request["changes"], &planned),
+            )
+            .await;
+            assert_eq!(status, expected, "{answer}");
+            let sent = usize::from(expected == StatusCode::OK);
+            assert_eq!(cluster.inspect(|s| s.writes.len()), Some(sent));
+            if named.is_some() {
+                let (status, problem) = post(app, "/api/v1/projects/shop/plan", &request).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1286,7 +1668,7 @@ mod tests {
         assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
     }
 
-    fn with_mongodb(cluster: &MemoryCluster, finalizers: &Value) {
+    pub(crate) fn with_mongodb(cluster: &MemoryCluster, finalizers: &Value) {
         cluster.update(|s| {
             s.served.push(ServedResource::readable(
                 "psmdb.percona.com",
@@ -1325,6 +1707,7 @@ mod tests {
             for (i, name) in [
                 "mongod-data-mongo-rs0-0",
                 "mongod-data-mongo-rs0-1",
+                "mongod-data-mongo-rs0-00",
                 "mongod-data-mongo-rs0-extra-0",
                 "mongod-data-mongo2-rs0-0",
                 "data",
@@ -1332,10 +1715,17 @@ mod tests {
             .into_iter()
             .enumerate()
             {
+                // As the StatefulSet controller labels the claims it makes.
+                let labels = matches!(i, 0 | 1).then(|| {
+                    json!({"app.kubernetes.io/name": "percona-server-mongodb",
+                        "app.kubernetes.io/part-of": "percona-server-mongodb",
+                        "app.kubernetes.io/managed-by": "percona-server-mongodb-operator",
+                        "app.kubernetes.io/instance": "mongo"})
+                });
                 objects.persistent_volume_claims.push(
                     serde_json::from_value(json!({
                         "apiVersion": "v1", "kind": "PersistentVolumeClaim",
-                        "metadata": {"name": name, "namespace": "shop",
+                        "metadata": {"name": name, "namespace": "shop", "labels": labels,
                             "uid": format!("u-{name}"), "resourceVersion": format!("{}", 20 + i)},
                         "spec": {"accessModes": ["ReadWriteOnce"],
                             "resources": {"requests": {"storage": "1Gi"}}}
@@ -1406,6 +1796,14 @@ mod tests {
             ]
         );
 
+        assert!(
+            !planned["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning["object"]["name"] == "mongod-data-mongo-rs0-00")
+        );
+
         let (status, applied) = post(
             app,
             "/api/v1/projects/shop/apply",
@@ -1416,6 +1814,7 @@ mod tests {
         assert_eq!(
             claims_left(&cluster),
             [
+                "mongod-data-mongo-rs0-00",
                 "mongod-data-mongo-rs0-extra-0",
                 "mongod-data-mongo2-rs0-0",
                 "data"
@@ -1426,33 +1825,53 @@ mod tests {
     /// A claim of a third member, from before the MongoDB had two, stays and is offered.
     #[tokio::test]
     async fn a_claim_no_member_of_the_mongodb_uses_goes_only_when_chosen() {
-        let cluster = cluster();
-        with_mongodb(&cluster, &json!([]));
-        cluster.update(|s| {
-            let claims = &mut s.objects.get_mut("shop").unwrap().persistent_volume_claims;
-            let mut older = claims[0].clone();
-            older.metadata.name = Some("mongod-data-mongo-rs0-2".to_owned());
-            older.metadata.uid = Some("u-older".to_owned());
-            claims.push(older);
-        });
-        let app = app(&cluster);
-        let mut request = delete(&mongodbs(), "mongo", None);
-        request["changes"][0]["owned"] = json!(true);
-        let older = json!({"kind": "PersistentVolumeClaim", "name": "mongod-data-mongo-rs0-2"});
-        let goes = |planned: &Value| {
-            let mut objects = planned["objects"].as_array().unwrap().iter();
-            objects.any(|o| o["target"]["name"] == older["name"])
-        };
-        let planned = plan(&app, &request).await;
-        assert!(!goes(&planned), "{planned}");
-        let stays = json!({"type": "stays", "object": older, "reason": "notSelected"});
-        assert!(
-            planned["warnings"].as_array().unwrap().contains(&stays),
-            "{planned}"
-        );
-        request["changes"][0]["with"] = json!([older]);
-        let planned = plan(&app, &request).await;
-        assert!(goes(&planned), "{planned}");
+        for selected in [false, true] {
+            let cluster = cluster();
+            with_mongodb(&cluster, &json!([]));
+            cluster.update(|s| {
+                let claims = &mut s.objects.get_mut("shop").unwrap().persistent_volume_claims;
+                let mut older = claims[0].clone();
+                older.metadata.name = Some("mongod-data-mongo-rs0-2".to_owned());
+                older.metadata.uid = Some("u-older".to_owned());
+                claims.push(older);
+            });
+            let mut request = delete(&mongodbs(), "mongo", None);
+            let older = json!({"kind": "PersistentVolumeClaim", "name": "mongod-data-mongo-rs0-2"});
+            request["changes"][0]["owned"] = json!(true);
+            if selected {
+                request["changes"][0]["with"] = json!([older]);
+            }
+            let planned = crate::support::planned_and_applied(
+                &app(&cluster),
+                "shop",
+                request["changes"].take(),
+            )
+            .await;
+            let stays = json!({"type": "stays", "object": older, "reason": "notSelected"});
+            assert_eq!(
+                planned["warnings"].as_array().unwrap().contains(&stays),
+                !selected,
+                "{planned}"
+            );
+            assert!(
+                cluster
+                    .inspect(|s| s
+                        .dynamic
+                        .iter()
+                        .all(|o| o.metadata.name.as_deref() != Some("mongo")))
+                    .unwrap()
+            );
+            let mut kept = vec![
+                "mongod-data-mongo-rs0-00",
+                "mongod-data-mongo-rs0-extra-0",
+                "mongod-data-mongo2-rs0-0",
+                "data",
+            ];
+            if !selected {
+                kept.push("mongod-data-mongo-rs0-2");
+            }
+            assert_eq!(claims_left(&cluster), kept);
+        }
     }
 
     /// Given a MongoDB with the finalizer, when it is deleted, then the plan deletes only the
@@ -1496,7 +1915,7 @@ mod tests {
 
     /// A CloudNativePG `Cluster` pg, with a backup schedule Zeabur made for it; MariaDB's
     /// `Backup`s are served but the person may not list them.
-    fn with_postgres(cluster: &MemoryCluster) {
+    pub(crate) fn with_postgres(cluster: &MemoryCluster) {
         cluster.update(|s| {
             for (group, version, resource, kind) in [
                 ("postgresql.cnpg.io", "v1", "clusters", "Cluster"),
@@ -1529,6 +1948,28 @@ mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn a_config_map_cant_take_a_databases_schedule() {
+        let cluster = cluster();
+        with_postgres(&cluster);
+        cluster.update(|s| {
+            s.objects.get_mut("shop").unwrap().config_maps.push(
+                serde_json::from_value(json!({"metadata": {"name": "pg", "namespace": "shop",
+                    "uid": "map", "resourceVersion": "2"}}))
+                .unwrap(),
+            );
+        });
+        let request = json!({"changes": [{"op": "delete", "name": "pg", "owned": true,
+            "resource": {"group": "", "version": "v1", "resource": "configmaps"}}]});
+        let (status, problem) = post(app(&cluster), "/api/v1/projects/shop/plan", &request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(
+            problem["summary"]["key"],
+            "problem.summary.ownedUnsupported"
+        );
+        assert_eq!(problem["at"]["change"], 0);
+    }
+
     /// Given a PostgreSQL database with a backup schedule Zeabur made for it, when it is deleted
     /// with what it made, then the plan deletes the schedule too, and names the resource it could
     /// not list with the label that finds what it holds.
@@ -1539,7 +1980,16 @@ mod tests {
         let app = app(&cluster);
         let mut request = delete(&clusters(), "pg", None);
         request["changes"][0]["owned"] = json!(true);
-        let planned = plan(&app, &request).await;
+        let planned =
+            crate::support::planned_and_applied(&app, "shop", request["changes"].take()).await;
+        assert!(
+            cluster
+                .inspect(|s| s
+                    .dynamic
+                    .iter()
+                    .all(|o| !matches!(o.metadata.name.as_deref(), Some("pg" | "pg-daily"))))
+                .unwrap()
+        );
         let deleted: Vec<&Value> = planned["objects"]
             .as_array()
             .unwrap()
@@ -1613,7 +2063,18 @@ mod tests {
                     "secretKeyRef": {"name": "files-secrets", "key": "accessKey"}}}]}}});
             s.dynamic.push(serde_json::from_value(other).unwrap());
         });
-        let planned = plan(&app(&cluster), &request).await;
+        let planned =
+            crate::support::planned_and_applied(&app(&cluster), "shop", request["changes"].take())
+                .await;
+        let left = cluster
+            .inspect(|s| {
+                s.dynamic
+                    .iter()
+                    .filter_map(|o| o.metadata.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(left, ["files-secrets", "files-app", "photos"]);
         assert!(
             planned["warnings"]
                 .as_array()
@@ -1713,7 +2174,7 @@ mod tests {
     }
 
     /// web and worker, each with a uid; web alone reads the ConfigMap flags.
-    fn with_flags(cluster: &MemoryCluster) {
+    pub(crate) fn with_flags(cluster: &MemoryCluster) {
         cluster.update(|s| {
             let objects = s.objects.get_mut("shop").unwrap();
             let mut worker = deployment("worker", &json!({"app": "worker"}));
@@ -1736,7 +2197,7 @@ mod tests {
         });
     }
 
-    fn reads_flags(deployment: &mut Deployment) {
+    pub(crate) fn reads_flags(deployment: &mut Deployment) {
         let spec = deployment
             .spec
             .as_mut()
@@ -1764,7 +2225,7 @@ mod tests {
     }
 
     /// The deletion of web with flags, the only ConfigMap it reads.
-    fn delete_web_with_flags() -> Value {
+    pub(crate) fn delete_web_with_flags() -> Value {
         json!({"changes": [{"op": "delete", "resource": deployments(), "name": "web",
             "owned": true, "with": [{"kind": "ConfigMap", "name": "flags"}]}]})
     }
@@ -1829,6 +2290,52 @@ mod tests {
         assert_eq!(deleted_names(&cluster), Vec::<String>::new());
     }
 
+    #[tokio::test]
+    async fn a_build_secret_shared_after_review_is_kept() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.served.push(ServedResource::readable(
+                "builder.zeabur.com",
+                "v1alpha1",
+                "builds",
+                "Build",
+                true,
+            ));
+            s.dynamic.push(serde_json::from_value(json!({
+                "apiVersion":"builder.zeabur.com/v1alpha1", "kind":"Build",
+                "metadata":{"name":"web","namespace":"shop","uid":"u-web","resourceVersion":"4"},
+                "spec":{"builderRef":"dockerfile","output":{"image":"example/app"},
+                    "source":{"type":"git","git":{"url":"git@github.com:acme/web.git",
+                        "credentialsRef":{"name":"web-git"}}}}
+            })).unwrap());
+            let objects = s.objects.get_mut("shop").unwrap();
+            objects.secrets.push(zeabur_kube::SecretSummary {
+                secret: serde_json::from_value(json!({
+                    "metadata":{"name":"web-git","namespace":"shop","uid":"u-git","resourceVersion":"5"}
+                })).unwrap(),
+                key_count: 1,
+            });
+        });
+        let app = app(&cluster);
+        let changes = json!([{"op":"removeBuild","workload":{"kind":"Deployment","name":"web"}}]);
+        let planned = plan(&app, &json!({"changes":changes})).await;
+        assert!(planned_names(&planned).contains(&"web-git"), "{planned}");
+        cluster.update(|s| {
+            let mut other = s.dynamic[0].clone();
+            other.metadata.name = Some("worker".into());
+            other.metadata.uid = Some("u-worker".into());
+            s.dynamic.push(other);
+        });
+        let (status, problem) = post(
+            app,
+            "/api/v1/projects/shop/apply",
+            &apply_body(&changes, &planned),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(deleted_names(&cluster), Vec::<String>::new());
+    }
+
     /// Given web deleted with flags, when the person may no longer list pods before the apply,
     /// then the apply is refused and deletes nothing: a pod they cannot see may read flags.
     #[tokio::test]
@@ -1851,22 +2358,6 @@ mod tests {
         assert_eq!(deleted_names(&cluster), Vec::<String>::new());
     }
 
-    /// `request` planned again after an apply of `planned` stopped: `done` names the objects whose
-    /// write kube-apiserver confirmed.
-    fn resumed(request: &Value, planned: &Value, done: &[&str]) -> Value {
-        let resume: Vec<Value> = planned["objects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| {
-                json!({"target": o["target"], "uid": o["uid"],
-                    "deletes": o["write"]["type"] == "delete",
-                    "done": done.iter().any(|name| o["target"]["name"] == *name)})
-            })
-            .collect();
-        json!({"changes": request["changes"], "resume": resume})
-    }
-
     fn planned_names(planned: &Value) -> Vec<&str> {
         planned["objects"]
             .as_array()
@@ -1876,476 +2367,63 @@ mod tests {
             .collect()
     }
 
-    fn drop_mongo(cluster: &MemoryCluster) {
-        cluster.update(|s| {
-            s.dynamic
-                .retain(|o| o.metadata.name.as_deref() != Some("mongo"));
-        });
-    }
-
-    /// Given a database whose deletion got no answer and did not reach the cluster, when what is
-    /// left is planned, then the database and its claims are deleted once each.
     #[tokio::test]
-    async fn a_deletion_that_did_not_arrive_is_planned_again_as_it_was() {
+    async fn a_shared_route_stays_when_its_service_is_deleted() {
         let cluster = cluster();
-        with_mongodb(&cluster, &json!([]));
-        let app = app(&cluster);
-        let request = delete(&mongodbs(), "mongo", None);
-        let planned = plan(&app, &request).await;
-        let again = plan(&app, &resumed(&request, &planned, &[])).await;
-        assert_eq!(planned_names(&again), planned_names(&planned));
-    }
-
-    /// Given a database that is gone with one of its claims, when what is left is planned and
-    /// applied, then only its other claim is deleted: the plan that stopped says which it is.
-    #[tokio::test]
-    async fn the_claims_of_a_database_that_is_gone_are_still_deleted() {
-        let cluster = cluster();
-        with_mongodb(&cluster, &json!([]));
-        let app = app(&cluster);
-        let request = delete(&mongodbs(), "mongo", None);
-        let planned = plan(&app, &request).await;
-        drop_mongo(&cluster);
-        let first = "mongod-data-mongo-rs0-0";
-        // The claim stays until its finalizer is done, and is not asked for again.
-        let left = resumed(&request, &planned, &["mongo", first]);
-        let again = plan(&app, &left).await;
-        assert_eq!(planned_names(&again), ["mongod-data-mongo-rs0-1"]);
-
-        let mut body = apply_body(&request["changes"], &again);
-        body["resume"] = left["resume"].clone();
-        let (status, applied) = post(app, "/api/v1/projects/shop/apply", &body).await;
-        assert_eq!(status, StatusCode::OK, "{applied}");
-        assert_eq!(deleted_names(&cluster), ["mongod-data-mongo-rs0-1"]);
-    }
-
-    /// Given a claim made again under the same name after the review, when what is left is
-    /// planned, then the new claim is left alone.
-    #[tokio::test]
-    async fn an_object_made_again_is_not_deleted_for_the_one_reviewed() {
-        let cluster = cluster();
-        with_mongodb(&cluster, &json!([]));
-        let app = app(&cluster);
-        let request = delete(&mongodbs(), "mongo", None);
-        let planned = plan(&app, &request).await;
-        drop_mongo(&cluster);
-        cluster.update(|s| {
-            let claims = &mut s.objects.get_mut("shop").unwrap().persistent_volume_claims;
-            claims[0].metadata.uid = Some("u-later".to_owned());
-        });
-        let again = plan(&app, &resumed(&request, &planned, &["mongo"])).await;
-        assert_eq!(planned_names(&again), ["mongod-data-mongo-rs0-1"]);
-    }
-
-    /// Given web gone and flags, the ConfigMap it was to be deleted with, still there, when what
-    /// is left is planned and applied, then flags is deleted; when worker reads flags by then,
-    /// flags stays and the plan names worker.
-    #[tokio::test]
-    async fn what_a_deleted_service_used_is_deleted_only_while_nothing_else_uses_it() {
-        for shared in [false, true] {
-            let cluster = cluster();
-            with_flags(&cluster);
-            let app = app(&cluster);
-            let request = delete_web_with_flags();
-            let planned = plan(&app, &request).await;
-            cluster.update(|s| {
-                let objects = s.objects.get_mut("shop").unwrap();
-                objects
-                    .deployments
-                    .retain(|d| d.metadata.name.as_deref() != Some("web"));
-            });
-            if shared {
-                edit_worker(&cluster, reads_flags);
-            }
-            let left = resumed(&request, &planned, &["web"]);
-            let again = plan(&app, &left).await;
-            if shared {
-                assert_eq!(planned_names(&again), Vec::<&str>::new());
-                assert_eq!(
-                    again["warnings"],
-                    json!([{"type": "stays", "reason": "shared",
-                        "object": {"kind": "ConfigMap", "name": "flags"},
-                        "workloads": [{"kind": "Deployment", "name": "worker"}]}])
-                );
-                continue;
-            }
-            let mut body = apply_body(&request["changes"], &again);
-            body["resume"] = left["resume"].clone();
-            let (status, applied) = post(app, "/api/v1/projects/shop/apply", &body).await;
-            assert_eq!(status, StatusCode::OK, "{applied}");
-            assert_eq!(deleted_names(&cluster), ["flags"]);
-        }
-    }
-
-    /// Given web gone and its HTTPRoute still there, when what is left is planned, then the route
-    /// is deleted, but stays once it also leads to a Service of worker.
-    #[tokio::test]
-    async fn a_route_that_leads_to_another_service_by_now_is_not_deleted() {
-        let route = |services: &[&str]| {
-            let backends: Vec<Value> = services
-                .iter()
-                .map(|name| json!({"name": name, "port": 80}))
-                .collect();
+        let route = |weight| {
             serde_json::from_value(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
-                "metadata": {"name": "site", "namespace": "shop", "uid": "u-site",
-                    "resourceVersion": "5"},
-                "spec": {"hostnames": ["shop.example.test"], "rules": [{"backendRefs": backends}]}
-            }))
-            .unwrap()
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+            "metadata": {"name": "site", "namespace": "shop", "uid": "r", "resourceVersion": "5",
+                "labels": {"zeabur.com/service": "web"}},
+            "spec": {"rules": [{"backendRefs": [{"name": "frontend", "port": 80},
+                {"name": "payments", "namespace": "billing", "port": 80, "weight": weight}]}]}
+        })).unwrap()
         };
-        let service = |name: &str| {
-            serde_json::from_value(json!({"metadata": {"name": name, "namespace": "shop",
-                    "uid": format!("u-{name}-service"), "resourceVersion": "7"},
-                "spec": {"selector": {"app": name}, "ports": [{"port": 80}]}}))
-            .unwrap()
-        };
-        for shared in [false, true] {
-            let cluster = cluster();
-            with_flags(&cluster);
-            cluster.update(|s| {
-                let objects = s.objects.get_mut("shop").unwrap();
-                objects.services = vec![service("web"), service("worker")];
-                objects.http_routes = vec![route(&["web"])];
-            });
-            let app = app(&cluster);
-            let request = json!({"changes": [{"op": "delete", "resource": deployments(),
-                "name": "web", "owned": true, "with": [
-                    {"kind": "HTTPRoute", "name": "site"}, {"kind": "Service", "name": "web"}]}]});
-            let planned = plan(&app, &request).await;
-            assert!(planned_names(&planned).contains(&"site"), "{planned}");
-            cluster.update(|s| {
-                let objects = s.objects.get_mut("shop").unwrap();
-                objects
-                    .deployments
-                    .retain(|d| d.metadata.name.as_deref() != Some("web"));
-                if shared {
-                    objects.http_routes = vec![route(&["web", "worker"])];
-                }
-            });
-            // The Service has the name of the Deployment: only the Deployment is done.
-            let mut left = resumed(&request, &planned, &["web"]);
-            for object in left["resume"].as_array_mut().unwrap() {
-                object["done"] = json!(object["target"]["kind"] == "Deployment");
-            }
-            let again = plan(&app, &left).await;
-            assert_eq!(planned_names(&again).contains(&"site"), !shared, "{again}");
-        }
-    }
-
-    /// Given an apply that changed the image of web and stopped before it scaled worker, when what
-    /// is left is planned, then only worker is: web already has the image. A container of worker
-    /// that is gone is an error, never a change left out.
-    #[tokio::test]
-    async fn a_change_is_left_out_only_when_it_is_made() {
-        let cluster = cluster();
-        with_flags(&cluster);
-        let app = app(&cluster);
-        let image = |name: &str, container: &str| {
-            json!({"op": "image", "workload": {"kind": "Deployment", "name": name},
-                "container": container, "image": "ghcr.io/acme/shop:next"})
-        };
-        let scale = json!({"op": "scale", "workload": {"kind": "Deployment", "name": "worker"},
-            "replicas": 3});
-        let container = |cluster: &MemoryCluster, name: &str| {
-            cluster
-                .inspect(|s| {
-                    let deployments = &s.objects["shop"].deployments;
-                    let found = deployments
-                        .iter()
-                        .find(|d| d.metadata.name.as_deref() == Some(name))
-                        .unwrap();
-                    let template = &found.spec.as_ref().unwrap().template;
-                    template.spec.as_ref().unwrap().containers[0].name.clone()
-                })
-                .unwrap()
-        };
-        let (web, worker) = (container(&cluster, "web"), container(&cluster, "worker"));
-        let request = json!({"changes": [image("web", &web), scale, image("worker", &worker)]});
-        let planned = plan(&app, &request).await;
         cluster.update(|s| {
-            for d in &mut s.objects.get_mut("shop").unwrap().deployments {
-                let spec = d.spec.as_mut().unwrap().template.spec.as_mut().unwrap();
-                if d.metadata.name.as_deref() == Some("web") {
-                    spec.containers[0].image = Some("ghcr.io/acme/shop:next".to_owned());
-                }
-            }
-        });
-        let left = resumed(&request, &planned, &["web"]);
-        let again = plan(&app, &left).await;
-        assert_eq!(planned_names(&again), ["worker"], "{again}");
-
-        cluster.update(|s| {
-            for d in &mut s.objects.get_mut("shop").unwrap().deployments {
-                let spec = d.spec.as_mut().unwrap().template.spec.as_mut().unwrap();
-                if d.metadata.name.as_deref() == Some("worker") {
-                    spec.containers[0].name = "renamed".to_owned();
-                }
-            }
-        });
-        let (status, problem) = post(app, "/api/v1/projects/shop/plan", &left).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
-    }
-
-    /// Given a service and its Ingress gone and their certificate still there, when what is left is
-    /// planned, then the certificate stays while another Ingress serves it, though that one leads
-    /// to no workload.
-    #[tokio::test]
-    async fn a_certificate_another_ingress_serves_is_not_deleted_with_what_is_left() {
-        let ingress = |name: &str, service: &str| {
-            serde_json::from_value(json!({
-                "metadata": {"name": name, "namespace": "shop", "uid": format!("u-{name}"),
-                    "resourceVersion": "7"},
-                "spec": {"tls": [{"hosts": ["shop.example.com"], "secretName": "shop-tls"}],
-                    "rules": [{"host": "shop.example.com", "http": {"paths": [{"path": "/",
-                        "pathType": "Prefix",
-                        "backend": {"service": {"name": service, "port": {"number": 80}}}}]}}]}
-            }))
-            .unwrap()
-        };
-        for served in [false, true] {
-            let cluster = cluster();
-            cluster.update(|s| {
-                let objects = s.objects.get_mut("shop").unwrap();
-                let web = objects
-                    .deployments
-                    .iter_mut()
-                    .find(|d| d.metadata.name.as_deref() == Some("web"))
-                    .unwrap();
-                web.metadata.uid = Some("u-web".to_owned());
-                objects.services.push(
-                    serde_json::from_value(json!({"metadata": {"name": "web", "namespace": "shop",
-                            "uid": "u-web-service"},
-                        "spec": {"selector": {"app": "web"}, "ports": [{"port": 80}]}}))
-                    .unwrap(),
-                );
-                objects.ingresses = vec![ingress("site", "web")];
-                objects.secrets.push(zeabur_kube::SecretSummary {
-                    secret: serde_json::from_value(json!({"type": "kubernetes.io/tls",
-                        "metadata": {"name": "shop-tls", "namespace": "shop", "uid": "u-tls", "resourceVersion": "7"}}))
-                    .unwrap(),
-                    key_count: 2,
-                });
-            });
-            let app = app(&cluster);
-            let request = json!({"changes": [{"op": "delete", "resource": deployments(),
-                "name": "web", "owned": true, "with": [
-                    {"kind": "Ingress", "name": "site"}, {"kind": "Secret", "name": "shop-tls"}]}]});
-            let planned = plan(&app, &request).await;
-            assert!(planned_names(&planned).contains(&"shop-tls"), "{planned}");
-            cluster.update(|s| {
-                let objects = s.objects.get_mut("shop").unwrap();
-                objects
-                    .deployments
-                    .retain(|d| d.metadata.name.as_deref() != Some("web"));
-                objects.ingresses.clear();
-                if served {
-                    objects.ingresses.push(ingress("elsewhere", "external"));
-                }
-            });
-            let again = plan(&app, &resumed(&request, &planned, &["web", "site"])).await;
-            assert_eq!(
-                planned_names(&again).contains(&"shop-tls"),
-                !served,
-                "{again}"
-            );
-            if served {
-                assert_eq!(again["warnings"][0]["reason"], "usedByRoute", "{again}");
-                assert_eq!(again["warnings"][0]["owner"]["name"], "elsewhere");
-            }
-        }
-    }
-
-    /// Given web gone with a pod of it still there, when what is left is planned, then flags is
-    /// deleted while the pod's ReplicaSet leads to web, and stays when that cannot be read.
-    #[tokio::test]
-    async fn only_a_pod_known_to_be_of_the_deleted_service_does_not_keep_what_it_used() {
-        for read in [true, false] {
-            let cluster = cluster();
-            with_flags(&cluster);
-            let app = app(&cluster);
-            let request = delete_web_with_flags();
-            let planned = plan(&app, &request).await;
-            cluster.update(|s| {
-                let objects = s.objects.get_mut("shop").unwrap();
-                objects
-                    .deployments
-                    .retain(|d| d.metadata.name.as_deref() != Some("web"));
-                objects.pods.push(
-                    serde_json::from_value(json!({"metadata": {"name": "web-5d8f-a",
-                            "namespace": "shop",
-                            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet",
-                                "name": "web-5d8f", "uid": "u-web-5d8f", "controller": true}]},
-                        "spec": {"containers": [{"name": "app",
-                            "envFrom": [{"configMapRef": {"name": "flags"}}]}]}}))
-                    .unwrap(),
-                );
-            });
-            if read {
-                let set = json!({"metadata": {"name": "web-5d8f", "namespace": "shop",
-                    "uid": "u-web-5d8f", "ownerReferences": [{"apiVersion": "apps/v1",
-                        "kind": "Deployment", "name": "web", "uid": "u-web",
-                        "controller": true}]}});
-                cluster.update(|s| {
-                    s.replica_sets.insert(
-                        "shop".to_owned(),
-                        vec![serde_json::from_value(set).unwrap()],
-                    );
-                });
-            }
-            let again = plan(&app, &resumed(&request, &planned, &["web"])).await;
-            if read {
-                assert_eq!(planned_names(&again), ["flags"]);
-            } else {
-                assert_eq!(planned_names(&again), Vec::<&str>::new());
-                assert_eq!(again["warnings"][0]["pods"], json!(["web-5d8f-a"]));
-            }
-        }
-    }
-
-    /// Given a domain renamed while its maintenance page is still to be deleted, when what is left
-    /// is planned, then the page is deleted. When the rename itself is not known to be done, the
-    /// plan is refused: the new name is taken.
-    #[tokio::test]
-    async fn what_a_renamed_domain_leaves_behind_is_still_deleted() {
-        let cluster = cluster();
-        cluster.update(|s| {
-            s.served.push(ServedResource::readable(
-                "traefik.io",
-                "v1alpha1",
-                "middlewares",
-                "Middleware",
-                true,
-            ));
             let objects = s.objects.get_mut("shop").unwrap();
+            objects.deployments[0].metadata.uid = Some("d".to_owned());
             objects.services.push(
                 serde_json::from_value(json!({
-                    "metadata": {"name": "error-pages", "namespace": "shop",
-                        "labels": {"zeabur.com/page-server": "true"}},
-                    "spec": {"ports": [{"name": "pages", "port": 8080},
-                        {"name": "maintenance", "port": 8081}]}
+                    "metadata": {"name": "frontend", "namespace": "shop", "uid": "s",
+                        "resourceVersion": "3", "labels": {"zeabur.com/service": "web"}},
+                    "spec": {"selector": {"app": "web"}, "ports": [{"port": 80}]}
                 }))
                 .unwrap(),
             );
-            objects.ingresses.clear();
-            objects.ingresses.push(
-                serde_json::from_value(json!({
-                    "metadata": {"name": "site", "namespace": "shop", "uid": "u-site"},
-                    "spec": {"ingressClassName": "traefik", "rules": [{"host": "old.example.com",
-                        "http": {"paths": [{"path": "/", "pathType": "Prefix",
-                            "backend": {"service": {"name": "web", "port": {"number": 80}}}}]}}]}
-                }))
-                .unwrap(),
-            );
+            objects.http_routes = vec![route(0)];
         });
         let app = app(&cluster);
-        let route = json!({"kind": "Ingress", "name": "site"});
-        crate::support::planned_and_applied(
-            &app,
-            "shop",
-            json!([{"op": "maintenance", "route": route, "hostname": "old.example.com",
-                "enabled": true}]),
-        )
-        .await;
-        let request = json!({"changes": [{"op": "renameDomain", "route": route,
-            "from": "old.example.com", "to": "new.example.com"}]});
-        let planned = plan(&app, &request).await;
-        let page: Vec<&str> = planned_names(&planned)
-            .into_iter()
-            .filter(|name| *name != "site")
-            .collect();
-        assert_eq!(page.len(), 1, "{planned}");
-        cluster.update(|s| {
-            let ingresses = &mut s.objects.get_mut("shop").unwrap().ingresses;
-            let site = ingresses
-                .iter_mut()
-                .find(|i| i.metadata.name.as_deref() == Some("site"))
-                .unwrap();
-            let rules = site.spec.as_mut().and_then(|s| s.rules.as_mut()).unwrap();
-            rules[0].host = Some("new.example.com".to_owned());
-        });
-        let again = plan(&app, &resumed(&request, &planned, &["site"])).await;
-        assert_eq!(planned_names(&again), page);
-
-        let unknown = resumed(&request, &planned, &[]);
-        let (status, problem) = post(app, "/api/v1/projects/shop/plan", &unknown).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        let request = json!({"changes": [{"op": "delete", "resource": deployments(),
+            "name": "web", "owned": true}]});
+        let original = plan(&app, &request).await;
+        assert!(planned_names(&original).contains(&"site"), "{original}");
+        let mut keep = request.clone();
+        keep["changes"][0]["with"] = json!([{"kind": "HTTPRoute", "name": "site"}]);
+        let kept = plan(&app, &keep).await;
+        assert_eq!(planned_names(&kept), ["web"]);
+        cluster.update(|s| s.objects.get_mut("shop").unwrap().http_routes = vec![route(1)]);
+        let shared = plan(&app, &request).await;
+        assert!(shared["warnings"].as_array().unwrap().iter().any(|w| {
+            w["type"] == "deletesOwned"
+                && w["objects"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"kind": "Service", "name": "frontend"}))
+        }));
+        let names = planned_names(&shared);
         assert!(
-            problem["detail"]
-                .as_str()
-                .unwrap()
-                .contains("new.example.com")
+            names.contains(&"frontend") && !names.contains(&"site"),
+            "{shared}"
+        );
+        assert!(
+            shared["warnings"].as_array().unwrap().contains(&json!({
+                "type": "stays", "object": {"kind": "HTTPRoute", "name": "site"},
+                "reason": "routesElsewhere"
+            })),
+            "{shared}"
         );
     }
 
-    /// Given web changed as asked and worker's change not sent, when what is left is planned, then
-    /// the plan has only the change that is not done.
-    #[tokio::test]
-    async fn a_confirmed_change_is_not_planned_again() {
-        let cluster = cluster();
-        with_flags(&cluster);
-        let app = app(&cluster);
-        let request = json!({"changes": [
-            set_env("web")["changes"][0], set_env("worker")["changes"][0]]});
-        let planned = plan(&app, &request).await;
-        let again = plan(&app, &resumed(&request, &planned, &["web"])).await;
-        assert_eq!(planned_names(&again), ["worker"]);
-    }
-
-    fn config_maps(names: &[&str]) -> Value {
-        let creations: Vec<Value> = names
-            .iter()
-            .map(|name| {
-                json!({"op": "create", "object": {"apiVersion": "v1", "kind": "ConfigMap",
-                    "metadata": {"name": name}, "data": {"a": "b"}}})
-            })
-            .collect();
-        json!({"changes": creations})
-    }
-
-    /// Given the first of two creations confirmed, when what is left is planned, then only the
-    /// second is created; when the first is gone since, both are.
-    #[tokio::test]
-    async fn a_confirmed_creation_is_planned_again_only_when_its_object_is_gone() {
-        let cluster = cluster();
-        let app = app(&cluster);
-        let request = config_maps(&["first", "second"]);
-        let planned = plan(&app, &request).await;
-        let left = resumed(&request, &planned, &["first"]);
-        assert_eq!(
-            planned_names(&plan(&app, &left).await),
-            ["first", "second"],
-            "nothing of the name first is there"
-        );
-        crate::support::planned_and_applied(
-            &app,
-            "shop",
-            config_maps(&["first"])["changes"].clone(),
-        )
-        .await;
-        assert_eq!(planned_names(&plan(&app, &left).await), ["second"]);
-    }
-
-    /// Given a creation whose answer was lost and that reached the cluster, when what is left is
-    /// planned, then the refusal names the object that is there.
-    #[tokio::test]
-    async fn a_creation_that_did_arrive_is_named_by_the_refusal_of_the_new_plan() {
-        let cluster = cluster();
-        let app = app(&cluster);
-        let request = config_maps(&["first", "second"]);
-        let planned = plan(&app, &request).await;
-        crate::support::planned_and_applied(
-            &app,
-            "shop",
-            config_maps(&["first"])["changes"].clone(),
-        )
-        .await;
-        let left = resumed(&request, &planned, &[]);
-        let (status, problem) = post(app, "/api/v1/projects/shop/plan", &left).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
-        assert_eq!(problem["kind"], "already-exists");
-        assert_eq!(problem["failed"]["object"]["name"], "first");
-    }
     /// Given an apply that is at its second write when the browser closes, then the request ends
     /// and the second and the third write are still made.
     #[tokio::test]

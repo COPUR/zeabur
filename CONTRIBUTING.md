@@ -18,20 +18,20 @@ messages follow [Conventional Commits](https://www.conventionalcommits.org/).
 Run what CI runs (the jobs in `.github/workflows/ci.yml` that need no cluster), inside `nix develop`:
 
 ```sh
-cargo fmt --all --check && nixfmt --check flake.nix && shellcheck scripts/*.sh scripts/ci/*.sh && jactionlint
+cargo fmt --all --check && nixfmt --check flake.nix && shellcheck scripts/*.sh scripts/ci/*.sh && arbitre
 bun install --frozen-lockfile && bun fmt --check scripts/*.ts && bun check scripts/ && bun test scripts/
 cargo lint                                   # clippy, all targets and features, -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
 cargo nextest run --workspace --all-features --locked
 cargo deny --locked check
-node_modules/.bin/zeabur-oss-unsafe-report zeabur zeaburctl zeabur-proxy
+node_modules/.bin/zeabur-oss-unsafe-report zeabur zeaburctl
 node_modules/.bin/zeabur-oss-levels          # crate levels, modules, pure and isolated crates
 ./scripts/check-chart.sh                     # the Helm chart: lint, renderings, refused values
 ./scripts/build-without-ui.sh                # the API-only build, without bun
 (cd web && bun ci && bun run fmt:check)
 ./scripts/build-ui.sh   # build-ui.sh type-checks too (tsc -b)
-(cd web && bun run lint && bun run fallow dead-code --baseline fallow-baseline.json && bun run fallow audit --base main && bun run test && bun run gen:api)
-git diff --exit-code -- web/src/api/zeabur.ts        # the generated API client is up to date
+(cd web && bun run lint && bun run fallow dead-code --baseline fallow-baseline.json && bun run fallow audit --base main && bun run test && bun run check:deprecated)
+(cd scripts/shots && bun run typecheck)
 ./scripts/ui-budget.sh
 ZEABUR_UI_DIST="$PWD/web/dist" cargo build --release --locked -p zeabur -p zeaburctl
 ```
@@ -67,11 +67,10 @@ Each CI job in `.github/workflows/ci.yml` runs `nix develop -c scripts/ci/<job>.
 `desktop`); the workflow only checks out, installs Nix and restores caches. So a job runs the same
 on any Linux machine with Nix, and Docker for the cluster jobs: `nix develop -c scripts/ci/lint.sh`.
 A pull request runs `lint` (format, clippy, docs, cargo-deny, unsafe-report, levels and chart in a
-row), `test`, `ui`, `demo`, `cluster-ui` (the browser tests in local mode, on a cluster) and
-`desktop`. The merge queue, the nightly run and a manual run add `no-ui`,
-`cluster` and `e2e`. The Nightly workflow (`.github/workflows/nightly.yml`) calls CI on a schedule or by hand and adds `fuzz`, `canary` (Zeabur Proxy
-against VictoriaLogs) and `e2e-full` (the browser specs that need Zeabur Builder and the database
-operators). A nightly-only job (`fuzz`, `canary`, `e2e-full`) that fails opens or updates the issue
+row), `test`, `ui`, `demo` and `desktop`. The merge queue, the nightly run and a manual run add
+`no-ui`, `cluster`, `cluster-ui` (the browser tests in local mode, on a cluster) and `e2e`. The Nightly workflow (`.github/workflows/nightly.yml`) calls CI on a schedule or by hand and adds `canary` (project history
+with VictoriaLogs, VictoriaMetrics and Prometheus) and `e2e-full` (the browser specs that need Zeabur Builder and the database
+operators). A nightly-only job (`canary`, `e2e-full`) that fails opens or updates the issue
 "Nightly <job> failing" and closes it when the job passes again.
 The dev shell installs a git pre-commit hook (`scripts/hooks/pre-commit`) that runs `scripts/ci/lint.sh fmt`.
 `scripts/ci-local.sh [job…]` runs several (all by default), each in its own copy of the checkout,
@@ -102,7 +101,7 @@ to `.changeset/`; add paragraphs under the summary when it needs them:
 default: patch
 ---
 
-# Zeabur Proxy's image is published with each release
+# The usage chart shows when a replica restarted
 ```
 
 Choose the level by the effect on users: `major` when they have to change something, `minor` for
@@ -216,8 +215,8 @@ adding a runtime package, check the first-load size: `./scripts/build-ui.sh &&
 A dependency that reaches the shipped binaries and contains `unsafe` code or builds native code
 needs an entry in `supply-chain/unsafe-allowlist.toml` with a reason and the date a maintainer
 approved it. `zeabur-oss-unsafe-report` (from zeabur-oss/.github, run by
-`scripts/ci/lint.sh`) scans the shipped dependency graph (normal and build dependencies of `zeabur`,
-`zeaburctl` and `zeabur-proxy` for the image target), lists every such crate and
+`scripts/ci/lint.sh`) scans the shipped dependency graph (normal and build dependencies of `zeabur` and
+`zeaburctl` for the image target), lists every such crate and
 fails on one that is not approved; an entry marked `pending` is a proposal awaiting review. The
 count is a review signal, not an audit.
 
@@ -245,7 +244,7 @@ nix run .#dev-cluster -- up       # prints the URL, a one-time setup link and th
 nix run .#dev-cluster -- down     # deletes the cluster, its volume and its images
 ```
 
-`up` builds Zeabur OSS and Zeabur Proxy from the checkout (cargo profile `ci`, which compiles faster
+`up` builds Zeabur OSS from the checkout (cargo profile `ci`, which compiles faster
 than `release`) and installs the Zeabur Identity release that the chart's `identity` dependency names, then
 prints the setup link that enrols the first admin's passkey. Your browser accepts the site once it trusts the printed CA
 (`target/dev-cluster/tls/ca.crt`). On a VM, forward port 443 from your machine
@@ -280,12 +279,16 @@ Each cluster test works in a namespace of its own with a person in it, from
 interface: `./scripts/build-ui.sh && ZEABUR_UI_DIST=$PWD/web/dist cargo build --release -p zeaburctl`.
 
 `scripts/e2e.sh` (the `e2e` job) is `up`, the browser tests, then checks from outside
-(Zeabur OSS's service accounts have no extra rights beyond pods in `zeabur-terminals`, the idle pod's memory, removing Zeabur OSS leaves the
+(the server has only the [permissions in the guide](docs/cluster/server-permissions.mdx), the idle pod's memory, removing Zeabur OSS leaves the
 cluster as it was) and `down`. It takes `up`'s options; `ZEABUR_E2E_KEEP=1` keeps the cluster and
 skips the removal check. On a cluster of `--profile full`, a browser test that would skip for want
 of a component fails instead.
 
 ## Web interface
+
+After changing API handlers, run `cargo xtask openapi` and commit the updated
+`crates/zeabur-api/openapi.yaml`. The web scripts run `bun run gen:api` to generate
+`web/src/api/zeabur.ts` and `web/src/api/rules.ts` locally. Both files are ignored by Git.
 
 Sources are in `web/`. For development, run the demo server (the API over an in-memory cluster
 with a few example projects, on `127.0.0.1:8080`) and Vite's dev server, which forwards `/api`
@@ -306,6 +309,12 @@ its sources, which Vite compiles like the interface's own (`web/vite.config.ts`)
 component, change it there; Renovate moves the version once it is released. To try an unreleased
 change here, point the dependency at a tarball of it (the design system's `design-system-change`
 skill) and never commit that `package.json` or `bun.lock`.
+
+A page does not import from another page's folder in `web/src/routes`. Code that one page uses
+stays with it. Code that several pages use goes to `web/src/components` (screens and hooks),
+`web/src/model` (decisions without React) or `web/src/modules`, and nothing below `routes` imports
+from it. `web/.fallowrc.json` makes each page folder its own zone, a new one too. The pages that are
+files directly in `routes` share one zone.
 
 A release binary embeds the built interface; see the `zeabur-ui` crate documentation.
 

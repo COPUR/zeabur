@@ -23,28 +23,8 @@ import {
   type DnsSetup,
 } from "@/model/domains"
 import { Button } from "@zeabur-oss/design-system/components/button"
-import { severity } from "@/model/severity"
 
 type DomainCheck = Schemas.DomainCheck
-
-const configHealth = {
-  valid: "ok",
-  invalid: severity.unreachable,
-  pending: severity.issuingCertificate,
-  elsewhere: severity.dnsElsewhere,
-  unknown: "idle",
-} as const
-
-/** Whether a domain is set up, as a dot and its words. */
-export function useDomainWords() {
-  const t = useT()
-  return ({ setup, dns }: DomainCheck) => {
-    if (setup === "invalid" && dns === "missing")
-      return { health: severity.dnsMissing, text: t("domain.noRecord") }
-    const text = setup === "invalid" ? t("domain.cert.failed") : t(`domain.${setup}`)
-    return { health: configHealth[setup], text }
-  }
-}
 
 /** Until when an issued certificate is valid; nothing for any other. */
 export function CertificateNote({ certificate }: { certificate: DomainCheck["certificate"] }) {
@@ -96,7 +76,7 @@ function CertificateTrouble({
   return (
     <div className="flex flex-col gap-1">
       <p className="flex flex-wrap items-center gap-1.5 font-medium">
-        <StatusDot health={failed ? severity.certificateFailed : severity.issuingCertificate} />
+        <StatusDot health={certificate.health} />
         {failed ? t("domain.cert.failed") : t("domain.cert.issuing")}
         {failed ? (
           <span className="font-normal text-secondary">{t("domain.cert.retries")}</span>
@@ -138,8 +118,8 @@ export function DnsBlock({
   host: string
   check: DomainCheck
   suffixes?: readonly string[]
-  /** The person asked for a check, and it answered. */
-  checked: boolean
+  /** The person asked for a check, which was read or not. */
+  checked?: { read: boolean }
   checking: boolean
   onCheck: () => void
 }) {
@@ -147,12 +127,17 @@ export function DnsBlock({
   const dns = dnsSetup(host, check, suffixes)
   if (dns.as === "name") return null
   const { title, hint } = dnsStep(t, dns, host, wildcardFor(host, suffixes))
+  const found = () => {
+    if (checked && !checked.read) return t("domain.checkUnread")
+    return checked && dns.as === "missing" ? t("domain.result.stillMissing") : dnsResult(t, dns)
+  }
+  const settled = !checking && checked?.read !== false
   return (
     <div
       id={id}
       role="group"
       aria-label={t("domain.dnsOf", host)}
-      className="divide-y divide-main overflow-hidden rounded-lg border border-main"
+      className="@container divide-y divide-main overflow-hidden rounded-lg border border-main"
     >
       <div className="flex flex-col gap-1 px-4 py-3">
         <p className="text-sm font-medium text-main">{title}</p>
@@ -170,12 +155,8 @@ export function DnsBlock({
           role="status"
           className="flex min-w-0 flex-1 basis-48 items-center gap-2 text-xs text-secondary"
         >
-          <StatusDot health={checking ? "idle" : foundHealth[dns.as]} />
-          {checking
-            ? t("domain.checking")
-            : checked && dns.as === "missing"
-              ? t("domain.result.stillMissing")
-              : dnsResult(t, dns)}
+          <StatusDot health={settled ? foundHealth[dns.as] : "idle"} />
+          {checking ? t("domain.checking") : found()}
         </p>
         <Button size="sm" variant="secondary" disabled={checking} onClick={onCheck}>
           {t("domain.checkAgain")}
@@ -189,8 +170,8 @@ export function DnsBlock({
 function RecordCells({ record, was }: { record: DnsRecord; was?: string[] }) {
   const t = useT()
   return (
-    <dl className="grid divide-y divide-main sm:grid-cols-dns-record sm:divide-x sm:divide-y-0">
-      <div className="flex gap-3 px-4 py-3 sm:flex-col sm:gap-1">
+    <dl className="grid divide-y divide-main @2xl:grid-cols-dns-record @2xl:divide-x @2xl:divide-y-0">
+      <div className="flex gap-3 px-4 py-3 @2xl:flex-col @2xl:gap-1">
         <dt className={cellLabel}>{t("domain.record.type")}</dt>
         <dd className="type-mono leading-5 text-main" translate="no">
           {record.type}
@@ -202,14 +183,14 @@ function RecordCells({ record, was }: { record: DnsRecord; was?: string[] }) {
   )
 }
 
-const cellLabel = "w-10 shrink-0 text-xs leading-5 text-secondary sm:w-auto"
+const cellLabel = "w-10 shrink-0 text-xs leading-5 text-secondary @2xl:w-auto"
 
 function CopyCell({ label, value, was }: { label: string; value: string; was?: string[] }) {
   const t = useT()
   const { copied, copy } = useCopied()
   return (
     <div className="group relative flex min-w-0 items-start gap-3 px-4 py-3 transition-colors hover:bg-v2-surface-hover">
-      <div className="flex min-w-0 flex-1 gap-3 sm:flex-col sm:gap-1">
+      <div className="flex min-w-0 flex-1 gap-3 @2xl:flex-col @2xl:gap-1">
         <dt className={cellLabel}>{label}</dt>
         <dd className="min-w-0 leading-5 wrap-anywhere">
           <span className="type-mono text-main" translate="no">
@@ -245,8 +226,8 @@ type DnsRecords = Exclude<DnsSetup, { as: "name" }>
 
 const foundHealth = {
   found: "ok",
-  missing: severity.dnsMissing,
-  elsewhere: severity.dnsElsewhere,
+  missing: "fail",
+  elsewhere: "warn",
   unknown: "idle",
 } as const
 
@@ -316,13 +297,15 @@ export function DnsHint({
   suffixes,
 }: {
   host: string
-  records: Schemas.DnsRecord[]
+  /** `undefined` until they are read. */
+  records: Schemas.DnsRecord[] | undefined
   suffixes?: readonly string[]
 }) {
   const t = useT()
   if (isSslip(host)) return <p className="type-meta text-secondary">{t("domain.noDns")}</p>
   const wildcard = wildcardFor(host, suffixes)
   if (wildcard) return <p className="type-meta text-secondary">{t("domain.wildcard", wildcard)}</p>
+  if (!given) return null
   const known = recordsFor(host, given).length > 0
   return (
     <p className="type-meta text-secondary">

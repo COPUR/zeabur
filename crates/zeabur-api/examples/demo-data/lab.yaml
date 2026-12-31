@@ -318,7 +318,7 @@ metadata:
       controller: true
       kind: PerconaServerMongoDB
       name: mongo
-      uid: 00000000-0000-0000-0000-000000000001
+      uid: 00000000-0000-0000-0000-000000000011
 spec:
   replicas: 1
   selector:
@@ -560,7 +560,7 @@ metadata:
       controller: true
       kind: MySQLCluster
       name: mysql
-      uid: 00000000-0000-0000-0000-000000000001
+      uid: 00000000-0000-0000-0000-000000000012
 spec:
   containers:
     - image: example
@@ -590,7 +590,7 @@ metadata:
       controller: true
       kind: MySQLCluster
       name: mysql-restored-1022
-      uid: 00000000-0000-0000-0000-000000000001
+      uid: 00000000-0000-0000-0000-000000000013
 spec:
   containers:
     - image: example
@@ -620,7 +620,7 @@ metadata:
       controller: true
       kind: MariaDB
       name: mariadb
-      uid: 00000000-0000-0000-0000-000000000001
+      uid: 00000000-0000-0000-0000-000000000014
 spec:
   containers:
     - image: example
@@ -652,7 +652,7 @@ metadata:
       controller: true
       kind: Dragonfly
       name: dragonfly
-      uid: 00000000-0000-0000-0000-000000000001
+      uid: 00000000-0000-0000-0000-000000000015
 spec:
   containers:
     - image: example
@@ -713,7 +713,7 @@ metadata:
       controller: true
       kind: Cluster
       name: pg
-      uid: 00000000-0000-0000-0000-000000000001
+      uid: 00000000-0000-0000-0000-000000000016
 spec:
   containers:
     - image: ghcr.io/cloudnative-pg/postgresql:17-standard-trixie
@@ -732,6 +732,27 @@ status:
       state:
         running: {}
   phase: Running
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: files-s3
+  namespace: lab
+  ownerReferences:
+    - apiVersion: seaweed.seaweedfs.com/v1
+      controller: true
+      kind: Seaweed
+      name: files
+      uid: 00000000-0000-0000-0000-000000000001
+spec:
+  ports:
+    - name: s3-http
+      port: 8333
+      targetPort: 8333
+  selector:
+    app.kubernetes.io/component: s3
+    app.kubernetes.io/instance: files
+    app.kubernetes.io/name: seaweedfs
 ---
 apiVersion: v1
 kind: Service
@@ -889,7 +910,7 @@ metadata:
       controller: true
       kind: Cluster
       name: pg
-      uid: 00000000-0000-0000-0000-000000000001
+      uid: 00000000-0000-0000-0000-000000000016
 spec:
   accessModes:
     - ReadWriteOnce

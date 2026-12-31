@@ -30,22 +30,31 @@ use zeabur_plan::{
     Reads, Warning,
 };
 
-use super::plan_problem;
 use super::terminal::{self, Planner};
-use crate::error::{ApiError, get_read, project_read, read_problem};
+use super::{ProjectObjects, ReadObjects, plan_problem};
+use crate::error::{ApiError, get_read, read_problem};
 use crate::projects::namespace::held_objects;
-use crate::projects::snapshot;
+
+/// The lists that the plan names services and volumes from.
+const LISTED: [&str; 7] = [
+    "services",
+    "persistentvolumeclaims",
+    "deployments.apps",
+    "statefulsets.apps",
+    "daemonsets.apps",
+    "jobs.batch",
+    "cronjobs.batch",
+];
 
 /// The plan that deletes `project`.
 pub(super) async fn compute(
     planner: &Planner<'_>,
-    cluster: &dyn Cluster,
-    project: &str,
+    objects: &ProjectObjects<'_>,
     request: &PlanRequest,
     now: &str,
-    read_at: Timestamp,
     zeabur_namespaces: Vec<String>,
 ) -> Result<Plan, ApiError> {
+    let (cluster, project) = (objects.cluster, objects.project);
     let namespaces = ResourceRef::new("", "v1", "namespaces", "Namespace");
     let what = format!("namespace {project}");
     let namespace = cluster
@@ -55,21 +64,21 @@ pub(super) async fn compute(
         .map(serde_json::to_value)
         .transpose()
         .map_err(|e| ApiError::from(ClusterError::Decode(e.to_string()).into_problem(&what)))?;
-    let objects = cluster
-        .namespace_objects(project)
-        .await
-        .map_err(|e| read_problem(e, &format!("project {project}"), project_read(project)))?;
-    let (snapshot, unread_objects) = snapshot(objects, read_at);
+    let ReadObjects {
+        snapshot,
+        unreadable: unread_objects,
+        ..
+    } = objects.get().await?;
     let mut unreadable = Vec::new();
     let services_unread = unread_objects.iter().any(|u| u.resource() == "services");
     unreadable.extend(
         unread_objects
             .iter()
-            .filter(|u| u.resource() == "services")
+            .filter(|u| LISTED.contains(&u.resource().as_str()))
             .map(|u| refused_list(u, Some(project))),
     );
     let databases = databases(cluster, project, &mut unreadable).await?;
-    let reclaim_policies = volume_reclaim(cluster, &snapshot).await?;
+    let reclaim_policies = volume_reclaim(cluster, snapshot).await?;
     let tools_namespace = planner.settings.namespace.clone();
     let tools_pods = tools_pods(planner, cluster, project)
         .await
@@ -77,7 +86,7 @@ pub(super) async fn compute(
         .filter_map(|p| p.metadata.name)
         .collect();
     let (backups, project_backup_unknown) =
-        backups(cluster, project, read_at, &mut unreadable).await?;
+        backups(cluster, project, objects.read_at, &mut unreadable).await?;
     let deletion = DeletionInput {
         zeabur_namespaces,
         databases,
@@ -90,13 +99,13 @@ pub(super) async fn compute(
     };
     let mut plan = zeabur_plan::plan(
         Input {
-            reads: Reads {
+            reads: &Reads {
                 namespace: namespace.as_ref(),
                 deletion: Some(&deletion),
                 reclaim_policies: &reclaim_policies,
                 ..Reads::default()
             },
-            ..Input::new(&snapshot, now)
+            ..Input::new(snapshot, now)
         },
         request,
     )
@@ -176,7 +185,7 @@ pub(super) async fn compute_force(
     let snapshot = zeabur_graph::Snapshot::default();
     let mut plan = zeabur_plan::plan(
         Input {
-            reads: Reads {
+            reads: &Reads {
                 namespace: Some(&namespace),
                 deletion: Some(&deletion),
                 ..Reads::default()
@@ -346,8 +355,8 @@ async fn backups(
         .map_err(|e| ApiError::from(e.into_problem(&format!("K8up snapshots of {project}"))))?;
     match snapshots {
         Reading::Objects(snapshots) => {
-            let mut unread = Vec::new();
-            out.extend(k8up::stored(&snapshots, &mut unread).into_iter().map(|s| {
+            let (stored, unread) = k8up::stored(&snapshots).partial();
+            out.extend(stored.into_iter().map(|s| {
                 ProjectBackup {
                     kind: BackupKind::Volume,
                     name: s.claim,
@@ -444,9 +453,6 @@ async fn volume_reclaim(
 /// The person's tools pods for `project`, read with Zeabur's service account, and only when the
 /// person may open a terminal in the project; none otherwise (they stop at their deadline).
 async fn tools_pods(planner: &Planner<'_>, cluster: &dyn Cluster, project: &str) -> Vec<Pod> {
-    let Some(zeabur) = planner.zeabur else {
-        return Vec::new();
-    };
     if crate::tools::Scope::Project(project.to_owned())
         .allowed(cluster)
         .await
@@ -454,8 +460,11 @@ async fn tools_pods(planner: &Planner<'_>, cluster: &dyn Cluster, project: &str)
     {
         return Vec::new();
     }
+    let Ok(zeabur) = crate::tools::client(planner.zeabur, &planner.settings.namespace).await else {
+        return Vec::new();
+    };
     let key = plans::person_key(planner.person);
-    terminal::list_pods(zeabur, &planner.settings.namespace)
+    terminal::list_pods(zeabur.as_ref(), &planner.settings.namespace)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -466,7 +475,7 @@ async fn tools_pods(planner: &Planner<'_>, cluster: &dyn Cluster, project: &str)
 /// Deletes the person's tools pods for `project`; a pod that cannot be deleted stops at its
 /// deadline.
 pub(super) async fn delete_tools_pods(planner: &Planner<'_>, cluster: &dyn Cluster, project: &str) {
-    let Some(zeabur) = planner.zeabur else {
+    let Some(zeabur) = &planner.zeabur.client else {
         return;
     };
     let namespace = planner.settings.namespace.as_str();
@@ -527,6 +536,7 @@ mod tests {
             restore_from: None,
             location: None,
             location_unknown: false,
+            recorded: None,
             object: None,
             error: Some(zeabur_model::Status::invalid_field(
                 "postgresql.cnpg.io/v1",

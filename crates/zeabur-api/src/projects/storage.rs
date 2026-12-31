@@ -26,19 +26,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use axum::extract::State;
 use serde::Serialize;
 use utoipa::ToSchema;
 use zeabur_core::problem::{Denied, Kind, Problem, Status};
 use zeabur_kube::k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim, Pod};
 use zeabur_kube::k8s_openapi::api::storage::v1::StorageClass;
+use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, ClusterExt, ResourceRef};
 use zeabur_model::node_match::HOSTNAME;
 use zeabur_model::{Listed, ObjectReference};
 use zeabur_modules::{Reading, longhorn};
 
+use crate::cluster::components::local_path_drivers;
 use crate::error::{ApiError, Problems, list_of};
 use crate::extract::{Json, Path};
-use crate::handlers::Person;
+use crate::handlers::{AppState, Person};
 
 /// The annotation marking the cluster's default `StorageClass` [k8s-default-class].
 ///
@@ -68,11 +71,12 @@ pub enum StorageKind {
 }
 
 impl StorageKind {
-    fn of(class: &StorageClass) -> Self {
+    fn of(class: &StorageClass, local: &BTreeSet<&str>) -> Self {
         match class.provisioner.as_str() {
-            LOCAL_PATH | "openebs.io/local" | "kubernetes.io/no-provisioner" => Self::Local,
-            "driver.longhorn.io" if strict_local(class) => Self::Local,
-            "driver.longhorn.io" => Self::Replicated,
+            p if is_local_path(p, local) => Self::Local,
+            "openebs.io/local" | "kubernetes.io/no-provisioner" => Self::Local,
+            longhorn::DRIVER if strict_local(class) => Self::Local,
+            longhorn::DRIVER => Self::Replicated,
             _ => Self::Other,
         }
     }
@@ -98,8 +102,8 @@ fn copies(class: &StorageClass) -> Option<u32> {
 }
 
 /// Whether `provisioner` is known to ignore the size a claim asks for.
-fn ignores_size(provisioner: &str) -> bool {
-    provisioner == LOCAL_PATH
+fn is_local_path(provisioner: &str, local: &BTreeSet<&str>) -> bool {
+    provisioner == LOCAL_PATH || local.contains(provisioner)
 }
 
 /// A `StorageClass`.
@@ -143,6 +147,10 @@ pub struct ClaimStorage {
     /// known to and not every Pod could be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mounted: Option<bool>,
+    /// Since when no Pod uses it, from its `Unused` condition; the real time can be earlier.
+    /// Absent while a Pod mounts it, and in a cluster that does not set the condition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unused_since: Option<Timestamp>,
     /// `spec.storageClassName`; absent when it names none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_class: Option<String>,
@@ -173,6 +181,19 @@ pub struct ClaimStorage {
     pub longhorn: Option<longhorn::Volume>,
 }
 
+impl ClaimStorage {
+    /// Says whether a Pod mounts it. One that does overrules the `Unused` condition, which stays
+    /// as it was in a cluster that no longer updates it [k8s-unused].
+    ///
+    /// [k8s-unused]: https://github.com/kubernetes/enhancements/tree/master/keps/sig-storage/5541-pvc-last-used-time-status-field
+    pub(crate) fn set_mounted(&mut self, mounted: Option<bool>) {
+        self.mounted = mounted;
+        if mounted == Some(true) {
+            self.unused_since = None;
+        }
+    }
+}
+
 /// A project's storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -199,6 +220,7 @@ pub struct ProjectStorage {
     responses((status = 200, body = ProjectStorage),
               Problems<400>))]
 pub(crate) async fn get(
+    State(state): State<AppState>,
     Person(cluster): Person,
     Path(project): Path<String>,
 ) -> Result<Json<ProjectStorage>, ApiError> {
@@ -208,23 +230,31 @@ pub(crate) async fn get(
             format!("{project:?} is not a project's name."),
         )));
     }
-    read(cluster.as_ref(), &project).await.map(Json)
+    read(&state, cluster.as_ref(), &project).await.map(Json)
 }
 
-async fn read(cluster: &dyn Cluster, project: &str) -> Result<ProjectStorage, ApiError> {
-    let classes = match cluster.list::<StorageClass>(None).await {
-        Ok(list) => Listed::Items(default_first(list.iter().map(view).collect())),
-        Err(error) => Listed::Error(refused(error, list_of::<StorageClass>(None))?),
+async fn read(
+    state: &AppState,
+    cluster: &dyn Cluster,
+    project: &str,
+) -> Result<ProjectStorage, ApiError> {
+    let (known, refused_classes) = match cluster.list::<StorageClass>(None).await {
+        Ok(list) => (list, None),
+        Err(error) => (
+            Vec::new(),
+            Some(refused(error, list_of::<StorageClass>(None))?),
+        ),
     };
+    let local = local_path_drivers(state, &known).await;
+    let classes =
+        refused_classes.map_or_else(|| Listed::Items(views(&known, &local)), Listed::Error);
     let mut errors = Vec::new();
     let claims = match cluster.list::<PersistentVolumeClaim>(Some(project)).await {
         Ok(list) => {
-            let known = match &classes {
-                Listed::Items(classes) => classes.as_slice(),
-                Listed::Error(_) => &[],
-            };
-            let mut claims: Vec<ClaimStorage> =
-                list.iter().map(|c| claim(project, c, known)).collect();
+            let mut claims: Vec<ClaimStorage> = list
+                .iter()
+                .map(|c| claim(project, c, &known, &local))
+                .collect();
             claims.sort_by(|a, b| a.claim.cmp(&b.claim));
             errors.extend(place(cluster, &mut claims).await?);
             errors.extend(mounts(cluster, project, &mut claims).await?);
@@ -254,15 +284,19 @@ async fn mounts(
         Ok(pods) => pods,
         Err(error) => return refused(error, list_of::<Pod>(Some(project))).map(Some),
     };
-    let mounted: BTreeSet<&str> = pods
-        .iter()
-        .filter(|pod| !finished(pod))
-        .flat_map(claims_of)
-        .collect();
+    let mounted = mounted(&pods);
     for claim in claims {
-        claim.mounted = Some(mounted.contains(claim.claim.as_str()));
+        claim.set_mounted(Some(mounted.contains(claim.claim.as_str())));
     }
     Ok(None)
+}
+
+/// The names of the claims that a Pod among `pods` that has not finished mounts.
+pub(crate) fn mounted(pods: &[Pod]) -> BTreeSet<&str> {
+    (pods.iter())
+        .filter(|pod| !finished(pod))
+        .flat_map(claims_of)
+        .collect()
 }
 
 /// Whether every container of `pod` has ended for good, which releases its volumes.
@@ -369,8 +403,9 @@ fn refused(error: zeabur_kube::ClusterError, request: Denied) -> Result<Status, 
         .map_err(|e| ApiError::from(e.into_problem(&what)))
 }
 
-/// `classes`, the default first, then by name.
-pub(crate) fn default_first(mut classes: Vec<StorageClassView>) -> Vec<StorageClassView> {
+/// Storage classes, the default first, then by name.
+pub(crate) fn views(raw: &[StorageClass], local: &BTreeSet<&str>) -> Vec<StorageClassView> {
+    let mut classes: Vec<_> = raw.iter().map(|class| view(class, local)).collect();
     classes.sort_by(|a, b| b.default.cmp(&a.default).then_with(|| a.name.cmp(&b.name)));
     classes
 }
@@ -385,14 +420,14 @@ pub(crate) fn is_default(class: &StorageClass) -> bool {
         .is_some_and(|v| v == "true")
 }
 
-pub(crate) fn view(class: &StorageClass) -> StorageClassView {
+fn view(class: &StorageClass, local: &BTreeSet<&str>) -> StorageClassView {
     let name = class.metadata.name.clone().unwrap_or_default();
     StorageClassView {
         origin: ObjectReference::complete("storage.k8s.io/v1", "StorageClass", None, &name),
         name,
-        kind: StorageKind::of(class),
+        kind: StorageKind::of(class, local),
         copies: copies(class),
-        ignores_size: ignores_size(&class.provisioner),
+        ignores_size: is_local_path(&class.provisioner, local),
         provisioner: class.provisioner.clone(),
         default: is_default(class),
         allow_expansion: class.allow_volume_expansion == Some(true),
@@ -403,31 +438,44 @@ pub(crate) fn view(class: &StorageClass) -> StorageClassView {
     }
 }
 
-/// `claim`, before its PersistentVolume and its Pods are read, with the `classes` that could be.
-pub(crate) fn claim(
-    project: &str,
-    claim: &PersistentVolumeClaim,
-    classes: &[StorageClassView],
-) -> ClaimStorage {
-    let name = claim.metadata.name.clone().unwrap_or_default();
-    let spec = claim.spec.as_ref();
-    let storage_class = spec.and_then(|s| s.storage_class_name.clone());
-    let ignores_size = claim
+pub(crate) fn provisioner<'a>(
+    claim: &'a PersistentVolumeClaim,
+    classes: &'a [StorageClass],
+) -> Option<&'a str> {
+    if let Some(driver) = claim
         .metadata
         .annotations
         .as_ref()
         .and_then(|a| a.get(PROVISIONER))
-        .map(|provisioner| ignores_size(provisioner))
-        .or_else(|| {
-            let class = classes
-                .iter()
-                .find(|c| Some(&c.name) == storage_class.as_ref())?;
-            Some(class.ignores_size)
-        });
+    {
+        return Some(driver);
+    }
+    let name = claim.spec.as_ref()?.storage_class_name.as_deref()?;
+    classes
+        .iter()
+        .find(|c| c.metadata.name.as_deref() == Some(name))
+        .map(|c| c.provisioner.as_str())
+}
+
+/// `claim`, before its PersistentVolume and its Pods are read, with the `classes` that could be.
+pub(crate) fn claim(
+    project: &str,
+    claim: &PersistentVolumeClaim,
+    classes: &[StorageClass],
+    local: &BTreeSet<&str>,
+) -> ClaimStorage {
+    let name = claim.metadata.name.clone().unwrap_or_default();
+    let spec = claim.spec.as_ref();
+    let storage_class = spec.and_then(|s| s.storage_class_name.clone());
+    let ignores_size = provisioner(claim, classes).map(|driver| is_local_path(driver, local));
     ClaimStorage {
-        origin: ObjectReference::complete("v1", "PersistentVolumeClaim", Some(project), &name),
+        origin: ObjectReference {
+            uid: claim.metadata.uid.clone(),
+            ..ObjectReference::complete("v1", "PersistentVolumeClaim", Some(project), &name)
+        },
         claim: name,
         mounted: None,
+        unused_since: unused_since(claim),
         owned: !zeabur_graph::OwnerGraph::references(&claim.metadata).is_empty(),
         storage_class,
         capacity: claim
@@ -447,6 +495,20 @@ pub(crate) fn claim(
         node: None,
         longhorn: None,
     }
+}
+
+/// When the `Unused` condition of `claim` became `True`: no Pod that has not finished names it.
+/// Kubernetes sets the condition by default from v1.37 [k8s-unused].
+///
+/// [k8s-unused]: https://github.com/kubernetes/enhancements/tree/master/keps/sig-storage/5541-pvc-last-used-time-status-field
+fn unused_since(claim: &PersistentVolumeClaim) -> Option<Timestamp> {
+    let conditions = claim.status.as_ref()?.conditions.as_ref()?;
+    conditions
+        .iter()
+        .find(|condition| condition.type_ == "Unused" && condition.status == "True")?
+        .last_transition_time
+        .as_ref()
+        .map(|time| time.0)
 }
 
 /// Whether a PersistentVolume is pinned by a required node affinity, and the node, when its only
@@ -486,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_class_kind_follows_its_provisioner() {
-        let kind = |provisioner| StorageKind::of(&class(provisioner, &json!({})));
+        let kind = |provisioner| StorageKind::of(&class(provisioner, &json!({})), &BTreeSet::new());
         assert_eq!(kind("rancher.io/local-path"), StorageKind::Local);
         assert_eq!(kind("driver.longhorn.io"), StorageKind::Replicated);
         assert_eq!(kind("ebs.csi.aws.com"), StorageKind::Other);
@@ -494,7 +556,9 @@ mod tests {
 
     #[test]
     fn a_longhorn_class_with_one_strict_local_replica_is_local() {
-        let longhorn = |parameters| StorageKind::of(&class("driver.longhorn.io", &parameters));
+        let longhorn = |parameters| {
+            StorageKind::of(&class("driver.longhorn.io", &parameters), &BTreeSet::new())
+        };
         assert_eq!(
             longhorn(json!({"numberOfReplicas": "1", "dataLocality": "strict-local"})),
             StorageKind::Local
@@ -511,13 +575,19 @@ mod tests {
 
     #[test]
     fn a_disk_of_one_node_can_have_a_size_that_holds() {
-        let longhorn = view(&class(
-            "driver.longhorn.io",
-            &json!({"numberOfReplicas": "1", "dataLocality": "strict-local"}),
-        ));
+        let longhorn = view(
+            &class(
+                "driver.longhorn.io",
+                &json!({"numberOfReplicas": "1", "dataLocality": "strict-local"}),
+            ),
+            &BTreeSet::new(),
+        );
         assert_eq!(longhorn.kind, StorageKind::Local);
         assert_eq!((longhorn.copies, longhorn.ignores_size), (Some(1), false));
-        let local_path = view(&class("rancher.io/local-path", &json!({})));
+        let local_path = view(
+            &class("rancher.io/local-path", &json!({})),
+            &BTreeSet::new(),
+        );
         assert_eq!(local_path.kind, StorageKind::Local);
         assert_eq!((local_path.copies, local_path.ignores_size), (None, true));
     }

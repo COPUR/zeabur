@@ -16,14 +16,17 @@
 use std::collections::BTreeMap;
 
 use axum::extract::State;
+use json_patch::PatchOperation;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use utoipa::ToSchema;
 use zeabur_core::problem::{Kind, Problem, Status};
 use zeabur_kube::k8s_openapi::api::core::v1::{Node, PersistentVolume, Pod};
+use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use zeabur_kube::{Cluster, ClusterError, ClusterExt as _, ClusterPod, DynamicObject, ResourceRef};
-use zeabur_model::node_match::HOSTNAME;
+use zeabur_model::node_match::{HOSTNAME, only_host};
 use zeabur_plan::Write;
+use zeabur_plan::json::{add, remove, test};
 
 use crate::error::{ApiError, Problems, get_read, list_of, read_problem};
 use crate::extract::{Json, Path};
@@ -32,7 +35,6 @@ use crate::views::unread;
 use crate::writes::{self, ClusterWrite, WriteTarget};
 
 pub mod drain;
-pub(super) mod places;
 
 /// What a plan changes on a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -158,36 +160,18 @@ fn is_cordoned(node: &Node) -> bool {
 }
 
 /// The node's hostname, as volumes' node affinity names it.
-fn hostname(node: &Node) -> String {
-    node.metadata
-        .labels
+pub(super) fn hostname(node: &ObjectMeta) -> String {
+    node.labels
         .as_ref()
         .and_then(|l| l.get(HOSTNAME))
-        .or(node.metadata.name.as_ref())
+        .or(node.name.as_ref())
         .cloned()
         .unwrap_or_default()
 }
 
-/// Whether a PersistentVolume can only be used on the node called `host`: every term of its
-/// required node affinity asks for that hostname and no other.
+/// Whether a PersistentVolume can only be used on the node called `host`.
 fn kept_on(volume: &PersistentVolume, host: &str) -> bool {
-    let terms = volume
-        .spec
-        .as_ref()
-        .and_then(|s| s.node_affinity.as_ref())
-        .and_then(|a| a.required.as_ref())
-        .map(|r| r.node_selector_terms.as_slice())
-        .filter(|t| !t.is_empty());
-    let Some(terms) = terms else {
-        return false;
-    };
-    terms.iter().all(|term| {
-        term.match_expressions.iter().flatten().any(|e| {
-            e.key == HOSTNAME
-                && e.operator == "In"
-                && matches!(e.values.as_deref(), Some([only]) if only == host)
-        })
-    })
+    only_host(volume) == Some(host)
 }
 
 fn is_control_plane(node: &Node) -> bool {
@@ -234,27 +218,21 @@ fn leave_commands(node: &Node) -> Vec<LeaveCommand> {
 
 /// Why the machine called `name` being off may hurt, from the cluster's nodes.
 fn off_warnings(name: &str, nodes: &[Node]) -> Vec<MaintenanceWarning> {
-    let mut warnings = removal_warnings(name, nodes);
-    warnings.retain(|w| {
-        matches!(
-            w,
-            MaintenanceWarning::OnlyNode | MaintenanceWarning::LastControlPlane
-        )
-    });
-    if warnings.is_empty() && stops_etcd(name, nodes) {
-        warnings.push(MaintenanceWarning::NoMajority);
-    }
-    warnings
+    node_warnings(name, nodes, NodeAction::Cordon)
 }
 
-/// Whether etcd loses its majority when the machine called `name` is off. etcd needs more than
+fn removal_warnings(name: &str, nodes: &[Node]) -> Vec<MaintenanceWarning> {
+    node_warnings(name, nodes, NodeAction::Remove)
+}
+
+/// Whether etcd loses its majority when the machine is off or removed. etcd needs more than
 /// half of its members [etcd-quorum].
 ///
 /// K3s and RKE2 label the nodes that run etcd. Without the label, K3s keeps its data in another
 /// database, and another distribution runs etcd on its control-plane nodes.
 ///
 /// [etcd-quorum]: https://etcd.io/docs/v3.6/faq/#what-is-failure-tolerance
-fn stops_etcd(name: &str, nodes: &[Node]) -> bool {
+fn stops_etcd(name: &str, nodes: &[Node], action: NodeAction) -> bool {
     let with_role = |role: &str| -> Vec<&Node> {
         nodes
             .iter()
@@ -278,10 +256,11 @@ fn stops_etcd(name: &str, nodes: &[Node]) -> bool {
         return false;
     }
     let left = members.iter().filter(|n| !is_it(n) && is_ready(n)).count();
-    left < members.len() / 2 + 1
+    let size = members.len() - usize::from(action == NodeAction::Remove);
+    left <= size / 2
 }
 
-fn is_ready(node: &Node) -> bool {
+pub(crate) fn is_ready(node: &Node) -> bool {
     node.status
         .iter()
         .flat_map(|s| s.conditions.iter().flatten())
@@ -289,26 +268,27 @@ fn is_ready(node: &Node) -> bool {
 }
 
 /// Why the cluster may miss the node called `name`, from the cluster's nodes.
-fn removal_warnings(name: &str, nodes: &[Node]) -> Vec<MaintenanceWarning> {
+fn node_warnings(name: &str, nodes: &[Node], action: NodeAction) -> Vec<MaintenanceWarning> {
     let others: Vec<&Node> = nodes
         .iter()
         .filter(|n| n.metadata.name.as_deref() != Some(name))
         .collect();
-    let mut warnings = Vec::new();
     if others.is_empty() {
-        warnings.push(MaintenanceWarning::OnlyNode);
-    } else if nodes
-        .iter()
-        .any(|n| n.metadata.name.as_deref() == Some(name) && is_control_plane(n))
-    {
-        let left = others.iter().filter(|n| is_control_plane(n)).count() as u64;
-        if left == 0 {
-            warnings.push(MaintenanceWarning::LastControlPlane);
-        } else if left < 3 {
-            warnings.push(MaintenanceWarning::FewControlPlanes { left });
-        }
+        return vec![MaintenanceWarning::OnlyNode];
     }
-    warnings
+    let control_plane = nodes
+        .iter()
+        .any(|n| n.metadata.name.as_deref() == Some(name) && is_control_plane(n));
+    let left = others.iter().filter(|n| is_control_plane(n)).count() as u64;
+    if control_plane && left == 0 {
+        vec![MaintenanceWarning::LastControlPlane]
+    } else if stops_etcd(name, nodes, action) {
+        vec![MaintenanceWarning::NoMajority]
+    } else if control_plane && action == NodeAction::Remove && left < 3 {
+        vec![MaintenanceWarning::FewControlPlanes { left }]
+    } else {
+        Vec::new()
+    }
 }
 
 /// What `warnings` says of the cluster's nodes, or that they were not read.
@@ -350,7 +330,7 @@ async fn read_left(
     }
     match volumes {
         Ok(mut volumes) => {
-            let host = hostname(node);
+            let host = hostname(&node.metadata);
             volumes.retain(|_, volume| kept_on(volume, &host));
             let disks: Vec<String> = volumes.into_keys().collect();
             warnings
@@ -400,7 +380,7 @@ async fn read_node(cluster: &dyn Cluster, name: &str) -> Result<Node, ApiError> 
     clippy::disallowed_types,
     reason = "the node as kube-apiserver answered it"
 )]
-pub(super) fn typed(node: DynamicObject) -> Result<Node, ApiError> {
+fn typed(node: DynamicObject) -> Result<Node, ApiError> {
     node.try_parse::<Node>()
         .map_err(|e| ApiError::from(ClusterError::Decode(e.to_string()).into_problem("a node")))
 }
@@ -438,22 +418,19 @@ pub(crate) async fn plan(
         NodeAction::Uncordon => (Vec::new(), Vec::new()),
     };
     let target = node_target(&name);
-    let writes = match request.action {
-        NodeAction::Remove => vec![ClusterWrite::delete(
-            target,
-            node.metadata.uid.clone(),
-            None,
-        )],
+    let mut writes = match request.action {
+        NodeAction::Remove => vec![ClusterWrite::delete(target, node.metadata.uid.clone())],
         NodeAction::Cordon | NodeAction::Uncordon => {
             unschedulable_patch(&node, request.action == NodeAction::Cordon)
                 .map(|operations| {
                     let write = Write::patch(node.metadata.uid.as_deref(), operations);
-                    ClusterWrite::new(target, write, None, None)
+                    ClusterWrite::new(target, write)
                 })
                 .into_iter()
                 .collect()
         }
     };
+    writes::review(cluster.as_ref(), &mut writes).await?;
     Ok(Json(MaintenancePlan {
         writes,
         cordoned: is_cordoned(&node),
@@ -471,24 +448,17 @@ pub(super) fn node_target(name: &str) -> WriteTarget {
 
 /// The JSON Patch that sets the node's `spec.unschedulable` to `cordon`, refused when the node
 /// was replaced; `None` when it already is.
-#[expect(
-    clippy::disallowed_types,
-    reason = "write bodies and JSON Patch operations are raw JSON"
-)]
-fn unschedulable_patch(node: &Node, cordon: bool) -> Option<Vec<Value>> {
+fn unschedulable_patch(node: &Node, cordon: bool) -> Option<Vec<PatchOperation>> {
     if is_cordoned(node) == cordon {
         return None;
     }
     let uid = node.metadata.uid.clone().unwrap_or_default();
     let change = if cordon {
-        json!({"op": "add", "path": "/spec/unschedulable", "value": true})
+        add("/spec/unschedulable", json!(true))
     } else {
-        json!({"op": "remove", "path": "/spec/unschedulable"})
+        remove("/spec/unschedulable")
     };
-    Some(vec![
-        json!({"op": "test", "path": "/metadata/uid", "value": uid}),
-        change,
-    ])
+    Some(vec![test("/metadata/uid", json!(uid)), change])
 }
 
 /// Whether a plan for `action` on the node `name` makes `write`.
@@ -564,7 +534,7 @@ pub(crate) fn movable(pod: &ClusterPod) -> bool {
 /// The cluster's PersistentVolumes by the claim bound to them (`namespace/name`, from
 /// `spec.claimRef`), in one list. A volume keeps its `claimRef` after its claim is deleted; those
 /// are left out.
-async fn bound_volumes(
+pub(super) async fn bound_volumes(
     cluster: &dyn Cluster,
 ) -> Result<BTreeMap<String, PersistentVolume>, ClusterError> {
     Ok(cluster
@@ -689,6 +659,16 @@ mod tests {
     }
 
     #[test]
+    fn removal_needs_a_majority_of_the_members_that_stay() {
+        let mut down = server("c");
+        down.status.get_or_insert_default().conditions = None;
+        let nodes = [server("a"), server("b"), down];
+        assert!(removal_warnings("a", &nodes).contains(&MaintenanceWarning::NoMajority));
+        assert!(!removal_warnings("c", &nodes).contains(&MaintenanceWarning::NoMajority));
+        assert!(!removal_warnings("a", &nodes[..2]).contains(&MaintenanceWarning::NoMajority));
+    }
+
+    #[test]
     fn k3s_without_the_etcd_role_has_its_data_elsewhere() {
         let k3s = |etcd: bool, name: &str| {
             let mut n = server(name);
@@ -765,8 +745,8 @@ mod tests {
         assert_eq!(
             patch,
             [
-                json!({"op": "test", "path": "/metadata/uid", "value": "uid-vps-3"}),
-                json!({"op": "add", "path": "/spec/unschedulable", "value": true}),
+                test("/metadata/uid", json!("uid-vps-3")),
+                add("/spec/unschedulable", json!(true)),
             ]
         );
         assert_eq!(unschedulable_patch(&n, false), None);
@@ -774,7 +754,7 @@ mod tests {
         assert_eq!(unschedulable_patch(&n, true), None);
         assert_eq!(
             unschedulable_patch(&n, false).unwrap()[1],
-            json!({"op": "remove", "path": "/spec/unschedulable"})
+            remove("/spec/unschedulable")
         );
     }
 }

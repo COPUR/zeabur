@@ -19,6 +19,7 @@ export function FormField({
   hideLabel,
   disabled,
   className,
+  aside,
   children,
 }: {
   label: ReactNode
@@ -27,12 +28,22 @@ export function FormField({
   hideLabel?: boolean
   disabled?: boolean
   className?: string
+  /** Across from the label, such as a link. */
+  aside?: ReactNode
   children: ReactNode
 }) {
   const message = firstMessage(errors)
+  const name = <FieldLabel className={hideLabel ? "sr-only" : undefined}>{label}</FieldLabel>
   return (
     <Field invalid={message !== undefined} disabled={disabled} className={className}>
-      <FieldLabel className={hideLabel ? "sr-only" : undefined}>{label}</FieldLabel>
+      {aside ? (
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+          {name}
+          {aside}
+        </div>
+      ) : (
+        name
+      )}
       {children}
       {hint ? <FieldDescription>{hint}</FieldDescription> : null}
       <FieldError match={message !== undefined}>{message}</FieldError>
@@ -75,19 +86,19 @@ export function NumberInput({
   onValue,
   ...props
 }: Omit<ComponentProps<typeof Input>, "value" | "onChange" | "type" | "inputMode"> & {
-  value: number
-  onValue: (value: number) => void
+  value: number | undefined
+  onValue: (value: number, text: string) => void
 }) {
-  const [typed, setTyped] = useState(String(value))
+  const [typed, setTyped] = useState(String(value ?? ""))
   return (
     <Input
       {...props}
       type="text"
       inputMode="numeric"
-      value={Object.is(numberOfText(typed), value) ? typed : String(value)}
+      value={Object.is(numberOfText(typed), value) ? typed : String(value ?? "")}
       onChange={(event) => {
         setTyped(event.target.value)
-        onValue(numberOfText(event.target.value))
+        onValue(numberOfText(event.target.value), event.target.value)
       }}
     />
   )

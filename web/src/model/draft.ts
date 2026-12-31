@@ -1,7 +1,7 @@
 // Edits gathered on a service's Networking, Variables and Settings tabs before one plan: which
 // part each belongs to, and how a later edit of the same thing replaces an earlier one.
 import type { Schemas } from "@/api/client"
-import type { DraftPart } from "@/routes/search"
+import type { DraftPart } from "@/lib/page-places"
 
 type Change = Schemas.Change
 
@@ -26,6 +26,7 @@ const PARTS: Partial<Record<Change["op"], DraftPart>> = {
   scale: "compute",
   resources: "compute",
   probe: "health-checks",
+  startCommand: "security",
   editTask: "schedule",
   setServiceDisplayName: "display-name",
   autoUpdate: "updates",
@@ -71,10 +72,11 @@ const mountKey = (change: { workload: Schemas.WorkloadRef; mountPath: string }) 
 /** Two changes with one key edit the same thing: the later one stands. */
 const keys: Keys = {
   env: (c) => `env:${workloadKey(c.workload)}:${c.container ?? ""}`,
-  data: (c) => `data:${c.kind}/${c.name}`,
+  data: (c) => `data:${c.kind}/${c.name}/${c.resourceVersion ?? ""}`,
   scale: (c) => `scale:${workloadKey(c.workload)}`,
   resources: (c) => `resources:${workloadKey(c.workload)}:${c.container ?? ""}`,
   probe: (c) => `probe:${workloadKey(c.workload)}:${c.container ?? ""}:${c.probe}`,
+  startCommand: (c) => `startCommand:${workloadKey(c.workload)}:${c.container ?? ""}`,
   addDomain: (c) => `domain:${c.hostname}`,
   removeDomain: (c) => domainKey(c.route, c.hostname),
   renameDomain: (c) => domainKey(c.route, c.from),

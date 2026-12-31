@@ -3,7 +3,13 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands"
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language"
 import { EditorState } from "@codemirror/state"
-import { EditorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view"
+import {
+  EditorView,
+  highlightActiveLine,
+  highlightSpecialChars,
+  keymap,
+  lineNumbers,
+} from "@codemirror/view"
 import { tags } from "@lezer/highlight"
 import { useEffect, useRef, useState } from "react"
 
@@ -88,12 +94,14 @@ export function Code({
         extensions: [
           lineNumbers(),
           highlightActiveLine(),
+          highlightSpecialChars(),
           history(),
           language,
           syntaxHighlighting(colours),
           theme,
           // Other line ends stay in the text, so that a save does not change them.
           EditorState.lineSeparator.of("\n"),
+          EditorView.clipboardInputFilter.of((pasted) => pasted.replace(/\r\n?/g, "\n")),
           EditorState.readOnly.of(readOnly),
           EditorView.contentAttributes.of({ "aria-label": label }),
           keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),

@@ -33,7 +33,7 @@ Zeabur 开源版自身不保存状态。每个项目、服务和构建都是 Kub
 
    如果 `kubectl auth whoami` 输出了一个要打开的网址，说明 kubelogin 正在用设备码登录。Agent 要把网址原样交给用户，等用户批准后，命令才会结束。遇到 `401 Unauthorized` 时，再运行一次 `kubectl auth whoami` 重新登录。
 
-3. 如果任务所需的权限显示为 `no`，先停下来，说明哪个资源上的哪项操作缺少权限。**查看者**只能读取。修改项目需要该项目的**开发者**角色，管理员可以在[成员页面](../cluster/members.mdx)点击**更改权限**来授予。不要另找权限更高的 kubeconfig 或凭证。
+3. 如果任务所需的权限显示为 `no`，先停下来，说明哪个资源上的哪项操作缺少权限。**查看者**只能读取。修改项目需要该项目的**开发者**角色，管理员可以在[成员页面](../cluster/members.mdx)点击**编辑**来授予。不要另找权限更高的 kubeconfig 或凭证。
 
 zeaburctl 必须和集群上的 Zeabur 开源版使用同一版本。运行以下命令对照版本：
 
@@ -50,9 +50,9 @@ kubectl get configmap zeabur-info --namespace kube-public --context prod -o json
 |---|---|
 | 项目 | 带有 `zeabur.com/project=true` 标签的 Namespace |
 | 服务 | Deployment 或 StatefulSet，以及为它创建的所有对象，都带有 `zeabur.com/service=<service>` 标签 |
-| 域名 | 项目中的 `HTTPRoute`。集群没有 Gateway 时使用 `Ingress` |
+| 域名 | 项目中的 `Ingress`，选择了 Gateway 时是 `HTTPRoute` |
 | 服务的构建配置 | 与服务同名的 `Build`（`builds.builder.zeabur.com`） |
-| 一次构建 | 一个 `BuildRun`（`buildruns.builder.zeabur.com`）。`Build` 的 `.status.lastBuildRunRef` 记录最新的名称 |
+| 一次构建 | 一个 `BuildRun`（`buildruns.builder.zeabur.com`）。`Build` 的 `.status.lastRun.name` 记录最新的名称 |
 
 ```sh
 kubectl get namespaces --selector zeabur.com/project=true --context prod
@@ -64,11 +64,11 @@ kubectl get all --selector zeabur.com/service=site --namespace shop --context pr
 
 ## 等待构建完成
 
-跟踪 Git 分支的 `Build` 大约每分钟检查一次分支。推送后，先等本次提交对应的构建开始，再等它结束。用 `git rev-parse HEAD` 查看提交号：
+跟踪 Git 分支的 `Build` 大约每分钟检查一次分支；由 GitHub App 通知新提交时，每 10 分钟检查一次。推送后，先等本次提交对应的构建开始，再等它结束。用 `git rev-parse HEAD` 查看提交号：
 
 ```sh
-kubectl wait build/site --for=jsonpath='{.status.lastRunRevision}'=1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b --namespace shop --context prod --timeout=5m
-kubectl get build site --namespace shop --context prod -o jsonpath='{.status.lastBuildRunRef}'
+kubectl wait build/site --for=jsonpath='{.status.lastRun.revision}'=1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b --namespace shop --context prod --timeout=5m
+kubectl get build site --namespace shop --context prod -o jsonpath='{.status.lastRun.name}'
 kubectl wait buildrun/site-x7k2p --for=jsonpath='{.status.completionTime}' --namespace shop --context prod --timeout=30m
 kubectl get buildrun site-x7k2p --namespace shop --context prod -o jsonpath='{.status.phase} {.status.reason}'
 ```

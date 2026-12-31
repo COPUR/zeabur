@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
-import { useRef, useState, type ReactNode } from "react"
+import { Fragment, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import ArrowsClockwiseIcon from "~icons/ph/arrows-clockwise"
 import CaretLeftIcon from "~icons/ph/caret-left"
@@ -15,28 +15,27 @@ import {
   actionOf,
   claimDataSaid,
   describe,
-  sayLeft,
-  undoTitle,
+  type CommandChange,
   type Description,
+  type StartOf,
 } from "@/components/plan/describe"
 import { bounded, type MountsOf } from "@/components/plan/groups"
 import { ChangedFields } from "@/components/plan/changed-fields"
 import { PlanGroups } from "@/components/plan/groups-view"
 import { KubeWarnings, warnedObject } from "@/components/plan/kube-warnings"
-import { carryOut } from "@/components/plan/outcome"
+import { useApplyReviewed } from "@/components/plan/apply-reviewed"
 import type { PlanAsk } from "@/components/plan/planner"
 import type { Open } from "@/components/plan/shell"
 import { DescribeYaml } from "@/components/describe-yaml"
 import { plannedObjects } from "@/components/plan/planned-objects"
-import { DataLosses, PlanPreview } from "@/components/plan/preview"
+import { DataLosses, losesData, PlanPreview } from "@/components/plan/preview"
 import { OwnedChoice, useOwnedPlan } from "@/components/plan/owned-choice"
 import { deletesService } from "@/model/owned-choice"
 import { ProjectDeletion } from "@/components/plan/project-deletion"
 import { changedSince, type Reviewed } from "@/components/plan/replan"
-import { RefusedAgain, UncertainNow } from "@/components/plan/stopped"
+import { Problem } from "@/components/problem"
 import { StatusDot } from "@/components/status"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
-import { Card } from "@zeabur-oss/design-system/components/card"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Checkbox } from "@zeabur-oss/design-system/components/checkbox"
 import {
@@ -53,23 +52,25 @@ import {
 } from "@zeabur-oss/design-system/components/dialog"
 import { Input } from "@zeabur-oss/design-system/components/input"
 import { Label } from "@zeabur-oss/design-system/components/label"
-import { useI18n, useT, writeSentence, type Translate } from "@/i18n"
+import { DiffBlock } from "@/components/yaml"
+import { useT, writeSentence, type Translate } from "@/i18n"
 import { kindName } from "@/i18n/kind-name"
 import { cn } from "@/lib/utils"
 import { toolNotes, type Skipped, type ToolNote } from "@/model/managed"
+import { startDiff } from "@/model/start-command"
 import { generatedSecrets } from "@/model/app-templates"
-import { destinationOf } from "@/model/destination"
-import { leftOf } from "@/model/effects"
 import { aroundName, awaitsName, typedName } from "@/model/typed-name"
 import { portName } from "@/model/public-ports"
 import { projectDeletionOf } from "@/model/project-deletion"
-import { undoOf, type PodsOf } from "@/model/undo"
+import { scratchRows } from "@/model/replace-effects"
+import type { PodsOf } from "@/model/undo"
 import type { Health } from "@/model/service"
-import { GroupRow } from "@/components/group"
+import { SummaryRows } from "@/components/plan/summary-rows"
 
 /** A sentence, and the full names behind its "and N more". */
 interface Said {
   text: string
+  hint?: string
   names?: string[]
   /** A plan line's dot; warn when left out. */
   health?: Health
@@ -89,18 +90,24 @@ interface PlanProps {
 function sayPlan(
   t: Translate,
   ask: PlanAsk,
-  plan: Schemas.Plan,
-  podsOf: PodsOf,
-  mountsOf: MountsOf,
+  plan: Schemas.PlanResponse,
+  { podsOf, mountsOf, startOf }: ReturnType<typeof useServicesNow>,
 ) {
-  const description = describe(t, ask, plan, podsOf, mountsOf)
+  const description = describe(t, ask, plan, podsOf, mountsOf, startOf)
   const deletion = projectDeletionOf(plan.warnings)
   const intro = ask.summary?.rows
-    ? ask.summary.lines.join(t("common.gap"))
+    ? (ask.summary.intro?.(plan) ?? ask.summary.lines.join(t("common.gap")))
     : deletion && t("deletion.intro")
-  if (!intro) return { description }
+  if (intro === undefined) return { description }
   const { action } = ask.summary ?? description
-  const brief: Description = { lines: [], more: {}, action, said: [], listsRemovals: false }
+  const brief: Description = {
+    lines: [],
+    more: {},
+    commands: {},
+    action,
+    said: [],
+    listsRemovals: false,
+  }
   return { intro, deletion, description: brief }
 }
 
@@ -137,16 +144,10 @@ const warnedClaims = ({ warnings }: Schemas.PlanResponse) =>
 
 /** The rows of the ask's own summary. */
 function AskedRows({ ask, plan }: { ask: PlanAsk; plan: Schemas.PlanResponse }) {
+  const t = useT()
   const asked = ask.summary?.rows ?? []
   const rows = typeof asked === "function" ? (plan.preview ? asked(plan.preview) : []) : asked
-  if (rows.length === 0) return null
-  return (
-    <Card variant="list">
-      {rows.map(({ title, hint }) => (
-        <GroupRow key={title} title={title} sub={hint} />
-      ))}
-    </Card>
-  )
+  return <SummaryRows rows={[...rows, ...scratchRows(t, plan.preview?.dataLoss ?? [])]} />
 }
 
 function PlanSays({
@@ -176,110 +177,68 @@ function PlanSays({
         alerted={!grouped && !description.risk && plan.risk.level === "high"}
       />
     )
-  const losses = <DataLosses preview={plan.preview} warnedClaims={warnedClaims(plan)} />
-  const first = losesData(plan)
   return (
     <div className="flex flex-col gap-4 empty:hidden">
-      {first ? losses : null}
+      <DataLosses preview={plan.preview} warnedClaims={warnedClaims(plan)} scratch={false} />
       <AskedRows ask={ask} plan={plan} />
-      {first ? null : losses}
       <Warnings project={project} plan={plan} skipped={ask.skipped} />
     </div>
   )
 }
 
-/** `left` is unknown until the plan is read. */
-const leftTitle = (t: Translate, left = 0) =>
-  left > 0 ? t("effects.leftTitle", left) : t("effects.review")
-
-/** The plan of an ask. After an apply that stopped, the ask says only what is left, and is
- * `finished` when nothing is. */
-function useAskedPlan(project: string, given: PlanAsk) {
-  const t = useT()
-  const owned = useOwnedPlan(project, given)
-  const { ask, plan } = owned
-  const left = ask.resume && plan.data ? leftOf(plan.data) : undefined
-  return {
-    ...owned,
-    ask: left ? { ...ask, summary: sayLeft(t, left) } : ask,
-    title: ask.resume ? leftTitle(t, left?.length) : ask.title,
-    finished: left?.length === 0,
-  }
-}
-
-/** The changes that undo what an apply of `ask` wrote. There are none for the rest of an apply
- * that stopped: what it wrote before would stay. */
-function undoAsk(
-  t: Translate,
-  ask: PlanAsk,
-  plan: Schemas.PlanResponse,
-  applied: Schemas.Applied[],
-) {
-  const changes = ask.resume ? undefined : undoOf(ask.changes, plan, applied)
-  return changes ? { changes, title: undoTitle(t, changes, ask.changes) } : undefined
-}
-
-/** The plan of an ask: what it says, and its buttons. */
-function usePlan({ open, onClose, onConfirmed, reopen, onRefused }: PlanProps, bare = false) {
-  const { project, ask: given, reviewed, uncertain, onApplied, hooks } = open
-  const t = useT()
-  const { locale } = useI18n()
-  const navigate = useNavigate()
-  const { ask, plan, title, finished, offered, choose } = useAskedPlan(project, given)
-  const document = useQuery({
-    ...projectQuery(project),
-    enabled: false,
-  })
+/** What the review reads of the project's services as the page has them, before the change. */
+function useServicesNow(project: string) {
+  const services = useQuery({ ...projectQuery(project), enabled: false }).data?.services
   const serviceOf = (workload: Schemas.WorkloadRef) =>
-    document.data?.services.find((s) => s.kind === workload.kind && s.name === workload.name)
+    services?.find((s) => s.kind === workload.kind && s.name === workload.name)
   const podsOf: PodsOf = (workload) => serviceOf(workload)?.replicas ?? undefined
   const mountsOf: MountsOf = (workload) =>
     (serviceOf(workload)?.containers ?? []).flatMap((c) =>
       c.mounts.filter((m) => m.category === "persistent").map((m) => m.mountPath),
     )
+  const startOf: StartOf = (workload, container) =>
+    serviceOf(workload)?.containers.find((c) => !c.init && (!container || c.name === container))
+      ?.startCommand ?? undefined
+  return { podsOf, mountsOf, startOf }
+}
+
+function useConfirm(
+  { open, onClose, onConfirmed, reopen }: PlanProps,
+  { ask, plan }: ReturnType<typeof useOwnedPlan>,
+) {
+  const apply = useApplyReviewed(open.project, reopen, open)
+  return () => {
+    const reviewed = plan.data
+    if (!reviewed) return
+    apply(ask, reviewed)
+    ;(onConfirmed ?? onClose)()
+  }
+}
+
+/** The plan of an ask: what it says, and its buttons. */
+function usePlan(props: PlanProps, bare = false) {
+  const { open, onClose, onRefused } = props
+  const { project, reviewed } = open
+  const t = useT()
+  const asked = useOwnedPlan(open)
+  const { ask, plan } = asked
+  const confirm = useConfirm(props, asked)
+  const now = useServicesNow(project)
   const level = plan.data?.risk.level
-  const { intro, deletion, description } = plan.data
-    ? sayPlan(t, ask, plan.data, podsOf, mountsOf)
-    : {}
+  const { intro, deletion, description } = plan.data ? sayPlan(t, ask, plan.data, now) : {}
   const grouped = !!description?.facts
   const light = level === "low" && !grouped
   const confirmation = useConfirmation(project, ask, plan.data)
 
-  const confirm = () => {
-    const reviewed = plan.data
-    if (!reviewed) return
-    if (finished) {
-      onApplied?.()
-      onClose()
-      return
-    }
-    void carryOut({
-      project,
-      plan: reviewed,
-      ask,
-      t,
-      locale,
-      view: ask.view ?? destinationOf(project, ask.changes, reviewed, ask.service),
-      undo: (applied) => undoAsk(t, ask, reviewed, applied),
-      navigate: (href) => void navigate({ href }),
-      reopen,
-      onApplied,
-      hooks,
-    })
-    hooks?.onConfirmed?.()
-    ;(onConfirmed ?? onClose)()
-  }
-  const refusedAt = plan.isError ? toProblem(plan.error).at : undefined
-  const where = refusedAt && hooks?.where ? hooks.where(refusedAt) : undefined
   const cancel = () => {
     if (plan.isError) onRefused?.(toProblem(plan.error))
     onClose()
   }
-  const ready = !plan.isPending && !plan.isFetching && plan.data && description
+  const ready = plan.isSuccess && !plan.isFetching && description
 
   const conclusion = ready ? (
     <Conclusion
-      replanned={sinceReviewed(ask, plan.data, reviewed, uncertain)}
+      replanned={sinceReviewed(plan.data, reviewed)}
       description={description}
       high={level === "high"}
       grouped={grouped}
@@ -288,22 +247,56 @@ function usePlan({ open, onClose, onConfirmed, reopen, onRefused }: PlanProps, b
   ) : null
   const content = (
     <>
-      {plan.isPending || plan.isFetching ? (
-        <LoadingRows label={t("plan.planning")} rows={light ? 1 : 3} />
-      ) : plan.isError ? (
-        <RefusedPlan where={where} onShow={cancel}>
-          <RefusedAgain uncertain={uncertain} error={plan.error} ask={ask} reopen={reopen} />
-        </RefusedPlan>
-      ) : description ? (
-        <PlanSays
-          project={project}
-          ask={ask}
-          plan={plan.data}
-          description={description}
-          brief={!!intro}
-          grouped={grouped}
-        />
-      ) : null}
+      <ReviewBody
+        asked={asked}
+        props={props}
+        cancel={cancel}
+        light={light}
+        description={description}
+        brief={intro !== undefined}
+      />
+      <PlanOptions asked={asked} props={props} deletion={deletion} />
+      {plan.data ? confirmation.field(plan.data) : null}
+    </>
+  )
+  const action = (
+    <ApplyButton
+      plan={plan}
+      high={confirmation.high}
+      unconfirmed={confirmation.missing}
+      label={description?.action ?? actionOf(t, ask)}
+      onClick={confirm}
+    />
+  )
+  return {
+    compact: light || intro !== undefined,
+    title: ask.title,
+    intro,
+    cancel,
+    conclusion,
+    content,
+    action,
+  }
+}
+
+function PlanOptions({
+  asked,
+  props,
+  deletion,
+}: {
+  asked: ReturnType<typeof useOwnedPlan>
+  props: PlanProps
+  deletion: ReturnType<typeof projectDeletionOf>
+}) {
+  const { ask, plan, offered, choose } = asked
+  const {
+    open: { project },
+    reopen,
+    onClose,
+  } = props
+  const navigate = useNavigate()
+  return (
+    <>
       <OwnedChoice
         service={deletesService(ask.changes)}
         offered={offered}
@@ -328,24 +321,53 @@ function usePlan({ open, onClose, onConfirmed, reopen, onRefused }: PlanProps, b
           ) : null}
         </>
       ) : null}
-      {plan.data ? confirmation.field(plan.data) : null}
     </>
   )
-  const action = (
-    <ApplyButton
-      plan={plan}
-      high={confirmation.high}
-      unconfirmed={confirmation.missing}
-      label={description?.action ?? actionOf(t, ask)}
-      onClick={confirm}
-    />
-  )
-  return { compact: light || !!intro, title, intro, cancel, conclusion, content, action }
 }
 
-/** Whether the plan loses data that is more than scratch space. */
-const losesData = ({ preview }: Schemas.PlanResponse) =>
-  preview?.dataLoss.some((loss) => loss.kind !== "emptyDir") ?? false
+function ReviewBody({
+  asked,
+  props,
+  cancel,
+  light,
+  description,
+  brief,
+}: {
+  asked: ReturnType<typeof useOwnedPlan>
+  props: PlanProps
+  cancel: () => void
+  light: boolean
+  description?: Description
+  brief: boolean
+}) {
+  const t = useT()
+  const { ask, plan } = asked
+  const {
+    open: { project },
+  } = props
+  if (plan.isPending || plan.isFetching)
+    return <LoadingRows label={t("plan.planning")} rows={light ? 1 : 3} />
+  if (plan.isError) {
+    const at = toProblem(plan.error).at
+    const where = at ? props.open.hooks?.where?.(at) : undefined
+    return (
+      <RefusedPlan where={where} onShow={cancel}>
+        <Problem error={plan.error} />
+      </RefusedPlan>
+    )
+  }
+  if (!description) return null
+  return (
+    <PlanSays
+      project={project}
+      ask={ask}
+      plan={plan.data}
+      description={description}
+      brief={brief}
+      grouped={!!description.facts}
+    />
+  )
+}
 
 /** Whether it loses data and the ask, with a summary of its own, has no tick for it. */
 const losesUnsaid = (ask: PlanAsk, plan?: Schemas.PlanResponse) =>
@@ -566,28 +588,22 @@ function Conclusion({
   )
 }
 
-/** What a plan made after an apply that did not finish says about the one reviewed before it. */
-function sinceReviewed(
-  ask: PlanAsk,
-  plan: Reviewed,
-  reviewed?: Reviewed,
-  uncertain?: Schemas.AppliedObject,
-) {
-  if (!reviewed) return null
-  if (uncertain) return <UncertainNow uncertain={uncertain} reviewed={reviewed} plan={plan} />
-  return ask.resume ? null : <Replanned reviewed={reviewed} plan={plan} />
-}
+const sinceReviewed = (plan: Reviewed, reviewed?: Reviewed) =>
+  reviewed ? <Replanned reviewed={reviewed} plan={plan} /> : null
 
 /** The plan made again after an apply was refused because the project moved on: what it writes
  * now that it did not, and what it no longer writes. */
 function Replanned({ reviewed, plan }: { reviewed: Reviewed; plan: Reviewed }) {
   const t = useT()
-  const { added, dropped } = changedSince(t, reviewed, plan)
+  const { added, dropped, replaced } = changedSince(t, reviewed, plan)
   return (
     <Alert variant="info" role="status">
       <ArrowsClockwiseIcon aria-hidden="true" />
       <AlertDescription>
         <p>{t("plan.replanned")}</p>
+        {replaced.length > 0 ? (
+          <Line said={namedText(t, replaced, (list) => t("effects.now.replaced", list))} />
+        ) : null}
         {added.length > 0 ? (
           <Line said={namedText(t, added, (list) => t("plan.replannedAdded", list))} />
         ) : null}
@@ -602,7 +618,13 @@ function Replanned({ reviewed, plan }: { reviewed: Reviewed; plan: Reviewed }) {
 /** A sentence; when it names only some, Show all lists the rest. */
 function Line({ said, className }: { said: Said; className?: string }) {
   const t = useT()
-  if (!said.names) return <p className={className}>{said.text}</p>
+  if (!said.names)
+    return (
+      <p className={className}>
+        {said.text}
+        {said.hint ? <span className="block type-meta text-secondary">{said.hint}</span> : null}
+      </p>
+    )
   return (
     <div className={className}>
       <Collapsible>
@@ -619,6 +641,18 @@ function Line({ said, className }: { said: Said; className?: string }) {
       </Collapsible>
     </div>
   )
+}
+
+/** What a container starts now and after the change. */
+function CommandDiff({ change }: { change?: CommandChange }) {
+  const t = useT()
+  if (!change) return null
+  const lines = startDiff(
+    change.before,
+    change.after,
+    (field, words) => t(`start.${field}`) + t("common.colon") + words,
+  )
+  return lines.length > 0 ? <DiffBlock label={t("start.title")} lines={lines} wrap /> : null
 }
 
 /** The services a data change leaves on old values: restart them in the same plan, or, for one,
@@ -728,6 +762,46 @@ function Warnings({
   )
 }
 
+/** What the plan does, a line for each change. */
+function Sentences({
+  description: { lines, more, commands, consequence },
+  alerted,
+  warnings,
+}: {
+  description: Description
+  alerted: boolean
+  warnings: Schemas.PlanWarning[]
+}) {
+  const t = useT()
+  const [first, ...rest] = lines
+  if (!first) return null
+  return (
+    <>
+      {alerted ? (
+        <Alert variant={alertVariant(warnings)} role="note">
+          <WarningFillIcon aria-hidden="true" />
+          <AlertDescription>
+            {first}
+            {consequence ? t("common.gap") + consequence : null}
+          </AlertDescription>
+        </Alert>
+      ) : (
+        <Line said={{ text: first, names: more[first] }} className="text-sm" />
+      )}
+      <CommandDiff change={commands[first]} />
+      {rest.map((line) => (
+        <Fragment key={line}>
+          <Line
+            said={{ text: line, names: more[line] }}
+            className="text-sm text-muted-foreground"
+          />
+          <CommandDiff change={commands[line]} />
+        </Fragment>
+      ))}
+    </>
+  )
+}
+
 function PlanBody({
   project,
   plan,
@@ -745,29 +819,10 @@ function PlanBody({
   alerted: boolean
 }) {
   const t = useT()
-  const { lines, more } = description
-  const [first, ...rest] = lines
   const grouped = !!description.facts
   const described = (
     <>
-      {alerted && first ? (
-        <Alert variant={alertVariant(plan.warnings)} role="note">
-          <WarningFillIcon aria-hidden="true" />
-          <AlertDescription>
-            {first}
-            {description.consequence ? t("common.gap") + description.consequence : null}
-          </AlertDescription>
-        </Alert>
-      ) : first ? (
-        <Line said={{ text: first, names: more[first] }} className="text-sm" />
-      ) : null}
-      {rest.map((line) => (
-        <Line
-          key={line}
-          said={{ text: line, names: more[line] }}
-          className="text-sm text-muted-foreground"
-        />
-      ))}
+      <Sentences description={description} alerted={alerted} warnings={plan.warnings} />
       {[...notes, ...generatedNote(t, plan)].map((note) => (
         <p key={note} className="text-sm text-muted-foreground">
           {note}
@@ -777,12 +832,12 @@ function PlanBody({
         <p className="text-sm text-muted-foreground">{description.cost}</p>
       ) : null}
       <PlanPreview
-        preview={plan.preview}
+        plan={plan}
         warnedClaims={warnedClaims(plan)}
         said={description.said}
         rollouts={!description.outcomes}
         removals={description.listsRemovals}
-        saidIn={lines}
+        saidIn={description.lines}
       />
       <Warnings project={project} plan={plan} skipped={skipped} />
       {grouped ? <PlanGroups edits={description.edits} outcomes={description.outcomes} /> : null}
@@ -844,7 +899,7 @@ function names(t: Translate, workloads: Schemas.WorkloadRef[]): string {
 }
 
 /** The warnings the plain sentences do not say; a project's deletion has its own section. */
-function warningsSaid(t: Translate, warnings: Schemas.PlanWarning[]): Said[] {
+export function warningsSaid(t: Translate, warnings: Schemas.PlanWarning[]): Said[] {
   return warnings.flatMap((w): Said[] => {
     if (sentenced.has(w.type) || w.type === "deletesProject") return []
     if (w.type === "removesFinalizers")
@@ -869,6 +924,8 @@ function warningsSaid(t: Translate, warnings: Schemas.PlanWarning[]): Said[] {
           (list) => t("warn.recreated", list, w.tool),
         ),
       ]
+    if (w.type === "buildsUnknown")
+      return [{ text: t("warn.buildsUnknown"), hint: t("warn.buildsUnknownHint"), health: "idle" }]
     return [warningText(t, w)]
   })
 }
@@ -878,6 +935,12 @@ type WorkloadsWarning = Extract<
   { type: "restartNeeded" | "reloaderRestarts" | "stillUsed" }
 >
 
+const stillUsedSentence: Partial<Record<string, "warn.claimStillMounted" | "warn.storeUsed">> = {
+  PersistentVolumeClaim: "warn.claimStillMounted",
+  Seaweed: "warn.storeUsed",
+  S3Credentials: "warn.storeUsed",
+}
+
 const workloadCodes = new Set<string>(["restartNeeded", "reloaderRestarts", "stillUsed"])
 
 function workloadsText(t: Translate, warning: WorkloadsWarning): Said {
@@ -886,24 +949,47 @@ function workloadsText(t: Translate, warning: WorkloadsWarning): Said {
   return { text: warningSentence(t, warning), names: cut ? all : undefined }
 }
 
-type UnreadWarning = Extract<
+type PlainWarning = Extract<
   Schemas.PlanWarning,
-  { type: "nodeCapacityUnknown" | "networkPolicyUnknown" }
+  {
+    type:
+      | "nodeCapacityUnknown"
+      | "networkPolicyUnknown"
+      | "gatewaysUnknown"
+      | "builderRoleUnknown"
+      | "buildsPermissionDenied"
+  }
 >
 
-/** Part of the plan was not decided, because what decides it could not be read. */
-const isUnread = (warning: Schemas.PlanWarning): warning is UnreadWarning =>
-  warning.type === "nodeCapacityUnknown" || warning.type === "networkPolicyUnknown"
+/** One sentence without a name in it. */
+const isPlain = (warning: Schemas.PlanWarning): warning is PlainWarning =>
+  warning.type === "nodeCapacityUnknown" ||
+  warning.type === "networkPolicyUnknown" ||
+  warning.type === "builderRoleUnknown" ||
+  warning.type === "buildsPermissionDenied" ||
+  warning.type === "gatewaysUnknown"
+
+function claimsText(
+  t: Translate,
+  warning: Extract<Schemas.PlanWarning, { type: "claimDataMayBeLost" | "claimsUnlisted" }>,
+): Said {
+  if (warning.type === "claimsUnlisted")
+    return namedText(t, warning.claims, (list) =>
+      t("warn.claimsUnlisted", warning.target.name, list),
+    )
+  const said = claimDataSaid(t, warning)
+  return { text: said.text, health: said.kept ? "warn" : "fail" }
+}
 
 function warningText(
   t: Translate,
   warning: Exclude<
     Schemas.PlanWarning,
-    { type: "recreated" | "deletesProject" | "removesFinalizers" }
+    { type: "recreated" | "deletesProject" | "removesFinalizers" | "buildsUnknown" }
   >,
 ): Said {
   if (workloadCodes.has(warning.type)) return workloadsText(t, warning as WorkloadsWarning)
-  if (isUnread(warning)) return { text: t(`warn.${warning.type}`), health: "warn" }
+  if (isPlain(warning)) return { text: t(`warn.${warning.type}`), health: "warn" }
   switch (warning.type) {
     case "deletesDependents":
       return namedText(
@@ -919,10 +1005,9 @@ function warningText(
       )
     case "stays":
       return { text: staysSentence(t, warning), health: "idle" }
-    case "claimDataMayBeLost": {
-      const said = claimDataSaid(t, warning)
-      return { text: said.text, health: said.kept ? "warn" : "fail" }
-    }
+    case "claimDataMayBeLost":
+    case "claimsUnlisted":
+      return claimsText(t, warning)
     case "rightsMissing":
       return namedText(
         t,
@@ -964,6 +1049,7 @@ function staysSentence(
     routesElsewhere: () => t("warn.staysRoute", object),
     controlled: () => t("warn.staysControlled", object, owner),
     managed: () => t("warn.staysManaged", object, warning.tool ?? ""),
+    repositoryOnly: () => [object, t("builds.alsoPushes")].join(t("common.sep")),
     notSelected: () => t("warn.staysNotSelected", object),
     usedByDatabase: () => t("warn.staysDatabase", object, warning.database ?? ""),
     usedByRoute: () => t("warn.staysRouteUses", object, owner),
@@ -980,12 +1066,14 @@ function warningSentence(
         | "deletesDependents"
         | "deletesOwned"
         | "stays"
+        | "buildsUnknown"
         | "rightsMissing"
         | "claimDataMayBeLost"
+        | "claimsUnlisted"
         | "recreated"
         | "deletesProject"
         | "removesFinalizers"
-        | UnreadWarning["type"]
+        | PlainWarning["type"]
     }
   >,
 ): string {
@@ -1019,19 +1107,12 @@ function warningSentence(
         `${kindName(t, warning.owner.kind)} ${warning.owner.name}`,
       )
     case "stillUsed":
-      return warning.target.kind === "PersistentVolumeClaim"
-        ? t(
-            "warn.claimStillMounted",
-            warning.target.name,
-            names(t, warning.workloads),
-            warning.workloads.length,
-          )
-        : t(
-            "warn.stillUsed",
-            warning.target.name,
-            names(t, warning.workloads),
-            warning.workloads.length,
-          )
+      return t(
+        stillUsedSentence[warning.target.kind] ?? "warn.stillUsed",
+        warning.target.name,
+        names(t, warning.workloads),
+        warning.workloads.length,
+      )
     case "networkPolicyRemoved":
       return networkPolicyRemovedSentence(t, warning)
     case "debugContainerStays":
@@ -1086,7 +1167,13 @@ function routeWarning(
   warning: Extract<
     Schemas.PlanWarning,
     {
-      type: "ownCertificate" | "issuerShared" | "routeDeleted" | "domainMoved"
+      type:
+        | "ownCertificate"
+        | "issuerShared"
+        | "routeDeleted"
+        | "domainMoved"
+        | "permanentRedirect"
+        | "passwordOverHttp"
     }
   >,
 ): string {
@@ -1107,6 +1194,10 @@ function routeWarning(
         `${kindName(t, warning.from.kind)} ${warning.from.name}`,
         `${kindName(t, warning.to.kind)} ${warning.to.name}`,
       )
+    case "permanentRedirect":
+      return t("warn.permanentRedirect", warning.hostname)
+    case "passwordOverHttp":
+      return t("warn.passwordOverHttp", t("common.list", warning.hostnames))
     case "routeDeleted":
       return t(
         "warn.routeDeleted",
@@ -1116,6 +1207,17 @@ function routeWarning(
   }
 }
 
+const usersUnreadSentence = (
+  t: Translate,
+  { target, resources, projects = [] }: Extract<Schemas.PlanWarning, { type: "usersUnread" }>,
+) =>
+  [
+    ...(resources.length > 0
+      ? [t("warn.usersUnread", target.name, t("common.list", resources))]
+      : []),
+    ...(projects.length > 0 ? [t("warn.keyElsewhere", t("common.list", projects))] : []),
+  ].join(t("common.gap"))
+
 function accessWarning(
   t: Translate,
   warning: Extract<
@@ -1123,6 +1225,7 @@ function accessWarning(
     {
       type:
         | "taskImageCopied"
+        | "commandUnproven"
         | "permanentRedirect"
         | "passwordOverHttp"
         | "publicPort"
@@ -1133,18 +1236,19 @@ function accessWarning(
         | "routeDeleted"
         | "domainMoved"
         | "madeUnlisted"
+        | "usersUnread"
     }
   >,
 ): string {
   switch (warning.type) {
     case "madeUnlisted":
-      return t("warn.madeUnlisted")
+      return t("warn.madeUnlisted", warning.resources.join(","), warning.label)
+    case "usersUnread":
+      return usersUnreadSentence(t, warning)
+    case "commandUnproven":
+      return t(`warn.commandUnproven.${warning.reason}`, warning.workload.name)
     case "taskImageCopied":
       return t("warn.taskImageCopied", warning.from.name, warning.image)
-    case "permanentRedirect":
-      return t("warn.permanentRedirect", warning.hostname)
-    case "passwordOverHttp":
-      return t("warn.passwordOverHttp", t("common.list", warning.hostnames))
     case "publicPort":
       return warning.dataStore
         ? t("warn.publicDatabase", warning.workload.name)

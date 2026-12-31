@@ -1,8 +1,8 @@
 import type { Page } from "@playwright/test"
 
 import type { PodSummary, Problem, ServiceStatus } from "../../src/api/zeabur.ts"
-import { answer, change, hold, refuse } from "../api.ts"
-import { expect, openReplicas, test } from "../fixtures.ts"
+import { answer, change, hold, refuse, storesOf } from "../api.ts"
+import { expect, openReplicas, pageBar, test } from "../fixtures.ts"
 import crashing from "../server/crashing.json" with { type: "json" }
 
 // States the demo does not reach on its own, stubbed through ../api.ts.
@@ -145,7 +145,7 @@ test("a pod that runs again after a recent crash keeps the service failing, in p
     return body
   })
   await page.goto(servicePage)
-  await expect(page.getByRole("region", { name: "Status" })).toContainText("Keeps crashing")
+  await expect(pageBar(page).getByRole("status")).toHaveText("Keeps crashing")
   const replicas = await openReplicas(page)
   await expect(
     replicas.getByText("Restarted 5 times, last 4 minutes ago after exit code 1"),
@@ -177,6 +177,9 @@ test("each problem type has a page that explains its rule", async ({ page }) => 
   )
   await page.goto("/problems/no-such-kind")
   await expect(page.getByText("This page doesn't exist")).toBeVisible()
+  await expect(page).toHaveTitle("This page doesn't exist – Zeabur")
+  await page.goto("/no-such-page")
+  await expect(page).toHaveTitle("This page doesn't exist – Zeabur")
 })
 
 test("the project page shows its services while the suggestions are still being read", async ({
@@ -203,12 +206,13 @@ test("a folder whose files cannot be counted can still be left undeleted", async
     name,
     namespace,
   })
-  await answer(page, "getProjectObjectStorage", [namespace], {
+  await storesOf(page, namespace, {
     module: "seaweedfs-operator",
     errors: [],
     items: [
       {
         name: "files",
+        httpsOnly: false,
         provenance: {},
         buckets: [
           {
@@ -224,6 +228,8 @@ test("a folder whose files cannot be counted can still be left undeleted", async
         keys: [],
         members: 1,
         claims: [],
+        readers: [],
+        gateway: { host: `files-s3.${namespace}.svc`, port: 8333 },
         object: {
           apiVersion: "seaweed.seaweedfs.com/v1",
           kind: "Seaweed",
@@ -274,14 +280,12 @@ test("a store page names the list right it is missing", async ({ page }) => {
     message: "buckets.seaweed.seaweedfs.com is forbidden",
     details: { kind: "buckets", group: "seaweed.seaweedfs.com" },
   }
-  await answer(page, "getProjectObjectStorage", [namespace], {
+  await storesOf(page, namespace, {
     module: "seaweedfs-operator",
     items: [],
     error: refusal,
     errors: [refusal],
   })
   await page.goto(`${project}/object-storage/files?tab=files&bucket=uploads`)
-  await expect(
-    page.getByText("Seeing buckets.seaweed.seaweedfs.com needs more rights."),
-  ).toBeVisible()
+  await expect(page.getByText("Viewing buckets needs more permissions.")).toBeVisible()
 })

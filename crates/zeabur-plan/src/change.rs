@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use json_patch::PatchOperation;
 use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 #[expect(
@@ -18,15 +19,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeabur_model::id::ObjectKey;
 use zeabur_model::{
-    GapRule, ImagePolicy, PodSecurityLevel, ProjectIcon, TaskConcurrency, TransportProtocol,
-    UpdateWindow, WorkloadRef,
+    GapRule, ImagePolicy, PodSecurityLevel, ProjectIcon, StartCommand, TaskConcurrency,
+    TransportProtocol, UpdateWindow, WorkloadRef,
 };
 
 use crate::built_service::{BuiltServiceChange, SetBuildChange};
+#[cfg(feature = "openapi")]
+use crate::checks::ProbeFields;
 use crate::checks::{ProbeRequest, ResourceRef, VolumeRequest};
 use crate::compose::ComposeChange;
 use crate::image_service::ImageServiceChange;
-use crate::rules::{EnvEdit, FieldChange};
+use crate::rules::{EnvEdit, FieldChange, SecretValueFrom};
 use crate::servers::ServersChange;
 
 #[expect(
@@ -86,8 +89,37 @@ pub enum Change {
         kind: DataKind,
         /// Its name.
         name: String,
+        /// The version read by the editor. Omit only for changes without a prior read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource_version: Option<String>,
         /// The keys to set or remove.
         changes: Vec<DataEdit>,
+    },
+    /// Keep one file across restarts.
+    #[serde(rename_all = "camelCase")]
+    KeepFile {
+        /// The version of the kept file to replace. Omit to create a new file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource_version: Option<String>,
+        /// The service.
+        workload: WorkloadRef,
+        /// The container that reads it.
+        container: String,
+        /// Its absolute path.
+        path: String,
+        /// The file's bytes.
+        content: FileContent,
+        /// Keep it in a Secret.
+        secret: bool,
+    },
+    /// Stop mounting a file kept through Files.
+    StopKeepingFile {
+        /// The service.
+        workload: WorkloadRef,
+        /// The container that reads it.
+        container: String,
+        /// Its absolute path.
+        path: String,
     },
     /// Route a new hostname to a workload.
     AddDomain(AddDomainChange),
@@ -249,7 +281,20 @@ pub enum Change {
         probe: ProbeKind,
         /// The fields to change; absent to remove the probe.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(value_type = Option<ProbeFields>))]
         set: Option<ProbeRequest>,
+    },
+    /// Set what a container runs in place of its image's own command, or go back to that command.
+    #[serde(rename_all = "camelCase")]
+    StartCommand {
+        /// The workload.
+        workload: WorkloadRef,
+        /// The container; may be left out when the workload has only one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
+        /// The command. Absent, or one that names nothing to run: the image's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<StartCommand>,
     },
     /// Move the port a container listens on: its declared port, its probes, its `PORT` and the
     /// Services that send traffic to it (see the `port` module).
@@ -307,33 +352,26 @@ pub enum Change {
         /// The container; may be left out when the workload has only one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         container: Option<String>,
-        /// The image reference, such as a Zeabur Builder `Build`'s `status.latestImage`.
+        /// The image reference, such as a Zeabur Builder `Build`'s
+        /// `status.lastSuccessfulRun.image`.
         image: String,
     },
-    /// Build a Zeabur Builder `Build`'s current commit again (see the `builds` module).
+    /// Build a Zeabur Builder `Build` again: the newest commit of its ref, or the folder uploaded
+    /// last (see the `builds` module).
     #[serde(rename_all = "camelCase")]
     Rebuild {
         /// The `Build`.
         build: String,
+        /// Whether the build may use the results of earlier ones.
+        #[serde(default)]
+        cache_policy: CachePolicy,
     },
-    /// Ask a Zeabur Builder `Build` with an uploaded-folder source for a token that pushes the
-    /// folder (see the `builds` module).
+    /// Start a build of a Zeabur Builder `Build` with an uploaded-folder source, which waits for
+    /// the folder: the plan creates its `BuildRun` (see the `builds` module).
     #[serde(rename_all = "camelCase")]
-    UploadToken {
+    Upload {
         /// The `Build`.
         build: String,
-        /// A value the `Build` has not been asked with before; the controller answers it in
-        /// `status.uploadToken.request`.
-        request: String,
-    },
-    /// Build the folder at `digest` for a `Build` with an uploaded-folder source (see the
-    /// `builds` module).
-    #[serde(rename_all = "camelCase")]
-    ArchiveDigest {
-        /// The `Build`.
-        build: String,
-        /// The manifest digest of the pushed folder, `sha256:` and 64 hexadecimal digits.
-        digest: String,
     },
     /// Set what a Zeabur Builder `Build` builds: its directory, its Dockerfile and its build
     /// variables (see the `builds` module).
@@ -450,6 +488,15 @@ pub enum Change {
     /// runs what the `Build` pushes, updated by Keel; a `Build` that exists takes the new source,
     /// method and paths.
     SetBuild(SetBuildChange),
+    /// Choose the Build for one container without restarting the workload.
+    ChooseBuild {
+        /// The service.
+        workload: WorkloadRef,
+        /// A regular or init container.
+        container: String,
+        /// A Build pushing to the container's repository.
+        build: String,
+    },
     /// Stop building a service (see the `built_service` module): delete the `Build` of its name
     /// and the Secrets of its credentials and variables that only it reads, pin each container that
     /// runs what it built to that image's digest, and stop Keel when no other `Build` makes the
@@ -487,7 +534,7 @@ pub enum Change {
         /// Its name.
         name: String,
         /// The `resourceVersion` the object must still have, such as the one an apply returned
-        /// for an object it just created; when left out, the version the plan reads.
+        /// for an object it just created; when left out, any version of the object is deleted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resource_version: Option<String>,
         /// The `metadata.uid` of the object the person saw, so that one that has its name by now
@@ -496,9 +543,8 @@ pub enum Change {
         uid: Option<String>,
         /// For a workload: also delete what only the service uses, its Kubernetes Services,
         /// routes, ConfigMaps, Secrets and claims, as `with` chooses (see the `owned` module).
-        /// For any other object, such as a database: also delete what Zeabur made for it and
-        /// nothing else names (see the `made` module). What stays is named in a warning with
-        /// the reason.
+        /// For a database or object store: also delete what Zeabur made for it and nothing
+        /// else names. The plan says what stays and why. Other kinds must leave `owned` off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         owned: bool,
         /// With `owned`, for a workload: the objects to delete with it, from those the plan
@@ -509,12 +555,9 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         with: Option<Vec<ObjectName>>,
     },
-    /// Make the namespace a project: add the label `zeabur.com/project: "true"` to the
-    /// Namespace, and nothing else. Refused for the namespaces Kubernetes keeps for itself
-    /// (`kube-` prefix). Planned on its own or with the project's details only.
+    /// Add the project label and grant Zeabur Builder its role if needed.
     Adopt,
-    /// Stop showing the namespace as a project: remove that label, and nothing else. Nothing in
-    /// the namespace is deleted.
+    /// Remove the project label and the matching Zeabur Builder RoleBinding.
     Unadopt,
     /// Delete the project: its database objects, then its Namespace and everything in it, as
     /// `kubectl delete namespace` does (see the `project_deletion` module). Planned on its own.
@@ -596,8 +639,8 @@ pub enum Change {
         /// The IANA time zone of the schedule; by default the controller's, usually UTC.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         time_zone: Option<String>,
-        /// The command, run by `/bin/sh -c`.
-        command: String,
+        /// What each run starts.
+        command: StartCommand,
         /// What happens when a run is due while the last one still runs.
         #[serde(default)]
         concurrency: TaskConcurrency,
@@ -630,9 +673,10 @@ pub enum Change {
         /// The IANA time zone of the schedule; empty removes it, for the controller's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         time_zone: Option<String>,
-        /// The command, run by `/bin/sh -c`. Only for a task whose only container runs one.
+        /// What each run starts; one that names nothing to run is the image's own command. Only
+        /// for a task with one container.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        command: Option<String>,
+        command: Option<StartCommand>,
         /// What happens when a run is due while the last one still runs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         concurrency: Option<TaskConcurrency>,
@@ -673,8 +717,7 @@ pub enum Change {
 pub enum PlanClass {
     /// Changes to the objects in the project.
     Objects,
-    /// Changes to the project's Namespace only: adopting it, letting it go, its details. The
-    /// objects in it are not read.
+    /// Project details, adoption and removal, including the Builder RoleBinding.
     Namespace,
     /// A new project's Namespace. Planned alone.
     CreateProject,
@@ -728,6 +771,9 @@ pub struct ChangeReads {
     pub servers: bool,
     /// What Zeabur made for a deleted database (see the `made` module).
     pub made: bool,
+    /// The owners of other kinds that the project's objects name, through which they go with an
+    /// object that is deleted.
+    pub owners: bool,
 }
 
 impl ChangeReads {
@@ -749,41 +795,33 @@ impl ChangeReads {
             node_capacity: self.node_capacity || other.node_capacity,
             servers: self.servers || other.servers,
             made: self.made || other.made,
+            owners: self.owners || other.owners,
         }
     }
 }
 
 impl Change {
-    /// The workload the change edits, when it names one.
-    pub(crate) const fn workload(&self) -> Option<&WorkloadRef> {
-        if let Self::Env { workload, .. }
-        | Self::Restart { workload }
-        | Self::Rollback { workload, .. }
-        | Self::AddVolume { workload, .. }
-        | Self::EditMount { workload, .. }
-        | Self::SwapClaim { workload, .. }
-        | Self::RemoveVolume { workload, .. }
-        | Self::Probe { workload, .. }
-        | Self::Port { workload, .. }
-        | Self::SetServiceDisplayName { workload, .. }
-        | Self::ConfigReload { workload, .. }
-        | Self::Image { workload, .. }
-        | Self::AutoUpdate { workload, .. }
-        | Self::Group { workload, .. }
-        | Self::Scale { workload, .. }
-        | Self::Resources { workload, .. }
-        | Self::SecurityProfile { workload, .. }
-        | Self::RemoveBuild { workload } = self
-        {
-            Some(workload)
-        } else if let Self::EnvImport(change) = self {
-            Some(&change.workload)
-        } else if let Self::PublicPort(change) = self {
-            Some(&change.workload)
-        } else if let Self::SetBuild(change) = self {
-            Some(&change.workload)
-        } else {
-            None
+    /// A `create` of `object`.
+    #[must_use]
+    pub const fn create(object: RawObject) -> Self {
+        Self::Create {
+            object,
+            yaml: None,
+            generate: BTreeMap::new(),
+            copy_from: None,
+        }
+    }
+
+    /// A `delete` of `name`, a `resource`, whatever its version, and of nothing else.
+    #[must_use]
+    pub const fn delete(resource: ResourceRef, name: String) -> Self {
+        Self::Delete {
+            resource,
+            name,
+            resource_version: None,
+            uid: None,
+            owned: false,
+            with: None,
         }
     }
 
@@ -792,6 +830,8 @@ impl Change {
     pub const fn class(&self) -> PlanClass {
         match self {
             Self::Env { .. }
+            | Self::KeepFile { .. }
+            | Self::StopKeepingFile { .. }
             | Self::Data { .. }
             | Self::AddDomain(_)
             | Self::RenameDomain { .. }
@@ -818,14 +858,14 @@ impl Change {
             | Self::SwapClaim { .. }
             | Self::RemoveVolume { .. }
             | Self::Probe { .. }
+            | Self::StartCommand { .. }
             | Self::Port { .. }
             | Self::SetServiceDisplayName { .. }
             | Self::SetRootDisplayName { .. }
             | Self::ConfigReload { .. }
             | Self::Image { .. }
             | Self::Rebuild { .. }
-            | Self::UploadToken { .. }
-            | Self::ArchiveDigest { .. }
+            | Self::Upload { .. }
             | Self::BuildOptions(_)
             | Self::AutoUpdate { .. }
             | Self::Group { .. }
@@ -836,6 +876,7 @@ impl Change {
             | Self::Edit { .. }
             | Self::Create { .. }
             | Self::CreateBuiltService(_)
+            | Self::ChooseBuild { .. }
             | Self::SetBuild(_)
             | Self::RemoveBuild { .. }
             | Self::CreateImageService(_)
@@ -863,6 +904,7 @@ impl Change {
 
     /// The cluster reads the change needs besides the project's objects.
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one arm per change kind")]
     pub fn reads(&self) -> ChangeReads {
         let none = ChangeReads::default();
         match self {
@@ -874,7 +916,11 @@ impl Change {
                 gateways: true,
                 ..none
             },
-            Self::Data { .. } => ChangeReads {
+            Self::RenameDomain { route, .. } => ChangeReads {
+                gateways: route.kind == RouteKind::HttpRoute,
+                ..none
+            },
+            Self::KeepFile { .. } | Self::Data { .. } => ChangeReads {
                 config_reload: true,
                 ..none
             },
@@ -883,7 +929,11 @@ impl Change {
                     && matches!(resource.resource.as_str(), "configmaps" | "secrets"),
                 ..none
             },
-            Self::SetBuild(_) | Self::RemoveBuild { .. } => ChangeReads {
+            Self::CreateBuiltService(_)
+            | Self::BuildOptions(_)
+            | Self::ChooseBuild { .. }
+            | Self::SetBuild(_)
+            | Self::RemoveBuild { .. } => ChangeReads {
                 builds: true,
                 ..none
             },
@@ -903,11 +953,15 @@ impl Change {
             } => ChangeReads {
                 made: *owned && crate::owned::workload_of(resource, name).is_none(),
                 builds: *owned && crate::owned::workload_of(resource, name).is_some(),
+                owners: true,
+                ..none
+            },
+            Self::RemoveDomain { .. } => ChangeReads {
+                owners: true,
                 ..none
             },
             Self::Env { .. }
-            | Self::RenameDomain { .. }
-            | Self::RemoveDomain { .. }
+            | Self::StopKeepingFile { .. }
             | Self::Redirect(_)
             | Self::BasicAuth(_)
             | Self::IpAllow(_)
@@ -929,22 +983,20 @@ impl Change {
             | Self::SwapClaim { .. }
             | Self::RemoveVolume { .. }
             | Self::Probe { .. }
+            | Self::StartCommand { .. }
             | Self::Port { .. }
             | Self::SetServiceDisplayName { .. }
             | Self::SetRootDisplayName { .. }
             | Self::ConfigReload { .. }
             | Self::Image { .. }
             | Self::Rebuild { .. }
-            | Self::UploadToken { .. }
-            | Self::ArchiveDigest { .. }
-            | Self::BuildOptions(_)
+            | Self::Upload { .. }
             | Self::AutoUpdate { .. }
             | Self::Group { .. }
             | Self::Scale { .. }
             | Self::Resources { .. }
             | Self::SecurityProfile { .. }
             | Self::Create { .. }
-            | Self::CreateBuiltService(_)
             | Self::CreateImageService(_)
             | Self::Compose(_)
             | Self::CreateObjectStorage(_)
@@ -1089,15 +1141,24 @@ pub struct BuildOptionsChange {
         )
     )]
     pub dockerfile: Option<String>,
-    /// The build variables to set or remove, `spec.env`. A value from a Secret names only
-    /// `secretName` and `key`.
+    /// The build variables to set or remove, `spec.env`. A `value` goes in the `Build`'s Secret,
+    /// `<build>-build-env`, never in the `Build`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<EnvEdit>,
-    /// For the `agent` method: `true` has every run ask the model for a new Dockerfile
-    /// instead of building the one it saved (the `builder.zeabur.com/plan: fresh` annotation),
-    /// `false` goes back to the saved one.
+    pub env: Vec<EnvEdit<SecretValueFrom>>,
+    /// How it builds, `spec.builderRef`. The source and its credentials stay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fresh_plan: Option<bool>,
+    pub method: Option<BuildMethod>,
+}
+
+/// Whether a build may use the results of earlier ones, a `BuildRun`'s `spec.cachePolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum CachePolicy {
+    /// Use the build cache and the saved plan.
+    #[default]
+    Use,
+    /// Plan and run every step again.
+    Ignore,
 }
 
 /// How Zeabur Builder builds a folder.
@@ -1408,6 +1469,23 @@ impl ProbeKind {
     }
 }
 
+/// Text or base64-encoded file contents.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum FileContent {
+    /// UTF-8 text.
+    Text(String),
+    /// Binary content in standard base64.
+    Base64(String),
+}
+
+impl std::fmt::Debug for FileContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<file contents>")
+    }
+}
+
 /// A ConfigMap or a Secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -1421,42 +1499,94 @@ pub enum DataKind {
 /// One requested change to a ConfigMap or Secret key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct DataEdit {
-    /// `set` or `remove`.
-    pub op: String,
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum DataEdit {
+    /// Set a key, new or not.
+    Set {
+        /// The key.
+        key: String,
+        /// The value; for a Secret, the plain text (Zeabur encodes it).
+        value: String,
+    },
+    /// Set a key the object does not have yet.
+    Add {
+        /// The key.
+        key: String,
+        /// The value, as for `set`.
+        value: String,
+    },
+    /// Remove a key.
+    Remove {
+        /// The key.
+        key: String,
+    },
+}
+
+impl DataEdit {
     /// The key.
-    pub key: String,
-    /// The value, for `set`; for a Secret, the plain text (Zeabur encodes it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
+    #[must_use]
+    pub const fn key(&self) -> &String {
+        match self {
+            Self::Set { key, .. } | Self::Add { key, .. } | Self::Remove { key } => key,
+        }
+    }
+
+    /// The value the key gets; `None` for a removal.
+    #[must_use]
+    pub const fn value(&self) -> Option<&String> {
+        match self {
+            Self::Set { value, .. } | Self::Add { value, .. } => Some(value),
+            Self::Remove { .. } => None,
+        }
+    }
 }
 
 /// A [`Change::AddDomain`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AddDomainChange {
     /// The workload.
     pub workload: WorkloadRef,
     /// The hostname.
     pub hostname: String,
-    /// Where its certificate comes from; absent: as the route already does, else the chart's
-    /// `ClusterIssuer`. With a source the hostname goes on an Ingress (see the `certificates`
-    /// module).
+    /// What routes it. Left out: a route that already leads to the workload and can take the
+    /// hostname, else a new Ingress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub certificate: Option<CertificateSource>,
-    /// The Gateway the hostname attaches to through an `HTTPRoute`. Absent: the hostname joins
-    /// the workload's route, else a new Ingress. Not together with `certificate`: the Gateway's
-    /// listener holds the certificate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent: Option<GatewayParent>,
+    pub route: Option<DomainRoute>,
+}
+
+impl AddDomainChange {
+    /// The certificate the person chose.
+    #[must_use]
+    pub const fn certificate(&self) -> Option<&CertificateSource> {
+        match &self.route {
+            Some(DomainRoute::Ingress { certificate }) => certificate.as_ref(),
+            Some(DomainRoute::Gateway(_)) | None => None,
+        }
+    }
+}
+
+/// The kind of route a new hostname goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum DomainRoute {
+    /// An Ingress.
+    Ingress {
+        /// Where its certificate comes from; left out: as the Ingress already does, else the
+        /// chart's `ClusterIssuer` (see the `certificates` module).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate: Option<CertificateSource>,
+    },
+    /// An `HTTPRoute` on this Gateway, whose listener has the certificate.
+    Gateway(GatewayParent),
 }
 
 /// A Gateway, or one of its listeners, that a new `HTTPRoute` attaches to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GatewayParent {
     /// The Gateway's namespace.
     pub namespace: String,
@@ -1560,6 +1690,20 @@ impl Target {
         ObjectKey::new(&self.api_version, &self.plural, namespace, &self.name)
     }
 
+    /// The resource the object is of.
+    #[must_use]
+    pub fn resource(&self) -> ResourceRef {
+        let (group, version) = self
+            .api_version
+            .rsplit_once('/')
+            .unwrap_or(("", &self.api_version));
+        ResourceRef {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            resource: self.plural.clone(),
+        }
+    }
+
     /// The object `name` of the k8s-openapi type `K`.
     #[must_use]
     pub fn of<K: k8s_openapi::Resource>(name: &str) -> Self {
@@ -1597,6 +1741,10 @@ pub enum FieldManager {
     /// they are created and when the template is upgraded.
     #[serde(rename = "zeabur-catalog")]
     Catalog,
+    /// `zeabur-settings`: the settings of a cluster component, as the components page writes them.
+    /// They are the person's, so an apply takes every field.
+    #[serde(rename = "zeabur-settings")]
+    Settings,
 }
 
 impl FieldManager {
@@ -1606,6 +1754,7 @@ impl FieldManager {
         match self {
             Self::Zeabur => zeabur_model::kernel::names::FIELD_MANAGER,
             Self::Catalog => zeabur_model::kernel::names::CATALOG_FIELD_MANAGER,
+            Self::Settings => zeabur_model::kernel::names::SETTINGS_FIELD_MANAGER,
         }
     }
 
@@ -1623,19 +1772,23 @@ impl FieldManager {
 /// How a planned write changes its object: a new object is created whole, an existing one is
 /// patched or deleted.
 ///
-/// Creations and patches go as the field manager `zeabur`, unless a create or
-/// an apply names another.
+/// Creations and patches go as the field manager `zeabur`, unless a create or an apply names
+/// another. The review tries this write and the apply sends it, unchanged but for its [`Fill`]s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[cfg_attr(feature = "openapi", schema(as = PlannedWrite))]
 pub enum Write {
-    /// A new object, created with `POST`; it fails if one of that name exists by then.
+    /// A new object; it fails if one of that name exists by then.
     #[serde(rename_all = "camelCase")]
     Create {
         /// The object, `apiVersion`, `kind` and `metadata` included.
         #[cfg_attr(feature = "openapi", schema(value_type = zeabur_model::object_schema::KubeObject))]
         body: RawObject,
+        /// The manager that applies the object again later, and so owns its fields from the
+        /// start; `zeabur` creates every other one with a `POST`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_manager: Option<FieldManager>,
     },
     /// An RFC 6902 JSON Patch of the object with this `uid`, made with [`Write::patch`]. Its
     /// first operation tests `metadata.generation` (or, for an object without one,
@@ -1646,19 +1799,19 @@ pub enum Write {
         /// The `metadata.uid` of the object as read; the apply tests it first.
         uid: String,
         /// The operations.
-        #[cfg_attr(feature = "openapi", schema(value_type = Vec<Object>))]
-        operations: Vec<RawObject>,
+        operations: Vec<PatchOperation>,
     },
-    /// An RFC 7386 JSON Merge Patch that copies keys into a Secret without reading the Secret:
-    /// it tests no value, so the last write to a key wins.
+    /// An RFC 7386 JSON Merge Patch: it copies keys into a Secret without reading its values, or
+    /// changes labels of a node. One whose body names the `metadata.resourceVersion` of the object
+    /// as read is refused with `409 Conflict` when the object changed since the plan.
     #[serde(rename_all = "camelCase")]
     MergePatch {
         /// The `metadata.uid` of the object as read; absent when an earlier write of the plan
         /// makes the object.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uid: Option<String>,
-        /// The patch: `stringData` for the keys the apply fills in, and the labels and
-        /// annotations it sets.
+        /// The patch: `stringData` for the keys the apply fills in, the labels and annotations
+        /// it sets, and the `resourceVersion` of the object as read.
         #[cfg_attr(feature = "openapi", schema(value_type = Object))]
         body: RawObject,
     },
@@ -1669,21 +1822,22 @@ pub enum Write {
         /// The object's `metadata.uid`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uid: Option<String>,
-        /// The object's `metadata.resourceVersion`; absent for an object whose status changes
-        /// all the time, such as a Node.
+        /// The object's `metadata.resourceVersion`, for an object that goes because of what it
+        /// holds. Each status update makes a new one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resource_version: Option<String>,
     },
     /// A server-side apply of an object that exists, as `field_manager`. A field another manager
     /// owns with another value fails the write with `409 Conflict` [k8s-ssa-conflicts], unless
-    /// `take` lists it: then the apply is forced, and the apply checks first that every conflict is
-    /// listed.
+    /// `take` lists it: then the apply is forced, and its body names the `resourceVersion` of the
+    /// object as read, so it takes nothing the plan did not show.
     ///
     /// [k8s-ssa-conflicts]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#conflicts
     #[serde(rename_all = "camelCase")]
     Apply {
         /// The `metadata.uid` of the object as read; absent when an earlier write of the plan
-        /// makes the object.
+        /// makes the object, or for the ServiceAccount [`crate::DEFAULT_ACCOUNT`], which
+        /// Kubernetes makes in each new namespace.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uid: Option<String>,
         /// The object, `apiVersion`, `kind` and `metadata` included.
@@ -1692,9 +1846,9 @@ pub enum Write {
         /// The field manager; `zeabur` when left out.
         #[serde(default, skip_serializing_if = "FieldManager::is_zeabur")]
         field_manager: FieldManager,
-        /// The fields this write takes over from other managers, as a conflict names them.
+        /// The fields this write takes over from other managers, with the value each had.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        take: Vec<String>,
+        take: Vec<FieldConflict>,
     },
     /// An RFC 6902 JSON Patch of a Pod's `ephemeralcontainers` subresource that adds one
     /// container. Its first operation tests `metadata.uid`, so a pod replaced since the plan
@@ -1702,8 +1856,7 @@ pub enum Write {
     #[serde(rename_all = "camelCase")]
     EphemeralContainers {
         /// The operations.
-        #[cfg_attr(feature = "openapi", schema(value_type = Vec<Object>))]
-        operations: Vec<RawObject>,
+        operations: Vec<PatchOperation>,
     },
 }
 
@@ -1770,6 +1923,10 @@ pub struct PlannedObject {
     #[serde(skip)]
     #[cfg_attr(feature = "openapi", schema(ignore))]
     pub raw_before: Option<RawObject>,
+    /// The write needs an earlier one made first, so the plan does not dry-run it; never sent.
+    #[serde(skip)]
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    pub waits: bool,
     /// The Secret values the apply fills in; the write holds a stand-in for each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fills: Vec<Fill>,
@@ -1905,6 +2062,18 @@ pub enum RandomEncoding {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Fill {
+    /// The value typed for a Secret key in the editor.
+    EditedKey {
+        /// Index of the change in the request.
+        change: usize,
+        /// Name of the key in that change.
+        key: String,
+    },
+    /// The file contents from a secret keepFile change.
+    KeptFile {
+        /// Index in the request.
+        change: usize,
+    },
     /// The private key of a new Ed25519 key pair, under [`crate::SSH_PRIVATE_KEY`].
     DeployKey,
     /// The keys of an S3 destination, under the names the change gives.
@@ -1962,14 +2131,27 @@ pub struct S3Keys {
 pub const FILLED_AT_APPLY: &str = "(filled in at apply)";
 
 impl Write {
-    /// A JSON Patch of the object that was read with `uid`. An object read without one gets an
-    /// empty `uid`, which no object has, so the patch is refused.
+    /// A creation of `body`. A template's object is created as `zeabur-catalog`, whose applies
+    /// upgrade it.
     #[must_use]
     #[expect(
         clippy::disallowed_types,
         reason = "a plan's working object is a Value edited by JSON Patch"
     )]
-    pub fn patch(uid: Option<&str>, operations: Vec<Value>) -> Self {
+    pub fn create(body: Value) -> Self {
+        let field_manager = crate::json::meta_of(&body)
+            .is_ok_and(|meta| crate::owned::of_template(&meta))
+            .then_some(FieldManager::Catalog);
+        Self::Create {
+            body,
+            field_manager,
+        }
+    }
+
+    /// A JSON Patch of the object that was read with `uid`. An object read without one gets an
+    /// empty `uid`, which no object has, so the patch is refused.
+    #[must_use]
+    pub fn patch(uid: Option<&str>, operations: Vec<PatchOperation>) -> Self {
         Self::Patch {
             uid: uid.unwrap_or_default().to_owned(),
             operations,
@@ -1986,41 +2168,64 @@ impl Write {
         const MAPS: [&str; 2] = ["stringData", "data"];
         let mut keys = BTreeSet::new();
         match self {
-            Self::Create { body } | Self::MergePatch { body, .. } | Self::Apply { body, .. } => {
+            Self::Create { body, .. }
+            | Self::MergePatch { body, .. }
+            | Self::Apply { body, .. } => {
                 for map in MAPS.iter().filter_map(|m| body.get(*m)?.as_object()) {
                     keys.extend(map.keys().cloned());
                 }
             }
             Self::Patch { operations, .. } => {
-                let sets = operations
-                    .iter()
-                    .filter(|op| op["op"] == "add" || op["op"] == "replace");
-                for op in sets {
-                    let Some(path) = op["path"].as_str() else {
-                        continue;
+                for op in operations {
+                    let (path, value) = match op {
+                        PatchOperation::Add(op) => (&op.path, &op.value),
+                        PatchOperation::Replace(op) => (&op.path, &op.value),
+                        PatchOperation::Remove(_)
+                        | PatchOperation::Move(_)
+                        | PatchOperation::Copy(_)
+                        | PatchOperation::Test(_) => continue,
                     };
-                    for map in MAPS {
-                        let Some(rest) = path.strip_prefix('/').and_then(|p| p.strip_prefix(map))
-                        else {
-                            continue;
-                        };
-                        match rest.strip_prefix('/') {
-                            Some(key) => {
-                                keys.insert(key.replace("~1", "/").replace("~0", "~"));
-                            }
-                            None if rest.is_empty() => {
-                                if let Some(values) = op["value"].as_object() {
-                                    keys.extend(values.keys().cloned());
-                                }
-                            }
-                            None => {}
+                    let mut tokens = path.tokens();
+                    if !tokens
+                        .next()
+                        .is_some_and(|map| MAPS.contains(&&*map.decoded()))
+                    {
+                        continue;
+                    }
+                    match tokens.next() {
+                        Some(key) => {
+                            keys.insert(key.decoded().into_owned());
                         }
+                        None => keys.extend(
+                            value
+                                .as_object()
+                                .into_iter()
+                                .flat_map(serde_json::Map::keys)
+                                .cloned(),
+                        ),
                     }
                 }
             }
             Self::Delete { .. } | Self::EphemeralContainers { .. } => {}
         }
         keys
+    }
+
+    /// The value that a JSON Patch adds at `path`.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's write body is a Value edited in place"
+    )]
+    pub fn added_mut(&mut self, path: &str) -> Option<&mut Value> {
+        let Self::Patch { operations, .. } = self else {
+            return None;
+        };
+        operations.iter_mut().find_map(|op| {
+            let PatchOperation::Add(op) = op else {
+                return None;
+            };
+            (op.path == *path).then_some(&mut op.value)
+        })
     }
 
     /// Sets `values` in the `stringData` of a create, a merge patch, an apply or the `add` of
@@ -2035,14 +2240,10 @@ impl Write {
         values: impl IntoIterator<Item = (String, String)>,
     ) -> Option<()> {
         let map = match self {
-            Self::Create { body } | Self::MergePatch { body, .. } | Self::Apply { body, .. } => {
-                body.get_mut("stringData")?.as_object_mut()?
-            }
-            Self::Patch { operations, .. } => operations
-                .iter_mut()
-                .find(|op| op["op"] == "add" && op["path"] == "/stringData")?
-                .get_mut("value")?
-                .as_object_mut()?,
+            Self::Create { body, .. }
+            | Self::MergePatch { body, .. }
+            | Self::Apply { body, .. } => body.get_mut("stringData")?.as_object_mut()?,
+            Self::Patch { .. } => self.added_mut("/stringData")?.as_object_mut()?,
             Self::Delete { .. } | Self::EphemeralContainers { .. } => return None,
         };
         map.extend(values.into_iter().map(|(key, value)| (key, value.into())));
@@ -2067,8 +2268,8 @@ pub struct ContainerCapabilities {
 #[serde(tag = "type", rename_all = "camelCase")]
 #[cfg_attr(feature = "openapi", schema(as = PlanWarning))]
 pub enum Warning {
-    /// These workloads read a changed ConfigMap or Secret into environment variables, which a
-    /// running container reads only when it starts: restart them for the change to take effect.
+    /// Restart these workloads to pick up a changed ConfigMap or Secret in environment
+    /// variables or mounts that use `subPath` or `subPathExpr`.
     #[serde(rename_all = "camelCase")]
     RestartNeeded {
         /// The workloads.
@@ -2145,9 +2346,17 @@ pub enum Warning {
     },
     /// The nodes could not be read, so a build limit was not checked against the largest node.
     NodeCapacityUnknown,
+    /// The Gateways could not be read to check the route's hostname.
+    GatewaysUnknown,
+    /// Listing Builds or `BuildRuns` was refused, so a Build of the deleted service may stay.
+    BuildsUnknown,
     /// The namespaces could not be read, so whether the cluster's own ones are marked is not
     /// known. The new project gets no `NetworkPolicy`.
     NetworkPolicyUnknown,
+    /// Zeabur could not identify the controller or read its bindings.
+    BuilderRoleUnknown,
+    /// The person cannot grant the role to Builder.
+    BuildsPermissionDenied,
     /// A rollback returns the pod template only; the ConfigMaps and Secrets the workload reads
     /// keep their current contents.
     #[serde(rename_all = "camelCase")]
@@ -2254,9 +2463,17 @@ pub enum Warning {
         /// The resources not listed, as `<plural>` or `<plural>.<group>`.
         resources: Vec<String>,
     },
-    /// These workloads still use the deleted ConfigMap, Secret or claim: their pods that start
-    /// after it is gone fail to start, and a claim in use stays until no pod uses it
-    /// [k8s-in-use].
+    /// The person may not list claims, so what is deleted leaves these, which its pods mount.
+    #[serde(rename_all = "camelCase")]
+    ClaimsUnlisted {
+        /// The deleted object.
+        target: ObjectName,
+        /// The claims that stay, by the names its pod templates give them.
+        claims: Vec<String>,
+    },
+    /// These workloads still use the deleted object. Without a ConfigMap or Secret, their pods that
+    /// start later fail to start. A claim in use stays until no pod uses it [k8s-in-use]. Without
+    /// an object store or one of its access keys, they lose access to their files at once.
     ///
     /// [k8s-in-use]: https://kubernetes.io/docs/concepts/storage/persistent-volumes/#storage-object-in-use-protection
     #[serde(rename_all = "camelCase")]
@@ -2265,6 +2482,20 @@ pub enum Warning {
         target: ObjectName,
         /// The workloads.
         workloads: Vec<WorkloadRef>,
+    },
+    /// These could not be read, so the plan can miss services that use the deleted object store or
+    /// access key, and objects of the store that stay behind.
+    #[serde(rename_all = "camelCase")]
+    UsersUnread {
+        /// The deleted object.
+        target: ObjectName,
+        /// Each kind that could not be listed, as `<plural>.<group>`, and each object that could
+        /// not be read, as `<kind> <name>`.
+        resources: Vec<String>,
+        /// The other projects that the operator writes a deleted key to. Their services are not in
+        /// the plan.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        projects: Vec<String>,
     },
     /// Deleting the NetworkPolicy opens traffic it held back: these services are no longer
     /// isolated, and these connections the project shows become allowed.
@@ -2410,6 +2641,15 @@ pub enum Warning {
         /// Its hostnames without HTTPS.
         hostnames: Vec<String>,
     },
+    /// The old pods stop also when the changed command does not work, so the service can be down
+    /// until the command is changed back (added by the API, which knows the dry run's answer).
+    #[serde(rename_all = "camelCase")]
+    CommandUnproven {
+        /// The workload.
+        workload: WorkloadRef,
+        /// Why the old pods do not wait.
+        reason: CommandUnprovenReason,
+    },
     /// The new task runs the service's image as it is now; a later change to the service's
     /// image does not reach the task.
     #[serde(rename_all = "camelCase")]
@@ -2490,7 +2730,7 @@ pub struct Plan {
 pub enum KeptReason {
     /// Other workloads, or pods of no workload, use it too.
     Shared,
-    /// It is a route that also leads to a Kubernetes Service that stays.
+    /// The route also sends traffic to a backend that stays.
     RoutesElsewhere,
     /// Another object owns it (`ownerReferences`), such as a database operator's resource its
     /// Secrets.
@@ -2499,11 +2739,24 @@ pub enum KeptReason {
     Managed,
     /// Only the service uses it, and the person did not choose to delete it with the service.
     NotSelected,
+    /// Only the output repository matches.
+    RepositoryOnly,
     /// Another database, or what Zeabur made for one, names it.
     UsedByDatabase,
     /// It is the certificate Secret of an Ingress that stays (`owner`), though the person chose
     /// to delete it.
     UsedByRoute,
+}
+
+/// Why the old pods do not wait until the changed command works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum CommandUnprovenReason {
+    /// The workload's strategy stops them before the new ones run.
+    StopsFirst,
+    /// The container has no readiness probe, so a new pod counts as ready once it starts.
+    NoReadinessProbe,
 }
 
 /// Why a new hostname gets no HTTPS.

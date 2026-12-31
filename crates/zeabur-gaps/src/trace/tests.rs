@@ -214,7 +214,7 @@ fn a_route_to_a_service_that_selects_no_pod_is_told_once() {
     snapshot.services[0].spec.as_mut().unwrap().selector =
         Some(BTreeMap::from([("app".to_owned(), "other".to_owned())]));
     let resolved = BTreeMap::new();
-    let hop_and_causes = |snapshot: &Snapshot| {
+    let hop_and_reasons = |snapshot: &Snapshot| {
         let mut project = zeabur_graph::project(snapshot);
         let service = &mut project.services[0];
         service.diagnoses = crate::diagnose(service, snapshot, &[], &[]);
@@ -227,21 +227,24 @@ fn a_route_to_a_service_that_selects_no_pod_is_told_once() {
             .unwrap();
         let addresses = diagnoses(&traces, service);
         let told = service.diagnoses.iter().chain(&addresses);
-        let causes: Vec<String> = told
-            .map(|d| variant(&d.cause).to_owned())
-            .filter(|cause| cause.starts_with("selects"))
-            .collect();
-        (variant(&hop.message).to_owned(), causes)
+        let reasons: Vec<_> = told.filter_map(|d| d.reason).collect();
+        (hop.reason, reasons)
     };
     assert_eq!(
-        hop_and_causes(&snapshot),
-        ("selectsNone".to_owned(), vec!["selectsNone".to_owned()])
+        hop_and_reasons(&snapshot),
+        (
+            Some(DiagnosisReason::SelectsNone),
+            vec![DiagnosisReason::SelectsNone]
+        )
     );
 
     snapshot.pods.push(pod("other-1", "other", json!([])));
     assert_eq!(
-        hop_and_causes(&snapshot),
-        ("selectsOther".to_owned(), vec!["selectsOther".to_owned()])
+        hop_and_reasons(&snapshot),
+        (
+            Some(DiagnosisReason::SelectsOther),
+            vec![DiagnosisReason::SelectsOther]
+        )
     );
 }
 
@@ -289,6 +292,49 @@ fn a_domain_that_one_gateway_serves_has_not_failed_because_another_refuses_it() 
             diagnosed,
             "{routes:?}"
         );
+    }
+}
+
+#[test]
+fn a_refused_route_and_a_wrong_target_port_are_told_by_their_service_alone() {
+    let mut snapshot = snapshot();
+    snapshot.ingresses.clear();
+    let api = |web: Value| web.to_string().replace("\"web\"", "\"api\"");
+    let deployment = api(json!(snapshot.deployments[0]));
+    let deployment = serde_json::from_str(&deployment).unwrap();
+    snapshot.deployments.push(deployment);
+    let service = api(json!(snapshot.services[0]));
+    snapshot
+        .services
+        .push(serde_json::from_str(&service).unwrap());
+    for service in &mut snapshot.services {
+        let ports = service.spec.as_mut().and_then(|s| s.ports.as_mut());
+        ports.expect("ports")[0].target_port = Some(typed(json!("grpc")));
+    }
+    let route = |refused: bool| -> HttpRoute {
+        typed(json!({
+            "metadata": {"name": "shared", "namespace": "shop"},
+            "spec": {"parentRefs": [{"name": "public"}],
+                "hostnames": ["shop.example.test", "www.example.test"],
+                "rules": [{"backendRefs": [{"name": "web", "port": 80}, {"name": "api", "port": 80}]}]},
+            "status": {"parents": [{"parentRef": {"name": "public"}, "controllerName": "x",
+                "conditions": [{"type": "Accepted", "status": if refused { "False" } else { "True" },
+                    "reason": "Any", "lastTransitionTime": "2026-01-01T00:00:00Z"}]}]}
+        }))
+    };
+    let resolved = BTreeMap::new();
+    for refused in [true, false] {
+        let routes = [route(refused)];
+        let input = input(&snapshot, &routes, Certificates::NotInstalled, &resolved);
+        for mut service in zeabur_graph::project(&snapshot).services {
+            service.diagnoses = crate::diagnose(&service, &snapshot, &[], &routes);
+            let traces = trace(&input, &service);
+            assert!(traces.iter().all(|t| t.problem.is_some()));
+            assert_eq!(diagnoses(&traces, &service), []);
+            let refusals = service.diagnoses.iter();
+            let refusals = refusals.filter(|d| d.kind == DiagnosisKind::RouteNotAccepted);
+            assert_eq!(refusals.count(), usize::from(refused));
+        }
     }
 }
 
@@ -374,19 +420,17 @@ fn a_domain_that_does_not_resolve_here_and_a_missing_certificate_secret_are_unkn
 fn hops_that_could_not_be_checked_make_no_diagnosis() {
     let snapshot = snapshot();
     let project = zeabur_graph::project(&snapshot);
-    let unknown = RouteTrace {
-        kind: AddressKind::Domain,
-        address: "shop.example.test".to_owned(),
-        via: ObjectReference::object("Ingress", "web"),
-        hops: vec![
+    let unknown = finish(
+        AddressKind::Domain,
+        "shop.example.test".to_owned(),
+        ObjectReference::object("Ingress", "web"),
+        vec![
             hop(HopStep::Dns, HopStatus::Unknown, "notFound").with("host", "shop.example.test"),
             hop(HopStep::Certificate, HopStatus::Unknown, "secretMissing"),
             hop(HopStep::Ready, HopStatus::Ok, "ok"),
         ],
-        status: HopStatus::Unknown,
-        domain: None,
-    };
-    assert_eq!(diagnoses(&[unknown], &project.services[0]), []);
+    );
+    assert_eq!(problem(&unknown, &project.services[0]), None);
 }
 
 fn with_status(mut snapshot: Snapshot, address: &Value) -> Snapshot {
@@ -450,36 +494,81 @@ fn ready(mut snapshot: Snapshot) -> Snapshot {
 #[test]
 fn a_domain_without_a_record_fails_and_one_that_points_elsewhere_warns() {
     let serving = ready(with_status(snapshot(), &json!({"ip": "203.0.113.10"})));
-    let told = |snapshot: &Snapshot, answer: Resolved| {
+    let said = |snapshot: &Snapshot, answer: Resolved| {
         let project = zeabur_graph::project(snapshot);
         let resolved = BTreeMap::from([("shop.example.test".to_owned(), answer)]);
         let input = input(snapshot, &[], Certificates::NotInstalled, &resolved);
-        diagnoses(&trace(&input, &project.services[0]), &project.services[0])
+        let traces = trace(&input, &project.services[0]);
+        (traces[0].state, diagnoses(&traces, &project.services[0]))
     };
     let missing = || Resolved::NotFound("no such host".to_owned());
 
-    let found = told(&serving, missing());
+    let (state, found) = said(&serving, missing());
+    assert_eq!(state, AddressState::NoRecord);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].kind, DiagnosisKind::Domain);
     assert_eq!(found[0].severity, DiagnosisSeverity::Fail);
     assert_eq!(found[0].cause.key, "diagnosis.domain.cause.missing");
     assert_eq!(found[0].cause.params["address"], "shop.example.test");
     assert_eq!(found[0].fix.params["records"], "A 203.0.113.10");
+    assert_eq!(found[0].browser_check.as_deref(), Some("shop.example.test"));
 
-    let found = told(
+    let (state, found) = said(
         &serving,
         Resolved::Addresses(vec!["198.51.100.7".to_owned()]),
     );
+    assert_eq!(state, AddressState::Elsewhere);
     assert_eq!(found[0].severity, DiagnosisSeverity::Warn);
     assert_eq!(found[0].cause.params["resolved"], "198.51.100.7");
     let here = Resolved::Addresses(vec!["203.0.113.10".to_owned()]);
-    assert_eq!(told(&serving, here), []);
+    assert_eq!(said(&serving, here).1, []);
 
     let mut starting = serving;
     starting.deployments[0].spec.as_mut().unwrap().replicas = Some(1);
     starting.deployments[0].status = None;
     starting.pods.clear();
-    assert_eq!(told(&starting, missing()), []);
+    assert_eq!(
+        said(&starting, missing()),
+        (AddressState::NoReplica, Vec::new())
+    );
+}
+
+#[test]
+fn an_address_waits_for_its_service_unless_a_hop_before_it_fails() {
+    let mut snapshot = ready(with_status(snapshot(), &json!({"ip": "203.0.113.10"})));
+    snapshot.pods[0].status = None;
+    let mut service = zeabur_graph::project(&snapshot).services.remove(0);
+    let resolved = BTreeMap::new();
+    let state = |snapshot: &Snapshot, service: &Service| {
+        let input = input(snapshot, &[], Certificates::NotInstalled, &resolved);
+        let traces = trace(&input, service);
+        traces.last().map(|t| (t.state, t.problem.is_some()))
+    };
+    service.status.health = Health::Fail;
+    assert_eq!(
+        state(&snapshot, &service),
+        Some((AddressState::Unreachable, false))
+    );
+    service.workload.replicas.as_mut().unwrap().desired = 0;
+    assert_eq!(
+        state(&snapshot, &service),
+        Some((AddressState::Stopped, false))
+    );
+    let sentences = (
+        Message::new("cause"),
+        Message::new("why"),
+        Message::new("fix"),
+    );
+    service.diagnoses = vec![diagnosis(DiagnosisKind::ImagePull, sentences)];
+    assert_eq!(
+        state(&snapshot, &service),
+        Some((AddressState::WaitsForService, false))
+    );
+    snapshot.services.clear();
+    assert_eq!(
+        state(&snapshot, &service),
+        Some((AddressState::Unreachable, true))
+    );
 }
 
 #[test]
@@ -501,7 +590,14 @@ fn each_domain_without_a_record_is_a_problem_of_its_own() {
         ("www.example.test".to_owned(), missing()),
     ]);
     let input = input(&snapshot, &[], Certificates::NotInstalled, &resolved);
-    let found = diagnoses(&trace(&input, &project.services[0]), &project.services[0]);
+    let traces = trace(&input, &project.services[0]);
+    let found = diagnoses(&traces, &project.services[0]);
+    assert!(
+        traces
+            .iter()
+            .filter(|t| t.kind == AddressKind::Domain)
+            .all(|t| t.problem.is_some())
+    );
     let addresses: Vec<&str> = found
         .iter()
         .map(|d| d.cause.params["address"].as_str())
@@ -752,5 +848,161 @@ fn a_matching_cname_survives_rotating_addresses_in_both_checks() {
                 .flat_map(|r| &r.hops)
                 .any(|h| h.step == HopStep::Address && h.status == hop)
         );
+    }
+}
+
+fn certificate_of(
+    snapshot: &Snapshot,
+    certificates: &[Certificate],
+    challenges: &[Challenge],
+) -> Option<CertificateCheck> {
+    let project = zeabur_graph::project(snapshot);
+    let resolved = BTreeMap::new();
+    let mut input = input(snapshot, &[], Certificates::Listed(certificates), &resolved);
+    input.challenges = challenges;
+    let traces = trace(&input, &project.services[0]);
+    domain_of(&traces).certificate.clone()
+}
+
+#[test]
+fn a_wildcard_tls_host_covers_one_label_and_an_exact_host_comes_first() {
+    let ready = |name: &str| -> Certificate {
+        typed(
+            json!({"metadata": {"name": name}, "spec": {"secretName": name},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}}),
+        )
+    };
+    let certificates = [ready("wildcard"), ready("exact")];
+    let wildcard = json!({"hosts": ["*.example.test"], "secretName": "wildcard"});
+    let exact = json!({"hosts": ["shop.example.test"], "secretName": "exact"});
+    for (host, tls, expected) in [
+        ("shop.example.test", json!([wildcard]), Some("wildcard")),
+        ("shop.example.test", json!([wildcard, exact]), Some("exact")),
+        ("a.shop.example.test", json!([wildcard]), None),
+        ("example.test", json!([wildcard]), None),
+        ("myexample.test", json!([wildcard]), None),
+    ] {
+        let mut snapshot = snapshot();
+        let mut ingress = serde_json::to_value(&snapshot.ingresses[0]).unwrap();
+        ingress["spec"]["rules"][0]["host"] = json!(host);
+        ingress["spec"]["tls"] = tls.clone();
+        snapshot.ingresses = vec![typed(ingress)];
+        let found = certificate_of(&snapshot, &certificates, &[]);
+        assert_eq!(
+            found.and_then(|c| c.name).as_deref(),
+            expected,
+            "{host} {tls}"
+        );
+    }
+}
+
+/// cert-manager keeps the conditions of the previous spec until it acts on the new one.
+#[test]
+fn a_condition_about_an_earlier_generation_of_a_certificate_decides_nothing() {
+    use zeabur_model::readiness::Status;
+    for (status, observed, health, readiness) in [
+        ("True", Some(2), Health::Ok, Status::Current),
+        ("True", None, Health::Ok, Status::Current),
+        ("True", Some(1), Health::Progress, Status::InProgress),
+        ("False", Some(1), Health::Progress, Status::InProgress),
+        ("False", Some(2), Health::Fail, Status::InProgress),
+    ] {
+        let certificate: Certificate = typed(json!({
+            "metadata": {"name": "web-tls", "generation": 2}, "spec": {"secretName": "web-tls"},
+            "status": {"conditions": [
+                {"type": "Ready", "status": status, "observedGeneration": observed}]}
+        }));
+        assert_eq!(certificate.ready(), health == Health::Ok);
+        let found = certificate_of(&snapshot(), &[certificate], &[]).unwrap();
+        assert_eq!(found.health, health, "{status} {observed:?}");
+        assert_eq!(
+            found.readiness.unwrap().status,
+            readiness,
+            "{status} {observed:?}"
+        );
+    }
+}
+
+/// `spec.dnsName` of a wildcard's challenge is the name without `*.`, and `spec.wildcard` is set.
+#[test]
+fn a_challenge_belongs_to_the_wildcard_or_to_the_name_itself() {
+    let issuing: Certificate = typed(json!({
+        "metadata": {"name": "tls"}, "spec": {"secretName": "tls"},
+        "status": {"conditions": [{"type": "Issuing", "status": "True", "reason": "Requested"}]}
+    }));
+    let challenge = |wildcard: bool, reason: &str| -> Challenge {
+        typed(
+            json!({"spec": {"dnsName": "example.test", "wildcard": wildcard},
+            "status": {"state": "pending", "reason": reason}}),
+        )
+    };
+    let challenges = [challenge(true, "wildcard"), challenge(false, "apex")];
+    for (host, tls, expected) in [
+        ("example.test", "example.test", "apex"),
+        ("shop.example.test", "*.example.test", "wildcard"),
+    ] {
+        let mut snapshot = snapshot();
+        let mut ingress = serde_json::to_value(&snapshot.ingresses[0]).unwrap();
+        ingress["spec"]["rules"][0]["host"] = json!(host);
+        ingress["spec"]["tls"] = json!([{"hosts": [tls], "secretName": "tls"}]);
+        snapshot.ingresses = vec![typed(ingress)];
+        let found = certificate_of(&snapshot, std::slice::from_ref(&issuing), &challenges);
+        assert_eq!(found.unwrap().message.as_deref(), Some(expected), "{host}");
+    }
+}
+
+fn service_and_target(trace: &RouteTrace) -> Vec<HopStatus> {
+    let steps = [HopStep::Service, HopStep::TargetPort];
+    let hops = trace.hops.iter().filter(|h| steps.contains(&h.step));
+    hops.map(|h| h.status).collect()
+}
+
+#[test]
+fn each_port_a_domain_sends_to_is_checked_and_no_other() {
+    use HopStatus::{Failed, Ok, Unknown};
+    let mut snapshot = snapshot();
+    snapshot.services[0].spec.as_mut().unwrap().ports = Some(typed(json!([
+        {"name": "http", "port": 80, "targetPort": "http"},
+        {"name": "broken", "port": 90, "targetPort": "gone"}
+    ])));
+    for (ports, expected) in [
+        (vec![80], vec![vec![Ok, Ok]]),
+        (vec![90], vec![vec![Ok, Failed]]),
+        (vec![81], vec![vec![Failed, Unknown]]),
+        // The broken one speaks for the domain.
+        (vec![80, 81], vec![vec![Failed, Unknown], vec![Ok, Ok]]),
+        (vec![80, 80], vec![vec![Ok, Ok]]),
+    ] {
+        let paths: Vec<Value> = ports
+            .iter()
+            .enumerate()
+            .map(|(i, port)| {
+                json!({"path": format!("/{i}"), "pathType": "Prefix",
+                "backend": {"service": {"name": "web", "port": {"number": port}}}})
+            })
+            .collect();
+        let mut ingress = serde_json::to_value(&snapshot.ingresses[0]).unwrap();
+        ingress["spec"]["rules"][0]["http"]["paths"] = json!(paths);
+        snapshot.ingresses = vec![typed(ingress)];
+        let backends: Vec<Value> = ports
+            .iter()
+            .map(|port| json!({"name": "web", "port": port}))
+            .collect();
+        let routes = [typed(json!({
+            "metadata": {"name": "web", "namespace": "shop"},
+            "spec": {"parentRefs": [{"name": "public"}], "hostnames": ["api.example.test"],
+                "rules": [{"backendRefs": backends}]}
+        }))];
+        let resolved = BTreeMap::new();
+        let input = input(&snapshot, &routes, Certificates::NotInstalled, &resolved);
+        let traces = trace(&input, &zeabur_graph::project(&snapshot).services[0]);
+        for host in ["shop.example.test", "api.example.test"] {
+            let found: Vec<_> = traces
+                .iter()
+                .filter(|t| t.address == host)
+                .map(service_and_target)
+                .collect();
+            assert_eq!(found, expected, "{host} {ports:?}");
+        }
     }
 }

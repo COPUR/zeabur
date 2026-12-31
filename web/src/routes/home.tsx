@@ -22,11 +22,11 @@ import { useT } from "@/i18n"
 import { lastKnown, rememberKnown } from "@/lib/last-known"
 import { cn } from "@/lib/utils"
 import { compareProjects, otherNamespaces, projectTitle, readable } from "@/model/project"
-import { failedReads, homeRows, homeState, uncheckedNotes } from "@/model/home"
+import { failedReads, homeRows, homeState, uncheckedNotes, uncheckedProjects } from "@/model/home"
 import type { HomeFacts, HomeRow } from "@/model/home"
 import { ProjectCards, RECENT, useProjectsUsage } from "@/components/project-card"
-import { AttentionEntry, type ClusterItem } from "@/routes/cluster/attention"
-import { Forbidden } from "@/routes/cluster/forbidden"
+import { AttentionEntry, type ClusterItem } from "@/components/cluster-attention"
+import { Forbidden } from "@/components/cluster-forbidden"
 import { useNotices } from "@/routes/home-notices"
 import { byRoom, HomeServers, SERVERS_SHOWN } from "@/routes/home-servers"
 import { PageHeader } from "@zeabur-oss/design-system/components/page-header"
@@ -79,7 +79,7 @@ function Answers() {
   const t = useT()
   const projects = useQuery({ ...projectsQuery, refetchOnWindowFocus: "always" })
   const adopted = projects.data ? adoptedIn(projects.data) : []
-  const problems = useProblems()
+  const problems = useProblems(adopted)
   const reading = useFirstRead(projects.isPending || problems.pending)
   return (
     <>
@@ -224,7 +224,8 @@ interface Problems extends HomeFacts {
   list: HomeRow<ClusterItem>[]
 }
 
-function useProblems(): Problems {
+function useProblems(adopted: ProjectItem[]): Problems {
+  const t = useT()
   const notices = useNotices()
   const read = useServerProblems()
   const { list, stopping } = homeRows(read.items, notices.items)
@@ -233,8 +234,8 @@ function useProblems(): Problems {
     list,
     stopping,
     others: list.length - stopping,
-    unchecked: read.unchecked,
-    partial: read.partial || notices.partial,
+    unchecked: uncheckedProjects(adopted, read.unchecked),
+    partial: read.partial ? [t("cluster.whatProblems"), ...notices.partial] : notices.partial,
   }
 }
 
@@ -249,7 +250,7 @@ function useServerProblems() {
   return {
     items: found.filter((p) => verdict(p.diagnosis) === "problem"),
     pending: isPending || found.some((p) => verdict(p.diagnosis) === "checking"),
-    unchecked: data?.unchecked?.length ?? 0,
+    unchecked: data?.unchecked,
     partial: isError || failedReads(data?.errors),
   }
 }
@@ -310,21 +311,21 @@ function ProblemsSection({ problems, adopted }: { problems: Problems; adopted: P
 function Unchecked({ problems, inset }: { problems: Problems; inset?: boolean }) {
   const t = useT()
   const { projects, partial } = uncheckedNotes(problems)
-  if (projects === 0 && !partial) return null
+  if (projects.length === 0 && !partial.length) return null
   return (
     <ul className={cn("flex flex-col gap-1 type-meta text-secondary", inset && "px-5 py-3")}>
-      {projects > 0 ? (
+      {projects.length > 0 ? (
         <li className="flex items-center gap-2">
           <StatusDot health="idle" />
-          {t("home.unchecked", projects)}
+          {t("home.unchecked", t("common.list", projects))}
           <Link to="/projects" className="text-foreground hover:underline">
             {t("shell.projects")}
           </Link>
         </li>
       ) : null}
-      {partial ? (
+      {partial.length ? (
         <li>
-          <ProblemsUnchecked />
+          <ProblemsUnchecked sources={partial} />
         </li>
       ) : null}
     </ul>

@@ -17,6 +17,7 @@ import {
   focusPhase,
   foldCached,
   phaseWeights,
+  planStop,
   runFinished,
   shortSha,
   stepKind,
@@ -98,9 +99,17 @@ const fetchSummary: Summary = (t, _phase, run, build) => {
   return branch ? t("builds.summary.branch", branch, sha) : t("builds.summary.commit", sha)
 }
 
+function stoppedSummary(plan: BuildRun["plan"]) {
+  if (plan?.keyRefused) return "builds.summary.keyRefused"
+  if (plan?.modelUnknown) return "builds.summary.modelUnknown"
+  const stop = planStop(plan)
+  return stop ? (`builds.summary.stopped.${stop}` as const) : undefined
+}
+
 const planSummary: Summary = (t, phase, run) => {
-  if (run.plan?.stopped) return t("builds.summary.noApp")
-  const language = `${run.plan?.language ?? ""} ${run.plan?.version ?? ""}`.trim()
+  const stopped = stoppedSummary(run.plan)
+  if (stopped) return t(stopped)
+  const language = [run.plan?.language, run.plan?.version].filter(Boolean).join(" ")
   if (language) return t("builds.summary.language", language)
   return phase.state === "waiting" ? t("builds.summary.planWaits") : ""
 }
@@ -140,7 +149,7 @@ function headline(t: Translate, focus: BuildPhase | undefined, run: BuildRun): s
   if (focus?.state === "failed") return t(`builds.phaseFailed.${focus.name}`)
   if (focus) return t(`builds.phaseRunning.${focus.name}`)
   if (run.phase === "Cancelled") return t("builds.word.cancelled")
-  return t(runFinished(run) ? "builds.phasesAllDone" : "builds.phasesNotStarted")
+  return t(run.phase === "Succeeded" ? "builds.phasesAllDone" : "builds.phasesNotStarted")
 }
 
 const barTone = {
@@ -323,17 +332,21 @@ function RowView({ row, finished }: { row: Row; finished: boolean }) {
 function PhaseLog({ phase, finished }: { phase: BuildPhase; finished: boolean }) {
   const t = useT()
   const frame = useRef<HTMLDivElement>(null)
+  const following = useRef(true)
   const rows = rowsOf(t, phase, finished)
   useEffect(() => {
     const el = frame.current
-    if (!el) return
+    if (!el || !following.current) return
     const error = el.querySelector<HTMLElement>("[data-error]")
     if (error) el.scrollTop = error.offsetTop - el.clientHeight / 2
     else if (!finished) el.scrollTop = el.scrollHeight
-  }, [rows.length, finished])
+  }, [phase, finished])
   if (rows.length === 0) return <p className="text-sm text-secondary">{t("builds.noOutput")}</p>
   return (
     <div
+      onScroll={({ currentTarget: el }) => {
+        following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 2
+      }}
       ref={frame}
       className="max-h-120 min-w-0 overflow-auto rounded-xl border border-main bg-card text-xs leading-5"
     >
@@ -492,9 +505,8 @@ export function RunPhases({
   const finished = runFinished(run)
   const [open, setOpen] = useState(newest && (!finished || run.phase === "Failed"))
   const detail = useQuery({
-    ...buildPhasesQuery(project, run.name, run.phase),
+    ...buildPhasesQuery(project, run.name, run.phase, finished),
     enabled: open,
-    refetchInterval: finished ? false : 3_000,
   })
   // Closed details stop polling, so the list's summary is the newer one then.
   return (

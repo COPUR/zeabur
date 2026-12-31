@@ -5,13 +5,13 @@ description: Send a local folder or .zip file to Zeabur Builder to build. Create
 
 In a project, choose **Create service** → **Upload a folder**, drag a folder into the dashed box, then select **Deploy**. The folder uploads immediately, and the first build starts when the upload finishes.
 
-You don't need a Git repository. The browser packages the folder and sends it directly to the cluster's registry. Zeabur OSS doesn't store the folder or put it in a config file, secret, or volume.
+You don't need a Git repository. The browser packages the folder and sends it through Zeabur OSS to the cluster's registry. Zeabur OSS doesn't store the folder or put it in a config file, secret, or volume.
 
 ## Before you begin
 
 - The requirements are the same as for [deploying from Git](./git.mdx): Zeabur Builder and Keel are installed, the chart has `builds.registry` configured, and you have permission to create services and Builds in the project. If components are missing, **Upload a folder** lists them, and clicking it opens the install dialog of the first one in **Cluster** → **Components**.
-- Zeabur Builder must have `registry.tokenKey` configured to issue a temporary upload token. Without it, the upload stops at **Zeabur Builder doesn't allow uploads**.
-- You need permission to read secrets in the project. Zeabur Builder writes the upload token to the `<service-name>-upload` secret. Zeabur OSS reads it with your permissions, not its own.
+- Zeabur Builder must have `registry.tokenSecretRef` configured to issue a temporary upload token. Without it, you see **Couldn't start the upload**.
+- You need permission to read secrets in the project. Zeabur Builder writes the upload token to a secret whose name ends in `-upload`. Zeabur OSS reads it with your permissions, not its own.
 
 ## Create a service
 
@@ -20,13 +20,13 @@ You don't need a Git repository. The browser packages the folder and sends it di
 
 ### Choose a folder
 
-Open **Create service** → **Upload a folder**, then drag a folder into the dashed box or click **Choose folder**. If you already have a `.zip` file, drag it in or click **Choose .zip file**. A `.zip` downloaded from GitHub often has an extra enclosing folder. Zeabur OSS removes it automatically.
+Open **Create service** → **Upload a folder**, then drag a folder into the dashed box or click **Choose folder**. If you have a `.zip`, `.tar.gz`, or `.tgz` file, drag it in or click **Choose .zip or .tar.gz**. Zeabur OSS sends `.tar.gz` and `.tgz` files unchanged. Exclude unwanted files before creating the archive. To use a Dockerfile in the archive, select **Dockerfile** under **Build with** beside the service name. A `.zip` downloaded from GitHub often has an extra enclosing folder. Zeabur OSS removes it automatically.
 
 When packaging the folder:
 
-- Files excluded by `.gitignore` aren't uploaded. A `.gitignore` in a subfolder applies only within that folder. Only the top-level `.dockerignore` is read, and its patterns are relative to the top level, just as in Docker.
+- Files excluded by `.gitignore` aren't uploaded. A `.gitignore` in a subfolder applies only within that folder. Only the top-level `.dockerignore` is read, and its patterns are relative to the top level, just as in Docker. `.dockerignore` and files with `Dockerfile` in the name are uploaded even if it lists them, because the build needs them. An exception such as `!docs/README.md` also works inside an excluded folder.
 - If a `.gitignore`, the `.dockerignore` or a file to upload can't be read, packaging stops and names it. `.gitignore` and `.dockerignore` must be UTF-8 text files.
-- `.git` folders are never uploaded.
+- `.git` and empty folders are never uploaded. If the app needs an empty folder, put a file such as `.gitkeep` in it.
 - The browser can't read file permissions, so files that start with `#!` are marked as executable.
 - A `.zip` made on Linux or macOS keeps its permissions and symbolic links. A link that points outside the folder is refused.
 
@@ -41,25 +41,25 @@ The size limit is 256 MiB compressed and 1 GiB uncompressed. If you exceed eithe
 
 ### Configure the build and runtime
 
-**Name**, **Open to the internet**, **Port**, **Environment variables**, **Build variables**, and **Security** work the same as in [deploying from Git](./git.mdx).
+**Name**, **Open to the internet**, **Port**, **Variables**, **Build variables**, and **Security** work the same as in [deploying from Git](./git.mdx).
 
-Zeabur OSS uses the Dockerfile at the top level of the folder, or Railpack when there is none. To choose yourself, use **Build with** under **More settings**: **Railpack** detects the language, and **Dockerfile** uses the folder's Dockerfile. **Agent**, when the cluster has it set up, has a model write a Dockerfile; see [Build with the agent](./git.mdx#build-with-the-agent). To build a subfolder, enter its path, such as `apps/web`, in **Root directory** under **More settings**.
+Zeabur OSS uses the Dockerfile at the top level of the folder, or Railpack when there is none. To choose yourself, use **Build with** under **More settings**: **Railpack** detects the language, and **Dockerfile** uses the folder's Dockerfile. **Write a Dockerfile with AI** has AI read the folder's code and write one; see [Write a Dockerfile with AI](./git.mdx#write-a-dockerfile-with-ai). To build a subfolder, enter its path, such as `apps/web`, in **Root directory** under **More settings**.
 
 </Step>
 <Step>
 
 ### Deploy
 
-Select **Deploy**. The service's page opens, and its **Deployments** tab shows the upload progress: getting permission, uploading, and starting the build. Keep the page open until the upload finishes.
+Select **Deploy**. The service's page opens, and its **Deployments** tab shows the upload progress. Keep the page open until the upload finishes.
 
-After the build succeeds, Keel updates the service to use the new image. **Auto-deploy new builds** is on by default.
+After the build succeeds, Keel updates the service to use the new image. **Auto-deploy new builds** is on by default. If several sources build the same image, see [choosing a source and automatic deployment](./git.mdx#new-commits-and-automatic-deployment).
 
 </Step>
 </Steps>
 
 ## Upload a new version
 
-In the service's **Deployments** tab, click **Upload a folder** and choose the updated folder. Zeabur OSS reuses the service's build method and settings.
+In the service's **Deployments** tab, click **Upload a folder**, choose the updated folder, then click **Upload**. Zeabur OSS reuses the service's build method and settings.
 
 ## Upload with zeaburctl
 
@@ -69,7 +69,7 @@ Use [`zeaburctl up`](../reference/zeaburctl.mdx#up) from a terminal or script wi
 zeaburctl up ./site --project shop --service site
 ```
 
-If the service doesn't exist, the command creates it. In scripts or CI, `--service` is required, and so is `--project` unless the kubeconfig context sets a namespace. The project must already exist. To upload from GitHub Actions with an API token, see [Connect from your computer or CI](./from-outside.mdx#connect-from-ci).
+If the service doesn't exist, the command asks before it creates one; `--yes` skips the question. In scripts or CI, give `--service`, `--yes` for a new service, and `--project` when the kubeconfig context sets no namespace and there are several projects. The project must already exist. To upload from GitHub Actions with an API token, see [Connect from your computer or CI](./from-outside.mdx#connect-from-ci).
 
 ## Check the result
 
@@ -80,7 +80,7 @@ kubectl -n shop get build site
 kubectl -n shop get buildruns
 ```
 
-The Build's `SOURCE` is `Archive`, and its `REVISION` is the digest of the uploaded content. After the BuildRun's `PHASE` becomes `Succeeded`, the Deployment's image changes to a tag in the form `archive-<time>-<digest first 7 characters>`.
+The Build's `SOURCE` is `Archive`, and its `REVISION` is the digest of the content of its latest successful build. After the BuildRun's `PHASE` becomes `Succeeded`, the Deployment's image changes to a tag in the form `archive-<time>-<digest first 7 characters>`.
 
 ## Do the same with kubectl
 
@@ -93,13 +93,10 @@ metadata:
   name: site
   labels:
     app.kubernetes.io/name: site
-  annotations:
-    builder.zeabur.com/upload-token-request: u1
 spec:
   builderRef: railpack
   source:
     type: archive
-    archive: {}
   output:
     image: zot.zot.svc:5000/shop/site
   notify:
@@ -107,35 +104,52 @@ spec:
       url: http://keel.keel.svc.cluster.local:9300/v1/webhooks/native
 ```
 
-You can choose any value for the `builder.zeabur.com/upload-token-request` annotation. Each time you set a new value, Zeabur Builder issues a new token, writes it to the `<service-name>-upload` secret, and keeps it valid for 15 minutes. Next, use [ORAS](https://oras.land) to push the folder to the registry, then write the digest to the Build:
+Then create a BuildRun. It waits for the folder for 15 minutes, and its `status.upload` says where to push the folder and which secret has the token. Push the folder with [ORAS](https://oras.land), and the build starts a few seconds later:
 
 ```sh
-kubectl -n shop wait build/site --for=jsonpath='{.status.uploadToken.request}'=u1
+run=$(kubectl -n shop create -o name -f - <<'EOF'
+apiVersion: builder.zeabur.com/v1alpha1
+kind: BuildRun
+metadata:
+  generateName: site-
+spec:
+  buildRef: site
+EOF
+)
+kubectl -n shop wait "$run" --for=jsonpath='{.status.upload.image}' --timeout=1m
+image=$(kubectl -n shop get "$run" -o jsonpath='{.status.upload.image}')
+secret=$(kubectl -n shop get "$run" -o jsonpath='{.status.upload.secretName}')
 printf '{"auths":{"localhost:5000":{"registrytoken":"%s"}}}' \
-  "$(kubectl -n shop get secret site-upload -o jsonpath='{.data.token}' | base64 -d)" > auth.json
-kubectl -n zot get secret zot-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+  "$(kubectl -n shop get secret "$secret" -o jsonpath='{.data.token}' | base64 -d)" > auth.json
+kubectl -n builder-system get secret registry-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
 kubectl -n zot port-forward svc/zot 5000:5000 &
 tar -czf source.tar.gz -C ./site .
 oras push --registry-config auth.json --ca-file ca.crt --plain-http=false \
-  localhost:5000/shop/site/source:upload-1 \
+  "localhost:5000/${image#*/}" \
   --artifact-type application/vnd.zeabur.source.v1+tar \
   source.tar.gz:application/vnd.oci.image.layer.v1.tar+gzip
-kubectl -n shop patch build site --type=merge \
-  -p '{"spec":{"source":{"archive":{"digest":"sha256:<oras digest printed by oras>"}}}}'
 ```
 
-To upload a new version, change the annotation value, push the new content, then update `digest`. The web interface and `zeaburctl up` apply `.gitignore`, `.dockerignore`, and size limits for you. When packaging the folder yourself, exclude files you don't need. See the [Zeabur Builder documentation](https://oss.zeabur.com/docs/builder/builds/archive-source) for the upload format and limits.
+To upload a new version, create another BuildRun and push again. The web interface and `zeaburctl up` apply `.gitignore`, `.dockerignore`, and size limits for you. When packaging the folder yourself, exclude files you don't need. See the [Zeabur Builder documentation](https://oss.zeabur.com/docs/builder/builds/archive-source) for the upload format and limits.
 
 ## When an upload gets stuck
 
+While the service waits for a folder, no build is running. If the upload ends early, send the whole folder again. If the registry stops responding, check its availability before retrying.
+
 | What you see | What to do next |
 | --- | --- |
-| **Waiting for folder** | The upload hasn't started, or the page was closed during the upload. Click **Upload a folder** in **Deployments**. |
-| **Zeabur Builder doesn't allow uploads** | Check that Zeabur Builder has `registry.tokenKey` configured and that you can read the `<service-name>-upload` secret. |
-| **Folder upload failed** | Click **Try again**. Tokens expire after 15 minutes, so Zeabur OSS requests a new one. |
-| **Folder uploaded, but the build hasn't started** | Click **Try again**. If it still fails, check the Build's status in **Deployments**. |
+| **Waiting for upload** | The upload hasn't started, or the page was closed during the upload. Click **Upload a folder** in **Deployments**. |
+| **Couldn't start the upload.** | Read the reason under it. If Zeabur Builder didn't get ready for the folder, check that it has `registry.tokenSecretRef` configured. |
+| **Couldn't upload the folder.** | Check that you can read secrets in the project, then click **Try again**. Tokens expire after 15 minutes, so each try gets a new one. |
+| **No folder arrived within 15 minutes.** | The page was closed during the upload, or the connection was lost. Upload the folder again. |
 | The build reports that the source couldn't be found | The registry may have removed the uploaded content. By default, the registry keeps only the 20 most recent uploads for each service. Upload the folder again. |
 
 ## Delete a service
 
-Deleting a service also deletes its Build. Zeabur Builder removes the service's uploaded content from the registry.
+When you delete a service, you choose whether to delete its Build too, unless another service uses it. If you delete the Build, Zeabur Builder removes the service's uploaded content from the registry.
+
+If you have removed Zeabur Builder or the registry, nothing deletes the images, so the Build stays. Delete it with the command below. The images stay in the registry:
+
+```sh
+kubectl -n shop patch build site --type=merge -p '{"metadata":{"finalizers":null}}'
+```

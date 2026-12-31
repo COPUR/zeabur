@@ -4,6 +4,7 @@ import {
   candidates,
   connectChanges,
   connected,
+  connectionImports,
   databaseOfEnv,
   disconnectChange,
   disconnectReader,
@@ -11,7 +12,6 @@ import {
   nameProblem,
   namesOf,
   pendingDatabase,
-  readersOf,
   suggestedName,
   variablesFor,
   type Target,
@@ -56,19 +56,57 @@ const literal = (name: string, value: string) =>
 const fromSecret = (name: string, secret: string, key: string) =>
   ({ name, source: { kind: "Secret", name: secret, key } }) as Env
 
-const web = (env: Env[] = [], containers = 1): Target => ({
+type Import = Target["containers"][number]["importedEnv"][number]
+
+const web = (
+  env: Env[] = [],
+  containers = 1,
+  imports: Pick<Import, "source" | "prefix" | "keys">[] = [],
+): Target => ({
   kind: "Deployment",
   name: "web",
   containers: Array.from({ length: containers }, (_, i) => ({
     name: i === 0 ? "web" : `side-${i}`,
     env: i === 0 ? env : [],
+    importedEnv: i === 0 ? imports : [],
   })) as Target["containers"],
 })
 
 describe("connecting a database to a service", () => {
+  test("imported names are allowed but never suggested", () => {
+    const target = web([], 1, [
+      { source: { kind: "Secret", name: "defaults" }, keys: ["DATABASE_URL"] },
+      { source: { kind: "ConfigMap", name: "app" }, prefix: "PG_MAIN_", keys: ["PGHOST"] },
+    ])
+    expect(suggestedName(postgres, [target], true)).toBe("PG_MAIN_2_DATABASE_URL")
+    expect(nameProblem(postgres, [target], "DATABASE_URL")).toBeUndefined()
+  })
+
+  test("the last import wins and unread names stay unknown", () => {
+    const source = { kind: "ConfigMap", name: "app" } as const
+    const hidden = { kind: "Secret", name: "hidden" } as const
+    const target = web([], 1, [
+      { source: { kind: "Secret", name: "defaults" }, keys: ["DATABASE_URL"] },
+      { source, prefix: "DATABASE_", keys: ["URL"] },
+      { source: hidden },
+    ])
+    const imports = connectionImports(target)
+    expect(imports.names.get("DATABASE_URL")).toEqual(source)
+    expect(imports.unknown).toEqual([hidden])
+    const explicit = web([literal("DATABASE_URL", "local")], 1, [
+      { source, keys: ["DATABASE_URL"] },
+    ])
+    expect(connectionImports(explicit).names.has("DATABASE_URL")).toBe(false)
+    expect(nameProblem(postgres, [explicit], "DATABASE_URL")?.kind).toBe("taken")
+  })
+
   test("PostgreSQL gives DATABASE_URL from the uri key, and PG* on request", () => {
     expect(variablesFor(postgres, web())).toEqual([
-      { op: "set", name: "DATABASE_URL", valueFrom: { secretName: "pg-main-app", key: "uri" } },
+      {
+        op: "set",
+        name: "DATABASE_URL",
+        valueFrom: { secretKeyRef: { name: "pg-main-app", key: "uri" } },
+      },
     ])
     const names = variablesFor(postgres, web(), { extras: true }).map((e) => e.name)
     expect(names).toEqual([
@@ -86,7 +124,7 @@ describe("connecting a database to a service", () => {
       {
         op: "set",
         name: "MONGOPASSWORD",
-        valueFrom: { secretName: "mongo-custom-user-secret", key: "app" },
+        valueFrom: { secretKeyRef: { name: "mongo-custom-user-secret", key: "app" } },
       },
       {
         op: "set",
@@ -103,8 +141,9 @@ describe("connecting a database to a service", () => {
     )
     expect(names[0]).toBe("PG_MAIN_DATABASE_URL")
     expect(names[1]).toBe("PG_MAIN_PGHOST")
-    expect(variablesFor(mongo, web([literal("MONGO_URL", "x")]))[1]?.value).toContain(
-      "$(MONGO_MONGOPASSWORD)",
+    expect(variablesFor(mongo, web([literal("MONGO_URL", "x")]))[1]).toHaveProperty(
+      "value",
+      expect.stringContaining("$(MONGO_MONGOPASSWORD)"),
     )
   })
 
@@ -122,7 +161,7 @@ describe("connecting a database to a service", () => {
     const [password, url] = variablesFor(mongo, web(), { name: "SESSIONS_URL" })
     expect(password?.name).toBe("SESSIONS_MONGOPASSWORD")
     expect(url?.name).toBe("SESSIONS_URL")
-    expect(url?.value).toContain("$(SESSIONS_MONGOPASSWORD)@")
+    expect(url).toHaveProperty("value", expect.stringContaining("$(SESSIONS_MONGOPASSWORD)@"))
     expect(namesOf(mongo, "MONGO_URL").password).toBe("MONGOPASSWORD")
     expect(namesOf(mongo, "DB").password).toBe("DB_MONGOPASSWORD")
   })
@@ -203,6 +242,44 @@ describe("connecting a database to a service", () => {
     expect(disconnection("MONGOPASSWORD", env, [postgres, mongo])).toEqual(both)
   })
 
+  test("a renamed URL keeps its password", () => {
+    const env = [
+      fromSecret("MONGOPASSWORD", "mongo-custom-user-secret", "app"),
+      literal("MONGO_URL", "$(MONGOPASSWORD)"),
+    ]
+    expect(
+      disconnection(
+        "MONGO_URL",
+        env,
+        [mongo],
+        [
+          { op: "remove", name: "MONGO_URL" },
+          { op: "set", name: "DB_URL", value: "$(MONGOPASSWORD)" },
+        ],
+      )?.names,
+    ).toEqual(["MONGO_URL"])
+  })
+
+  test("only later readers in the edited list keep the password", () => {
+    const env = [
+      literal("EARLY", "$(MONGOPASSWORD)"),
+      fromSecret("MONGOPASSWORD", "mongo-custom-user-secret", "app"),
+      literal("MONGO_URL", "$(MONGOPASSWORD)"),
+      literal("COPY", "$(MONGOPASSWORD)"),
+    ]
+    expect(
+      disconnection(
+        "MONGO_URL",
+        env,
+        [mongo],
+        [
+          { op: "remove", name: "MONGO_URL" },
+          { op: "set", name: "COPY", value: "$$(MONGOPASSWORD)" },
+        ],
+      )?.names,
+    ).toEqual(["MONGOPASSWORD", "MONGO_URL"])
+  })
+
   test("a password another URL still reads stays", () => {
     const env = [
       fromSecret("MONGOPASSWORD", "mongo-custom-user-secret", "app"),
@@ -277,73 +354,12 @@ describe("connecting a database to a service", () => {
   })
 })
 
-describe("which services use a database or store", () => {
-  const service = (env: Env[], more: Partial<Service> = {}) =>
-    ({ ...web(env), id: "Deployment/web", ...more }) as Service
-  const namesIn = (env: Env[], database: Parameters<typeof readersOf>[1] = postgres) =>
-    readersOf([service(env)], database).flatMap((r) => r.parts.flatMap((p) => p.names))
-
-  test("every variable that reads its Secret or its address, and nothing else", () => {
-    expect(
-      namesIn([
-        fromSecret("DATABASE_URL", "pg-main-app", "uri"),
-        literal("PGHOST_PORT", "pg-main-rw.shop.svc:5432"),
-        literal("JDBC", "jdbc:postgresql://pg-main-rw.shop.svc.cluster.local:5432/app"),
-        literal("SHORT", "postgres://app@pg-main-rw:5432/app"),
-        literal("COPY", "$(DATABASE_URL)?sslmode=disable"),
-        literal("OTHER_PORT", "pg-main-rw.shop.svc:54321"),
-        literal("OTHER_PROJECT", "pg-main-rw.lab.svc:5432"),
-        literal("OTHER_NAME", "old-pg-main-rw.shop.svc:5432"),
-        fromSecret("TOKEN", "github", "token"),
-      ]),
-    ).toEqual(["DATABASE_URL", "PGHOST_PORT", "JDBC", "SHORT", "COPY"])
-  })
-
-  test("a service that reads neither does not use it", () => {
-    expect(readersOf([service([literal("PORT", "8080")])], postgres)).toEqual([])
-  })
-
-  test("the region and bucket beside an S3 key go with it, others stay", () => {
-    const store = pendingObjectStorage(newObjectStorage(), "shop")
-    expect(
-      namesIn(
-        [
-          literal("S3_ENDPOINT", "http://files-s3.shop.svc:8333"),
-          fromSecret("S3_ACCESS_KEY_ID", "files-app", "accessKey"),
-          fromSecret("S3_SECRET_ACCESS_KEY", "files-app", "secretKey"),
-          literal("S3_REGION", "us-east-1"),
-          literal("S3_BUCKET", "uploads"),
-          literal("BACKUP_S3_BUCKET", "elsewhere"),
-        ],
-        store,
-      ),
-    ).toEqual(["S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_REGION", "S3_BUCKET"])
-  })
-
-  test("the password that another database's address shares stays with that one", () => {
-    const restored = {
-      ...postgres,
-      name: "pg-restored",
-      connection: { ...postgres.connection, host: "pg-restored-rw.shop.svc" },
-    } as Database
-    const env = [
-      fromSecret("PGPASSWORD", "pg-main-app", "password"),
-      literal("DATABASE_URL", "postgresql://app:$(PGPASSWORD)@pg-restored-rw.shop.svc:5432/app"),
-    ]
-    expect(readersOf([service(env)], postgres, [restored])).toEqual([])
-    const [reader] = readersOf([service(env)], restored, [postgres])
-    expect(reader?.parts[0]?.names).toEqual(["PGPASSWORD", "DATABASE_URL"])
-  })
-
-  test("disconnecting removes those variables and leaves the rest", () => {
-    const [reader] = readersOf(
-      [service([fromSecret("DATABASE_URL", "pg-main-app", "uri"), literal("PORT", "8080")])],
-      postgres,
-    )
-    expect(reader && JSON.stringify(disconnectReader(reader))).toContain(
-      '[{"op":"remove","name":"DATABASE_URL"}]',
-    )
-  })
+test("disconnecting a service removes the variables that read the database and leaves the rest", () => {
+  const workload = { kind: "Deployment", name: "web" } as const
+  const parts = [{ container: "web", variables: ["DATABASE_URL"] }]
+  expect(disconnectReader(web(), { workload, parts })).toEqual([
+    { op: "env", workload, changes: [{ op: "remove", name: "DATABASE_URL" }] },
+  ])
 })
 
 describe("connecting MySQL, MariaDB and Dragonfly", () => {
@@ -353,7 +369,7 @@ describe("connecting MySQL, MariaDB and Dragonfly", () => {
       {
         op: "set",
         name: "MYSQLPASSWORD",
-        valueFrom: { secretName: "orders-app", key: "password" },
+        valueFrom: { secretKeyRef: { name: "orders-app", key: "password" } },
       },
       {
         op: "set",
@@ -362,7 +378,8 @@ describe("connecting MySQL, MariaDB and Dragonfly", () => {
       },
     ])
     const maria = pendingDatabase({ ...newDatabase("mariadb", 1), members: 2 }, "shop")
-    expect(variablesFor(maria, web()).at(-1)?.value).toBe(
+    expect(variablesFor(maria, web()).at(-1)).toHaveProperty(
+      "value",
       "mysql://app:$(MYSQLPASSWORD)@mariadb-primary.shop.svc:3306/app",
     )
     const cache = pendingDatabase(newDatabase("dragonfly", 1), "shop")
@@ -370,7 +387,7 @@ describe("connecting MySQL, MariaDB and Dragonfly", () => {
       {
         op: "set",
         name: "CACHE_REDIS_PASSWORD",
-        valueFrom: { secretName: "dragonfly-auth", key: "password" },
+        valueFrom: { secretKeyRef: { name: "dragonfly-auth", key: "password" } },
       },
       {
         op: "set",
@@ -391,12 +408,12 @@ describe("connecting object storage", () => {
       {
         op: "set",
         name: "S3_ACCESS_KEY_ID",
-        valueFrom: { secretName: "files-app", key: "accessKey" },
+        valueFrom: { secretKeyRef: { name: "files-app", key: "accessKey" } },
       },
       {
         op: "set",
         name: "S3_SECRET_ACCESS_KEY",
-        valueFrom: { secretName: "files-app", key: "secretKey" },
+        valueFrom: { secretKeyRef: { name: "files-app", key: "secretKey" } },
       },
       { op: "set", name: "S3_REGION", value: "us-east-1" },
       { op: "set", name: "S3_BUCKET", value: "uploads" },

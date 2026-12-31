@@ -4,8 +4,7 @@
 //! A record is two writes of the plan, before the template's objects: the Secret, then the index.
 //! The index is a [conditional write], so of two upgrades planned from one revision the second is
 //! refused before it touches a workload. An apply that stops after the index leaves the revision
-//! active and partly applied. The plan of what is left ([`recorded`]) is of that same revision,
-//! and the next upgrade or rollback starts from it.
+//! active and partly applied, and the next upgrade or rollback starts from it.
 //!
 //! [conditional write]: https://kubernetes.io/docs/reference/using-api/api-concepts/#updates-to-existing-resources
 #![expect(
@@ -24,10 +23,9 @@ use zeabur_catalog::templates::{INSTANCE_LABEL, annotate};
 use zeabur_catalog::{Catalog, Rendered};
 use zeabur_core::problem::{Kind, Problem};
 use zeabur_kube::k8s_openapi::api::core::v1::{ConfigMap, Secret};
-use zeabur_kube::{
-    Cluster, ClusterError, ClusterExt as _, DynamicObject, ObjectTarget, WriteRequest,
-};
-use zeabur_plan::{Change, PlanRequest, PlannedObject, ResumedObject, Target, Write};
+use zeabur_kube::{Cluster, ClusterError, ClusterExt as _, DynamicObject, ObjectTarget};
+use zeabur_plan::json::{replace, test};
+use zeabur_plan::{Change, PlanRequest, PlannedObject, Target, Write};
 use zeabur_release::{
     Base, Identity, Index, Overlay, ReleaseError as Error, Revision, TYPE, checksum,
 };
@@ -130,27 +128,13 @@ impl Candidate {
     }
 }
 
-/// Whether the apply that `resume` is of wrote the index, which is now `held`.
-fn recorded(id: &Identity, held: Option<&DynamicObject>, resume: &[ResumedObject]) -> bool {
-    let Some(uid) = held.and_then(|h| h.metadata.uid.as_ref()) else {
-        return false;
-    };
-    let index = target(id, None);
-    resume.iter().any(|o| {
-        o.done
-            && o.target.kind == index.kind
-            && o.target.name == index.name
-            && o.uid.as_ref() == Some(uid)
-    })
-}
-
 /// The Secret that holds revision `n`.
 fn secret(id: &Identity, n: u32, encoded: &[u8]) -> (ObjectTarget, Write) {
     let t = target(id, Some(n));
     let body = json!({"apiVersion":"v1","kind":"Secret","type":TYPE,"immutable":true,
         "metadata":{"namespace":id.project,"name":t.name,"labels":{(OWNER):id.name()}},
         "data":{"release":STANDARD.encode(encoded)}});
-    (t, Write::Create { body })
+    (t, Write::create(body))
 }
 
 /// The write that takes the index from `held` to `index`.
@@ -170,16 +154,14 @@ fn indexed(
         Write::patch(
             held.metadata.uid.as_deref(),
             vec![
-                json!({"op":"test","path":"/metadata/resourceVersion","value":version}),
-                json!({"op":"replace","path":"/data/index","value":value}),
+                test("/metadata/resourceVersion", json!(version)),
+                replace("/data/index", json!(value)),
             ],
         )
     } else {
-        Write::Create {
-            body: json!({"apiVersion":"v1","kind":"ConfigMap",
-                "metadata":{"namespace":id.project,"name":t.name,"labels":{(OWNER):id.name()}},
-                "data":{"index":value}}),
-        }
+        Write::create(json!({"apiVersion":"v1","kind":"ConfigMap",
+            "metadata":{"namespace":id.project,"name":t.name,"labels":{(OWNER):id.name()}},
+            "data":{"index":value}}))
     };
     Ok((t, write))
 }
@@ -192,13 +174,21 @@ async fn tried(
     write: Write,
     held: Option<&DynamicObject>,
 ) -> Result<Option<PlannedObject>, ApiError> {
-    let request = WriteRequest {
-        dry_run: true,
-        ..zeabur_apply::request(&t, &write)
-    };
+    let request = zeabur_apply::trial(&zeabur_apply::request(&t, &write));
     let answer = match cluster.write(&request).await {
         Ok(written) => written.object.ok_or_else(invalid)?,
         Err(ClusterError::Status(status)) if status.reason == "AlreadyExists" => return Ok(None),
+        Err(e) if t.kind == "ConfigMap" => {
+            let problem = zeabur_apply::refusals::refused(
+                cluster,
+                "release index",
+                &request,
+                e,
+                &zeabur_apply::redact::SecretValues::default(),
+            )
+            .await;
+            return Err(ApiError::from(problem));
+        }
         Err(e) => {
             // Admission errors may quote the entire Secret. Preserve the error kind only.
             let problem = e.into_problem("release record");
@@ -230,6 +220,7 @@ async fn tried(
         write,
         change: None,
         warnings: Vec::new(),
+        waits: false,
         raw_before: None,
         fills: Vec::new(),
         after_from_dry_run: false,
@@ -321,20 +312,24 @@ pub(in crate::projects) async fn current(
     Ok(Some((index, object)))
 }
 
+fn creates_secret(change: &Change) -> bool {
+    matches!(zeabur_plan::created_object(change), Some(Ok(object))
+        if object.get("kind").and_then(Value::as_str) == Some("Secret"))
+}
+
 pub(super) async fn prepare(
     cluster: &dyn Cluster,
     catalog: &Catalog,
     project: &str,
     issuer: Option<&str>,
     request: &PlanRequest,
-    resume: &[ResumedObject],
 ) -> Result<Option<Candidate>, ApiError> {
     if !requested(request) {
         return Ok(None);
     }
     let (template, revision, domain, inputs, expected, restore, edits) =
         match request.changes.as_slice() {
-            [prefix @ .., Change::Template(t)] if prefix.iter().all(|c|matches!(c, Change::Create{object,..} if object.get("kind").and_then(Value::as_str)==Some("Secret"))) => (
+            [prefix @ .., Change::Template(t)] if prefix.iter().all(creates_secret) => (
                 &t.template,
                 &t.revision,
                 t.domain.as_deref(),
@@ -358,23 +353,17 @@ pub(super) async fn prepare(
         .template(template)
         .map_err(|e| templates::problem(&e, 0, template))?;
     let (rendered, _) = templates::render(catalog, &offered, project, issuer, domain, inputs, 0)?;
+    let instance = rendered.labels.get(INSTANCE_LABEL).ok_or_else(invalid)?;
     let id = Identity {
         project: project.to_owned(),
         template: template.clone(),
-        instance: rendered
-            .labels
-            .get(INSTANCE_LABEL)
-            .ok_or_else(invalid)?
-            .clone(),
+        instance: instance.clone(),
     };
-    let held = current(cluster, &id).await?;
-    let (mut index, held) = held.map_or_else(
-        || (Index::default(), None),
-        |(index, object)| (index, Some(object)),
-    );
-    let recorded = recorded(&id, held.as_ref(), resume);
+    let (mut index, held) = current(cluster, &id)
+        .await?
+        .map_or_else(Default::default, |(index, object)| (index, Some(object)));
     let active = expected.unwrap_or(index.active);
-    if index.active != active && !recorded {
+    if index.active != active {
         return Err(error(Error::Stale));
     }
     let base = snapshot(&rendered, revision, domain, inputs)?;
@@ -400,10 +389,6 @@ pub(super) async fn prepare(
         let encoded = record.encode().map_err(error)?;
         Ok((record, encoded))
     };
-    if recorded {
-        let (record, encoded) = revision(index.active)?;
-        return already_recorded(&index, &record, &encoded, &rendered).map(Some);
-    }
     let mut numbers = (0..NUMBERS).filter_map(|n| active.checked_add(1 << n));
     let (number, record, encoded, saved) = loop {
         let number = numbers.next().ok_or_else(invalid)?;
@@ -423,24 +408,6 @@ pub(super) async fn prepare(
         objects: marked(&record, &rendered, number, digest)?,
         record: vec![saved, indexed],
     }))
-}
-
-/// The active revision of `index`, which the stopped apply recorded: only its objects are left.
-fn already_recorded(
-    index: &Index,
-    record: &Revision,
-    encoded: &[u8],
-    rendered: &Rendered,
-) -> Result<Candidate, ApiError> {
-    let digest = checksum(encoded);
-    // Another upgrade recorded the active revision since.
-    if index.history.get(&index.active) != Some(&digest) {
-        return Err(error(Error::Stale));
-    }
-    Ok(Candidate {
-        objects: marked(record, rendered, index.active, digest)?,
-        record: Vec::new(),
-    })
 }
 
 /// The objects `record` asks for, each marked as revision `number` and still the object the

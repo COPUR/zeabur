@@ -1,9 +1,13 @@
 import type { Schemas } from "@/api/client"
 
-/** `namespace/name/listener` as the Select keeps it. */
-export function parentOf(value: string): Schemas.GatewayParent | undefined {
+/** The route for `value`, a listener as the Select keeps it (`namespace/name/listener`), or an
+ * Ingress for none. */
+export function routeChoice(value: string, issuer: string): Schemas.DomainRoute {
   const [namespace, name, sectionName] = value.split("/")
-  return namespace && name ? { namespace, name, sectionName } : undefined
+  if (namespace && name) return { type: "gateway", namespace, name, sectionName }
+  return issuer
+    ? { type: "ingress", certificate: { type: "issuer", name: issuer } }
+    : { type: "ingress" }
 }
 
 /** Whether a listener's hostname (absent: any) can serve `host`, as Gateway API matches them: a

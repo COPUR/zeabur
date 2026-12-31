@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process"
+import { writeFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import type { Page } from "@playwright/test"
+import type { Page, TestInfo } from "@playwright/test"
 
-import type { ObjectList, ProjectDatabases, ProjectDocument } from "../../src/api/zeabur.ts"
-import { expect, test } from "../fixtures.ts"
+import { claims, databases, projectDocument } from "../api.ts"
+import { present } from "../present.ts"
+import { expect, openMore, pageBar, test } from "../fixtures.ts"
 import { deployForm, invite, member, planAndApply, signInAdmin, toast } from "./members.ts"
 
 // Databases by role: a Developer creates a database, backs it up to S3 and restores the backup into
@@ -70,17 +72,19 @@ interface Engine {
   /** Its operator backs it up only on its schedule. */
   scheduleOnly?: boolean
   /** What its claims' names start with. */
-  claims: string
+  claims: (name: string) => string
   /** The command that runs `script` in the server's container of the database `name`. */
   shell: (name: string, script: string, login: Login) => string[]
   /** The script that writes the row `text`, and the one that prints it. */
   write: (text: string) => string
+  update: (text: string) => string
   read: string
 }
 const sql = {
   // MOCO's `mysql` starts with `autocommit=0`.
   write: (text: string) =>
     `CREATE TABLE notes (body varchar(80)); BEGIN; INSERT INTO notes VALUES ('${text}'); COMMIT;`,
+  update: (text: string) => `BEGIN; UPDATE notes SET body = '${text}'; COMMIT;`,
   read: "SELECT body FROM notes;",
 }
 const engines: Engine[] = [
@@ -99,7 +103,7 @@ const engines: Engine[] = [
       metadata: { name: `${postgres}-viewer` },
       spec: { cluster: { name: postgres } },
     },
-    claims: `${postgres}-`,
+    claims: (name) => `${name}-`,
     shell: (name, script, { database }) => [
       `${name}-1`,
       "-c",
@@ -130,7 +134,7 @@ if (env("ZEABUR_E2E_MONGODB") === "1")
       metadata: { name: `${mongo}-viewer` },
       spec: { clusterName: mongo, storageName: "backups" },
     },
-    claims: `mongod-data-${mongo}-`,
+    claims: (name) => `mongod-data-${name}-`,
     shell: (name, script, { user, password }) => {
       const login = ["-u", user, "-p", password, "--authenticationDatabase", "admin"]
       return [
@@ -146,6 +150,7 @@ if (env("ZEABUR_E2E_MONGODB") === "1")
       ]
     },
     write: (text) => `db.notes.insertOne({ body: "${text}" })`,
+    update: (text) => `db.notes.updateOne({}, { $set: { body: "${text}" } })`,
     read: "print(db.notes.findOne()?.body)",
   })
 if (env("ZEABUR_E2E_MYSQL") === "1")
@@ -165,7 +170,7 @@ if (env("ZEABUR_E2E_MYSQL") === "1")
       metadata: { name: `${mysql}-viewer` },
       spec: {},
     },
-    claims: `mysql-data-moco-${mysql}-`,
+    claims: (name) => `mysql-data-moco-${name}-`,
     shell: (name, script, { user, password, database }) => {
       const client = ["mysql", "-h", "127.0.0.1", "--get-server-public-key", "-u", user]
       const run = ["env", `MYSQL_PWD=${password}`, ...client, database, "-Ne", script]
@@ -182,7 +187,7 @@ if (env("ZEABUR_E2E_MARIADB") === "1")
     variable: `${prefix}_MARIADB_DATABASE_URL`,
     variables: [`${prefix}_MARIADB_MYSQLPASSWORD`, `${prefix}_MARIADB_DATABASE_URL`],
     resource: { group: "k8s.mariadb.com", version: "v1alpha1", resource: "mariadbs" },
-    claims: `storage-${mariadb}-`,
+    claims: (name) => `storage-${name}-`,
     location: `s3://backups/${mariadb}`,
     backup: {
       apiVersion: "k8s.mariadb.com/v1alpha1",
@@ -206,19 +211,6 @@ const clockIn = (page: Page, minutes: number) =>
     return [at.getHours(), at.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":")
   }, minutes)
 
-/** The project's claims whose names start with `prefix`. */
-async function claimsOf(page: Page, prefix: string): Promise<string[]> {
-  const response = await page.request.get(
-    `/api/v1/projects/${encodeURIComponent(project)}/objects?kinds=core/persistentvolumeclaims`,
-  )
-  expect(response.status()).toBe(200)
-  const list = (await response.json()) as ObjectList
-  return list.items
-    .filter((k) => k.group === "" && k.resource === "persistentvolumeclaims")
-    .flatMap((k) => k.items.map((i) => i.name))
-    .filter((name) => name.startsWith(prefix))
-}
-
 const kubectl = async (args: string[]) =>
   (
     await promisify(execFile)("kubectl", ["-n", project, ...args], { timeout: 60_000 })
@@ -227,8 +219,7 @@ const kubectl = async (args: string[]) =>
 /** Runs `script` in the server of the database `name` of `db`'s engine, as the user its services
  * connect as; what it prints. */
 async function run(page: Page, db: Engine, name: string, script: string): Promise<string> {
-  const answer = await page.request.get(`/api/v1/projects/${encodeURIComponent(project)}/databases`)
-  const { items } = (await answer.json()) as ProjectDatabases
+  const items = await databases(page, project)
   const connection = items.find((d) => d.kind === db.kind && d.name === name)?.connection
   if (!connection) throw new Error(`no connection of ${name}`)
   const { secretName, usernameKey, passwordKey, username, database } = connection
@@ -244,6 +235,106 @@ async function run(page: Page, db: Engine, name: string, script: string): Promis
   return kubectl(["exec", ...db.shell(name, script, login)])
 }
 
+/** Waits for the restore into the MongoDB database `copy` and, when it failed, starts it again as
+ * the page offers. The Percona operator may start the first one before the new database's backup
+ * agent listens, and gives up: https://github.com/zeabur-oss/zeabur/issues/2293 */
+async function restoreAgainIfFailed(page: Page, copy: string) {
+  type Attempt = {
+    metadata: { uid: string }
+    spec: { clusterName: string }
+    status?: { state?: string }
+  }
+  const seen = new Set<string>()
+  for (let tries = 0; tries <= 3; tries++) {
+    let state: string | undefined
+    await expect
+      .poll(
+        async () => {
+          const raw = await kubectl([
+            "get",
+            "perconaservermongodbrestores.psmdb.percona.com",
+            "-o",
+            "json",
+          ])
+          const { items } = JSON.parse(raw) as { items: Attempt[] }
+          const next = items.find((r) => r.spec.clusterName === copy && !seen.has(r.metadata.uid))
+          state = next?.status?.state
+          if (!next || !state || !["ready", "error", "rejected"].includes(state)) return false
+          seen.add(next.metadata.uid)
+          return true
+        },
+        { timeout: 300_000 },
+      )
+      .toBe(true)
+    if (state === "ready") return
+    if (tries === 3) throw new Error("MongoDB restore ended with " + state)
+    await page.reload()
+    const note = page.getByRole("note").filter({ hasText: "couldn't be restored" })
+    await note.getByRole("button", { name: "Try again" }).click()
+    await apply(page, `Restore the backup into ${copy} again`)
+  }
+}
+
+/** Restores the MariaDB `copy` once more, with the Job that loads its users started before the
+ * restore: the restore cannot start until the Secret of its S3 keys exists. The row the app user
+ * then reads. */
+async function restoreAfterItsUsersJob(page: Page, db: Engine, copy: string, info: TestInfo) {
+  interface S3 {
+    accessKeyIdSecretKeyRef: { name: string }
+    secretAccessKeySecretKeyRef: { name: string }
+  }
+  const read = async <T>(kind: string, name: string) =>
+    (JSON.parse(await kubectl(["get", kind, name, "-o", "json"])) as { spec: T }).spec
+  const create = async (kind: string, name: string, rest: object, apiVersion: string) => {
+    const file = info.outputPath(`${name}-${kind}.json`)
+    await writeFile(file, JSON.stringify({ apiVersion, kind, metadata: { name }, ...rest }))
+    await kubectl(["create", "-f", file])
+  }
+  const operator = "k8s.mariadb.com/v1alpha1"
+  const name = `late-${db.name}`
+  const users = `${name}-load-users`
+
+  const spec = await read<{ bootstrapFrom: { s3: S3 } }>("mariadbs.k8s.mariadb.com", copy)
+  const { s3: bucket } = spec.bootstrapFrom
+  bucket.accessKeyIdSecretKeyRef = { ...bucket.accessKeyIdSecretKeyRef, name }
+  bucket.secretAccessKeySecretKeyRef = { ...bucket.secretAccessKeySecretKeyRef, name }
+  const job = await read<{ mariaDbRef: object; sqlConfigMapKeyRef?: object }>(
+    "sqljobs.k8s.mariadb.com",
+    `${copy}-load-users`,
+  )
+  delete job.sqlConfigMapKeyRef
+  job.mariaDbRef = { name, waitForIt: false }
+  await create("MariaDB", name, { spec }, operator)
+  await create("SqlJob", users, { spec: job }, operator)
+  try {
+    const pods = (of: string, path: string) =>
+      kubectl(["get", "pods", "-l", `batch.kubernetes.io/job-name=${of}`, "-o", `jsonpath=${path}`])
+    await expect
+      .poll(() => pods(`${name}-restore`, "{.items[*].status.initContainerStatuses[*].state}"), {
+        timeout: 300_000,
+      })
+      .toContain("CreateContainerConfigError")
+    await expect
+      .poll(() => pods(users, "{.items[*].status.containerStatuses[*].state}"), {
+        timeout: 300_000,
+      })
+      .toMatch(/running|Completed/)
+    const stringData = { AWS_ACCESS_KEY_ID: keys.access, AWS_SECRET_ACCESS_KEY: keys.secret }
+    await create("Secret", name, { stringData }, "v1")
+    await expect
+      .poll(() => kubectl(["get", "job", users, "-o", "jsonpath={.status.succeeded}"]), {
+        timeout: 300_000,
+      })
+      .toBe("1")
+    return await run(page, db, name, db.read)
+  } finally {
+    await kubectl(["delete", "sqljobs.k8s.mariadb.com", users, "--wait=false"])
+    await kubectl(["delete", "mariadbs.k8s.mariadb.com", name, "--wait=false"])
+    await kubectl(["delete", "secret", name, "--ignore-not-found", "--wait=false"])
+    await kubectl(["delete", "pvc", `storage-${name}-0`, "--ignore-not-found", "--wait=false"])
+  }
+}
+
 /** Confirms the plan dialog titled `title` with its last button, which names the change. A
  * drawer's plan step loads first with only Close, so its Back (a dialog's Cancel) comes first. */
 async function apply(page: Page, title: string) {
@@ -257,7 +348,7 @@ async function apply(page: Page, title: string) {
 test("a Developer creates and backs up databases; a Viewer only sees them", async ({
   page,
   browser,
-}) => {
+}, testInfo) => {
   test.setTimeout(engines.length * 900_000)
   let developerLink = ""
   let viewerLink = ""
@@ -281,7 +372,7 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
         await form.getByRole("combobox", { name: "Version" }).click()
         await developer.getByRole("option", { name: `PostgreSQL ${pgVersion}` }).click()
       }
-      await form.getByRole("textbox", { name: "Storage" }).fill("1Gi")
+      await form.getByRole("textbox", { name: "Disk size" }).fill("1Gi")
       await expect(form.getByRole("region", { name: "Will be created" })).toContainText(
         "nothing takes over",
       )
@@ -290,13 +381,13 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
       await developer.goto(databasePage(db.path, db.name))
       await expect(developer.getByRole("heading", { level: 1, name: db.name })).toBeVisible()
       // The first run pulls the database image.
-      await expect(developer.getByRole("region", { name: "Status" })).toContainText("Running", {
+      await expect(pageBar(developer).getByRole("status")).toContainText("Running", {
         timeout: 600_000,
       })
     })
 
     await test.step(`the Developer connects ${db.name} to ${service}`, async () => {
-      await developer.getByRole("button", { name: "See connection details" }).click()
+      await developer.getByRole("tab", { name: "Connection" }).click()
       const connect = developer.getByRole("region", { name: "Services that use it" })
       await connect.getByRole("button", { name: "Connect to a service" }).click()
       const drawer = developer.getByRole("dialog", { name: `Connect ${db.name} to services` })
@@ -320,11 +411,14 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
       await expect
         .poll(
           async () => {
-            const answer = await developer.request.get(
-              `/api/v1/projects/${encodeURIComponent(project)}`,
+            const body = await projectDocument(developer, project)
+            const own = present(
+              body.services.find((s) => s.name === service),
+              service,
             )
-            const body = (await answer.json()) as ProjectDocument
-            const pods = body.services.find((s) => s.name === service)?.pods ?? []
+            const variables = own.containers.flatMap((c) => c.env.map((e) => e.name))
+            expect(variables).toEqual(expect.arrayContaining(db.variables))
+            const pods = own.pods
             // Old replicas leave once the new ones are ready; a new one stuck on the Secret stays.
             return pods.length > 0 && pods.every((pod) => pod.ready)
           },
@@ -335,19 +429,14 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
     })
 
     await test.step(`the Developer reads ${db.name} as YAML and has a terminal`, async () => {
-      await developer.locator("main header").first().getByRole("button", { name: "More" }).click()
-      await expect(developer.getByRole("menuitem", { name: "Terminal", exact: true })).toBeEnabled()
-      await developer.keyboard.press("Escape")
       await developer.getByRole("tab", { name: "Logs" }).click()
-      await expect(developer.getByRole("tabpanel", { name: "Logs" })).toBeVisible()
+      const logs = developer.getByRole("tabpanel", { name: "Logs" })
+      await logs.getByRole("button", { name: "Log options" }).click()
+      await expect(developer.getByRole("menuitem", { name: "Open terminal" })).toBeEnabled()
+      await developer.keyboard.press("Escape")
       await developer.getByRole("tab", { name: "Settings" }).click()
       await expect(developer.locator("main")).toContainText("kubectl exec")
       await developer.getByRole("link", { name: "Open YAML" }).click()
-      await developer
-        .locator("main")
-        .getByRole("link", { name: new RegExp(`\\b${db.kind}\\b`) })
-        .first()
-        .click()
       const yaml = developer.getByRole("textbox", { name: `YAML of ${db.kind}/${db.name}` })
       await expect(yaml).toContainText(`kind: ${db.kind}`)
       await developer.goto(databasePage(db.path, db.name))
@@ -379,7 +468,7 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
 
       if (!db.scheduleOnly) {
         // The operator restarts the members with backups first.
-        const now = developer.getByRole("button", { name: "Back up now" })
+        const now = backups.getByRole("button", { name: "Back up now" })
         await expect(now).toBeEnabled({ timeout: 600_000 })
         await now.click()
         await apply(developer, `Back up ${db.name} now`)
@@ -400,27 +489,49 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
         .click()
       const drawer = developer.getByRole("dialog", { name: `Restore ${db.name}` })
       const copy = await drawer.getByRole("textbox", { name: "New database name" }).inputValue()
+      expect(copy).not.toBe(db.name)
+      const later = `written after the backup of ${db.name}`
+      await run(developer, db, db.name, db.update(later))
+      expect(await run(developer, db, db.name, db.read)).toBe(later)
       restored.set(db, copy)
       await drawer.getByRole("button", { name: "Start restore" }).click()
-      await apply(developer, `Restore ${db.name} into ${copy}`)
+      await apply(developer, `Restore ${db.name} to a new database named ${copy}`)
       await developer.goto(databasePage(db.path, copy))
-      await expect(developer.getByRole("region", { name: "Status" })).toContainText("Running", {
+      await expect(pageBar(developer).getByRole("status")).toContainText("Running", {
         timeout: 600_000,
       })
-      // The Percona operator may start the restore before the new database's backup agent listens,
-      // and gives up: https://github.com/zeabur-oss/zeabur/issues/2293
-      if (db.engine === "MongoDB") return
+      if (db.engine === "MongoDB") {
+        const image = (name: string) =>
+          kubectl([
+            "get",
+            "perconaservermongodbs.psmdb.percona.com",
+            name,
+            "-o",
+            "jsonpath={.spec.backup.image}",
+          ])
+        const original = await image(db.name)
+        expect(original).toBeTruthy()
+        expect(await image(copy)).toBe(original)
+        await restoreAgainIfFailed(developer, copy)
+      }
       await expect(async () => {
         expect(await run(developer, db, copy, db.read)).toBe(row)
       }).toPass({ timeout: 300_000 })
+      expect(await run(developer, db, db.name, db.read)).toBe(later)
     })
+
+    if (db.engine === "MariaDB")
+      await test.step(`${db.name} restores its users also when their Job starts first`, async () => {
+        const copy = present(restored.get(db))
+        expect(await restoreAfterItsUsersJob(developer, db, copy, testInfo)).toBe(row)
+      })
   }
 
   await test.step("the Viewer sees the databases but cannot back them up or read passwords", async () => {
     const viewer = await member(browser, viewerLink, "e2e-db-viewer", zeabur)
     for (const db of engines) {
       await viewer.goto(databasePage(db.path, db.name))
-      await expect(viewer.getByRole("region", { name: "Status" })).toContainText("Running", {
+      await expect(pageBar(viewer).getByRole("status")).toContainText("Running", {
         timeout: 60_000,
       })
       const connect = viewer.getByRole("tabpanel", { name: "Overview" })
@@ -436,16 +547,14 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
       await expect(viewer.getByRole("tabpanel", { name: "Connection" })).toContainText(
         "Only the Developer role and above can see it.",
       )
-      await viewer.locator("main header").first().getByRole("button", { name: "More" }).click()
-      // A closed item has the reason in its name.
-      await expect(
-        viewer.getByRole("menuitem", { name: /^Terminal.*don't have permission/ }),
-      ).toBeDisabled()
+      await openMore(viewer)
+      await expect(viewer.getByRole("menuitem", { name: "YAML" })).toBeVisible()
+      await expect(viewer.getByRole("menuitem", { name: /Terminal|Delete|Rename/ })).toHaveCount(0)
       await viewer.keyboard.press("Escape")
       await viewer.getByRole("tab", { name: "Backups" }).click()
       const backups = viewer.getByRole("region", { name: "Backups" })
       await expect(backups).toContainText("Restorable to")
-      const now = viewer.getByRole("button", { name: "Back up now" })
+      const now = backups.getByRole("button", { name: "Back up now" })
       if (db.scheduleOnly) await expect(now).toHaveCount(0)
       else await expect(now).toBeDisabled()
 
@@ -460,6 +569,8 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
       await developer.goto(
         `/projects/${encodeURIComponent(project)}/services/Deployment/${service}?tab=variables`,
       )
+      // The row moves into its group once the databases are read, and an open menu would close.
+      await expect(developer.getByRole("main")).toContainText(`From database ${db.name}`)
       await developer.getByRole("button", { name: `Actions for ${db.variable}` }).click()
       await developer.getByRole("menuitem", { name: "Disconnect" }).click()
       const title = `Disconnect ${service} from ${db.name}`
@@ -471,29 +582,55 @@ test("a Developer creates and backs up databases; a Viewer only sees them", asyn
       await expect
         .poll(
           async () => {
-            const answer = await developer.request.get(
-              `/api/v1/projects/${encodeURIComponent(project)}`,
+            const body = await projectDocument(developer, project)
+            const own = present(
+              body.services.find((s) => s.name === service),
+              service,
             )
-            const body = (await answer.json()) as ProjectDocument
-            const own = body.services.find((s) => s.name === service)
-            return (own?.containers.flatMap((c) => c.env.map((e) => e.name)) ?? []).filter((n) =>
-              db.variables.includes(n),
-            )
+            return own.containers
+              .flatMap((c) => c.env.map((e) => e.name))
+              .filter((n) => db.variables.includes(n))
           },
           { timeout: 30_000 },
         )
         .toEqual([])
       await expect(developer.getByRole("main")).not.toContainText(`From database ${db.name}`)
-      const deleted = await planAndApply(developer, project, [
-        { op: "delete", resource: db.resource, name: db.name },
-      ])
-      expect(deleted.status, JSON.stringify(deleted.body)).toBe(200)
-      const gone = await planAndApply(developer, project, [
-        { op: "delete", resource: db.resource, name: restored.get(db) },
-      ])
-      expect(gone.status, JSON.stringify(gone.body)).toBe(200)
-      // Its volumes go with it.
-      await expect.poll(() => claimsOf(developer, db.claims), { timeout: 300_000 }).toEqual([])
+      const copy = present(restored.get(db))
+      const names = [db.name, copy]
+      const remaining = async () => {
+        const items = await databases(developer, project)
+        return names.filter((name) =>
+          items.some((item) => item.kind === db.kind && item.name === name),
+        )
+      }
+      expect(await remaining()).toEqual(names)
+      const before = await claims(developer, project)
+      const volumes = (name: string, of = db) =>
+        before.filter((claim) => claim.startsWith(of.claims(name)))
+      const copied = volumes(copy)
+      const original = volumes(db.name).filter((claim) => !copied.includes(claim))
+      expect(original).not.toEqual([])
+      expect(copied).not.toEqual([])
+      for (const name of names) {
+        const deleted = await planAndApply(developer, project, [
+          { op: "delete", resource: db.resource, name },
+        ])
+        expect(deleted.status, JSON.stringify(deleted.body)).toBe(200)
+        await expect.poll(remaining, { timeout: 300_000 }).toEqual(name === copy ? [] : [copy])
+      }
+      // The work volumes of an engine's backup Jobs go with it too, so only data volumes count.
+      const others = engines
+        .filter((other) => other !== db)
+        .flatMap((other) => [
+          ...volumes(other.name, other),
+          ...volumes(present(restored.get(other)), other),
+        ])
+      const data = new Set([...original, ...copied, ...others])
+      await expect
+        .poll(async () => (await claims(developer, project)).filter((claim) => data.has(claim)), {
+          timeout: 300_000,
+        })
+        .toEqual(before.filter((claim) => others.includes(claim)))
     }
     await developer.context().close()
   })

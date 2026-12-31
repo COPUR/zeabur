@@ -190,10 +190,22 @@ export const logContainers = (pod: Pod, named: string[]): string[] => [
   ]),
 ]
 
+/** When one of the containers last stopped for its memory, if that was its latest stop: its
+ * current run's when that has ended, else its previous run's. */
+export function outOfMemory(
+  statuses: readonly Schemas.ContainerStatusSummary[],
+): { at?: string } | undefined {
+  const [latest] = statuses
+    .map((c) => c.terminated ?? c.lastTermination)
+    .filter((stop) => stop?.outOfMemory)
+    .toSorted((a, b) => (b?.finishedAt ?? "").localeCompare(a?.finishedAt ?? ""))
+  return latest ? { at: latest.finishedAt ?? undefined } : undefined
+}
+
 /** The latest end of a container's earlier run: what the pod last restarted for. */
 export function lastStop(
   pod: Pod,
-): { container: string; code: number; reason?: string; finished?: string } | undefined {
+): { container: string; code: number; outOfMemory: boolean; finished?: string } | undefined {
   const last = (pod.containerStatuses ?? [])
     .flatMap((c) => (c.lastTermination ? [{ ...c.lastTermination, container: c.name }] : []))
     .toSorted((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""))[0]
@@ -201,7 +213,7 @@ export function lastStop(
     ? {
         container: last.container,
         code: last.exitCode,
-        reason: last.reason ?? undefined,
+        outOfMemory: last.outOfMemory === true,
         finished: last.finishedAt ?? undefined,
       }
     : undefined
@@ -264,7 +276,7 @@ function hasReadinessCheck(service: Service): boolean {
 }
 
 export const isHealthy = (status: Status) => status.health === "ok" || status.health === "idle"
-export const needsAttention = (status: Status) =>
+export const needsAttention = (status: Pick<Status, "health">) =>
   status.health === "fail" || status.health === "warn"
 
 export const healthRank: Record<Health, number> = { fail: 0, warn: 1, progress: 2, ok: 3, idle: 4 }
@@ -325,6 +337,15 @@ export function domainsOf(network: Network, service: Service): Domain[] {
   return [...seen.values()]
 }
 
+/** Its domains in the order to open them: a redirect shows another one, a wildcard opens nothing. */
+export function sitesOf(network: Network, service: Service): Domain[] {
+  const redirects = new Set(
+    routesOf(network, service).flatMap((route) => (route.redirects ?? []).map(({ host }) => host)),
+  )
+  const rank = ({ host }: Domain) => (host.includes("*") ? 2 : redirects.has(host) ? 1 : 0)
+  return domainsOf(network, service).toSorted((a, b) => rank(a) - rank(b))
+}
+
 export const hostUrl = (domain: Pick<Domain, "host" | "https">) =>
   `${domain.https === false ? "http" : "https"}://${domain.host}`
 
@@ -349,43 +370,6 @@ export const variableSourcesOf = (resources: Schemas.Resource[]): Schemas.Resour
 /** The domains of every service in the project. */
 export const projectDomains = (project: Project): Domain[] =>
   project.services.flatMap((service) => domainsOf(project, service))
-
-export interface Claim {
-  name: string
-  size?: string | null
-  sizeBytes?: number | null
-  status?: string | null
-  storageClass?: string | null
-  services: Service[]
-  orphan: boolean
-}
-
-export function claimsOf(project: Pick<Project, "services" | "resources">): Claim[] {
-  const claims = new Map<string, Claim>()
-  for (const service of project.services)
-    for (const mount of volumesOf(service)) {
-      const name = claimOf(mount)
-      const claim = claims.get(name) ?? {
-        name,
-        size: mount.size,
-        sizeBytes: mount.sizeBytes,
-        status: mount.status,
-        storageClass: mount.storageClass,
-        services: [],
-        orphan: false,
-      }
-      claim.services.push(service)
-      claims.set(name, claim)
-    }
-  for (const resource of project.resources)
-    if (resource.kind === "PersistentVolumeClaim" && !claims.has(resource.name))
-      claims.set(resource.name, {
-        name: resource.name,
-        services: [],
-        orphan: resource.attribution.ownership === "orphan",
-      })
-  return [...claims.values()].toSorted((a, b) => a.name.localeCompare(b.name))
-}
 
 export const newestFirst = (a: Event, b: Event) =>
   (b.lastSeenAt ?? "").localeCompare(a.lastSeenAt ?? "")

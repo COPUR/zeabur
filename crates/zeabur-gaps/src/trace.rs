@@ -11,11 +11,11 @@
 //!    A CDN can hide both, so a mismatch is inconclusive.
 //! 3. **Controller.** The controller of the Ingress's class has a ready replica (see
 //!    [`crate::problems`]); an `ingressClassName` no IngressClass has fails.
-//! 4. **Certificate.** For a host listed under `spec.tls`: cert-manager's `Certificate` for its
-//!    `secretName` is `Ready` [cert-manager-certificate]; one still being issued is unknown, not
-//!    failed. Without such a `Certificate`, the Secret is not checked further, and a missing one is
-//!    unknown too: the controller then serves its default certificate, which may be a valid
-//!    wildcard Zeabur cannot read.
+//! 4. **Certificate.** For a host `spec.tls` lists or covers with a wildcard: cert-manager's
+//!    `Certificate` for its `secretName` is `Ready` [cert-manager-certificate]; one still being
+//!    issued is unknown, not failed. Without such a `Certificate`, the Secret is not checked
+//!    further, and a missing one is unknown too: the controller then serves its default
+//!    certificate, which may be a valid wildcard Zeabur cannot read.
 //! 5. **Route.** An Ingress is taken up once its controller writes an address into its status; an
 //!    `HTTPRoute` once a Gateway sets `Accepted` (and `ResolvedRefs` is not `False`) for its
 //!    present generation [gateway-route-status]. Ingress controllers that never write status leave
@@ -47,14 +47,15 @@ use k8s_openapi::jiff::Timestamp;
 use serde::Deserialize;
 use zeabur_graph::Snapshot;
 use zeabur_model::http_route::HttpRoute;
-use zeabur_model::readiness::{self, Condition, GenericStatus};
+use zeabur_model::readiness::{self, Condition, GenericStatus, Readiness};
 use zeabur_model::{
-    AddressKind, CertificateCheck, Diagnosis, DiagnosisKind, DiagnosisSeverity, DnsRecord,
-    DnsState, DomainCheck, DomainSetup, Evidence, Health, Hop, HopStatus, HopStep, HttpRouteExt,
-    Message, ObjectReference, RouteTrace, Service, is_sslip, reads_as_address,
+    AddressKind, AddressState, CertificateCheck, Diagnosis, DiagnosisKind, DiagnosisReason,
+    DiagnosisSeverity, DnsRecord, DnsState, DomainCheck, DomainSetup, Evidence, Health, Hop,
+    HopStatus, HopStep, HttpRouteExt, Message, ObjectReference, RouteTrace, Service, is_sslip,
+    reads_as_address, tls_entry,
 };
 
-use crate::diagnose::fault::{fault, remedy, variant};
+use crate::diagnose::fault::{diagnosis, unreachable};
 use crate::diagnose::traffic::{TargetPort, declared, describe, target_of, target_port};
 use crate::{Component, ComponentKind, IngressClassFact};
 
@@ -231,15 +232,22 @@ fn ingress_routes<'a>(ingress: &'a Ingress, targets: &BTreeSet<&str>) -> Vec<Ing
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
+    // By port too: each port of one Service can be wrong on its own.
+    let mut seen = Vec::new();
+    let mut new = |host: Option<&String>, backend: &'a IngressServiceBackend| {
+        let key = (host.cloned(), backend);
+        let new = !seen.contains(&key);
+        if new {
+            seen.push(key);
+        }
+        new
+    };
     for (index, rule) in spec.rules.iter().flatten().enumerate() {
         for (path, entry) in rule.http.iter().flat_map(|h| h.paths.iter().enumerate()) {
             let Some(backend) = entry.backend.service.as_ref() else {
                 continue;
             };
-            if targets.contains(backend.name.as_str())
-                && seen.insert((rule.host.clone(), backend.name.as_str()))
-            {
+            if targets.contains(backend.name.as_str()) && new(rule.host.as_ref(), backend) {
                 out.push(IngressRoute {
                     host: rule.host.clone(),
                     backend,
@@ -253,7 +261,7 @@ fn ingress_routes<'a>(ingress: &'a Ingress, targets: &BTreeSet<&str>) -> Vec<Ing
         .as_ref()
         .and_then(|b| b.service.as_ref())
         && targets.contains(backend.name.as_str())
-        && seen.insert((None, backend.name.as_str()))
+        && new(None, backend)
     {
         out.push(IngressRoute {
             host: None,
@@ -393,6 +401,7 @@ fn hop(step: HopStep, status: HopStatus, variant: &str) -> Hop {
         saw: None,
         message: Message::new(&format!("trace.{}.{variant}", step_key(step))),
         evidence: Vec::new(),
+        reason: None,
     }
 }
 
@@ -414,6 +423,7 @@ trait HopExt {
     fn expected(self, value: impl Into<String>) -> Self;
     fn saw(self, value: impl Into<String>) -> Self;
     fn evidence(self, origin: impl Into<Evidence>) -> Self;
+    fn because(self, reason: DiagnosisReason) -> Self;
 }
 
 impl HopExt for Hop {
@@ -431,6 +441,10 @@ impl HopExt for Hop {
     }
     fn evidence(mut self, origin: impl Into<Evidence>) -> Self {
         self.evidence.push(origin.into());
+        self
+    }
+    fn because(mut self, reason: DiagnosisReason) -> Self {
+        self.reason = Some(reason);
         self
     }
 }
@@ -487,9 +501,9 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
         }
     }
     for route in input.http_routes {
-        let backends: BTreeSet<&str> = route
-            .local_services()
-            .filter(|s| targets.contains(s))
+        let backends: BTreeSet<(&str, Option<i32>)> = route
+            .local_service_ports()
+            .filter(|(service, _)| targets.contains(service))
             .collect();
         if backends.is_empty() {
             continue;
@@ -502,14 +516,15 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
             hostnames.iter().cloned().map(Some).collect()
         };
         for host in hosts {
-            for backend in &backends {
+            for &(backend, port) in &backends {
                 let mut hops = Vec::new();
                 if let Some(h) = host.as_deref() {
                     dns(input, h, &mut hops);
                 }
                 hops.push(accepted(route));
                 let origin = ObjectReference::field("HTTPRoute", &name, "spec.rules".to_owned());
-                backend_hops(input, service, backend, None, &origin, &mut hops);
+                let port = port.map(|port| port.to_string());
+                backend_hops(input, service, backend, port.as_deref(), &origin, &mut hops);
                 out.push(finish(
                     AddressKind::Domain,
                     host.clone().unwrap_or_else(|| "*".to_owned()),
@@ -530,7 +545,44 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
             hops,
         ));
     }
+    conclude(&mut out, service);
     out
+}
+
+/// Says how each of `traces` stands. Of several ways of one domain through one route, the one with
+/// a problem comes first, since it speaks for the domain.
+fn conclude(traces: &mut [RouteTrace], service: &Service) {
+    for trace in traces.iter_mut() {
+        trace.state = state(trace, service);
+        trace.health = trace.state.health();
+        trace.problem = problem(trace, service);
+    }
+    let ways: Vec<_> = traces
+        .iter()
+        .map(|t| (t.address.clone(), t.via.clone()))
+        .collect();
+    traces.sort_by_key(|t| {
+        let way = ways.iter().position(|w| w.0 == t.address && w.1 == t.via);
+        let severity = t.problem.as_ref().map(|p| p.severity);
+        (way, severity.is_none(), severity, t.status == HopStatus::Ok)
+    });
+}
+
+/// How `trace` stands. While no replica is ready, that is what to say, unless a hop before it
+/// failed.
+fn state(trace: &RouteTrace, service: &Service) -> AddressState {
+    let replicas = service.workload.replicas;
+    match trace.first_failure().map(|hop| hop.step) {
+        Some(HopStep::Ready) if !service.diagnoses.is_empty() => AddressState::WaitsForService,
+        Some(HopStep::Ready) if replicas.is_some_and(|r| r.desired == 0) => AddressState::Stopped,
+        Some(HopStep::Ready) | None if none_ready(service) => AddressState::NoReplica,
+        _ => AddressState::of(trace.status, trace.domain.as_ref()),
+    }
+}
+
+fn none_ready(service: &Service) -> bool {
+    let replicas = service.workload.replicas;
+    replicas.is_some_and(|r| r.desired > 0 && r.ready <= 0)
 }
 
 fn finish(kind: AddressKind, address: String, via: ObjectReference, hops: Vec<Hop>) -> RouteTrace {
@@ -547,6 +599,9 @@ fn finish(kind: AddressKind, address: String, via: ObjectReference, hops: Vec<Ho
         via,
         hops,
         status,
+        state: AddressState::Unknown,
+        health: Health::Idle,
+        problem: None,
         domain: None,
     }
 }
@@ -618,6 +673,7 @@ fn controller(input: &TraceInput<'_>, ingress: &Ingress) -> Hop {
             Some(found) => Some(found.controller.clone()),
             None => {
                 return hop(HopStep::Controller, HopStatus::Failed, "classMissing")
+                    .because(DiagnosisReason::IngressClassMissing)
                     .with("route", name)
                     .with("class", class)
                     .expected(class.clone())
@@ -675,7 +731,7 @@ fn controller(input: &TraceInput<'_>, ingress: &Ingress) -> Hop {
     if ready.is_some() {
         message(HopStatus::Ok, "ok")
     } else {
-        message(HopStatus::Failed, "down")
+        message(HopStatus::Failed, "down").because(DiagnosisReason::ControllerDown)
     }
 }
 
@@ -729,6 +785,7 @@ pub struct Challenge {
 #[serde(default, rename_all = "camelCase")]
 struct ChallengeSpec {
     dns_name: String,
+    wildcard: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -745,12 +802,36 @@ impl Certificate {
         status(self.condition("Ready")) == "True"
     }
 
+    /// The condition `kind` about the certificate as it is now. One whose `observedGeneration` is
+    /// not `metadata.generation` "is out of date with respect to the current state of the
+    /// Certificate" [cert-manager-condition]; one without it is kept.
+    ///
+    /// [cert-manager-condition]: https://github.com/cert-manager/cert-manager/blob/v1.21.3/pkg/apis/certmanager/v1/types_certificate.go
     fn condition(&self, kind: &str) -> Option<&Condition> {
         self.status
             .generic
             .conditions
             .iter()
             .find(|c| c.type_ == kind)
+            .filter(|c| {
+                c.observed_generation.is_none() || c.observed_generation == self.metadata.generation
+            })
+    }
+
+    /// Its kstatus readiness. cert-manager writes the generation on each condition and not on the
+    /// status, so the one of `Ready` stands for it.
+    fn readiness(&self) -> Readiness {
+        let ready = self
+            .status
+            .generic
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Ready");
+        let status = GenericStatus {
+            observed_generation: ready.and_then(|c| c.observed_generation),
+            conditions: self.status.generic.conditions.clone(),
+        };
+        readiness::generic(&self.metadata, &status).readiness
     }
 }
 
@@ -767,15 +848,20 @@ fn reason_and_message(condition: Option<&Condition>) -> (String, String) {
     })
 }
 
-/// The ACME challenge cert-manager runs for `host`, if one is under way.
+/// The ACME challenge cert-manager runs for `host`, if one is under way. For a wildcard, `dnsName`
+/// is "the non-wildcard domain, e.g., for `*.example.com`, it must be `example.com`" and `wildcard`
+/// is set [cert-manager-challenge].
+///
+/// [cert-manager-challenge]: https://github.com/cert-manager/cert-manager/blob/v1.21.3/pkg/apis/acme/v1/types_challenge.go
 fn challenge<'a>(input: &TraceInput<'a>, host: &str) -> Option<&'a Challenge> {
-    input.challenges.iter().find(|c| {
-        let name = c.spec.dns_name.as_str();
-        name == host
-            || name
-                .strip_prefix("*.")
-                .is_some_and(|base| host.split_once('.').is_some_and(|(_, r)| r == base))
-    })
+    let parent = host.split_once('.').map(|(_, parent)| parent);
+    let of = |name: Option<&str>, wildcard: bool| {
+        input
+            .challenges
+            .iter()
+            .find(|c| c.spec.wildcard == wildcard && Some(c.spec.dns_name.as_str()) == name)
+    };
+    of(Some(host), false).or_else(|| of(parent, true))
 }
 
 /// The certificate hop of `host` and how its certificate stands, when `ingress` lists the host
@@ -797,14 +883,7 @@ fn certificate(
     host: &str,
 ) -> Option<(Hop, CertificateCheck)> {
     let name = ingress.metadata.name.as_deref().unwrap_or_default();
-    let (index, tls) = ingress
-        .spec
-        .as_ref()?
-        .tls
-        .iter()
-        .flatten()
-        .enumerate()
-        .find(|(_, tls)| tls.hosts.iter().flatten().any(|h| h == host))?;
+    let (index, tls) = tls_entry(ingress.spec.as_ref()?.tls.as_deref()?, host)?;
     let field = format!("spec.tls[{index}].secretName");
     let Some(secret) = tls.secret_name.as_deref() else {
         return Some((
@@ -845,8 +924,7 @@ fn certificate(
             .not_after
             .as_deref()
             .and_then(|t| t.parse().ok());
-        let readiness =
-            readiness::generic(&certificate.metadata, &certificate.status.generic).readiness;
+        let readiness = certificate.readiness();
         let check = |health, reason: String, message: String| CertificateCheck {
             health,
             name: Some(certificate_name.to_owned()),
@@ -875,6 +953,7 @@ fn certificate(
         } else if issuing_now && challenge_failed {
             (
                 base(HopStatus::Failed, "notReady")
+                    .because(DiagnosisReason::CertificateNotReady)
                     .with("certificate", certificate_name)
                     .with("reason", &challenge_state)
                     .expected("True")
@@ -900,6 +979,7 @@ fn certificate(
             let (reason, message) = reason_and_message(source);
             (
                 base(HopStatus::Failed, "notReady")
+                    .because(DiagnosisReason::CertificateNotReady)
                     .with("certificate", certificate_name)
                     .with("reason", &reason)
                     .expected("True")
@@ -999,6 +1079,7 @@ fn backend_hops(
     } else if object.is_none() {
         hops.push(
             base(HopStatus::Failed, "missing")
+                .because(DiagnosisReason::NoService)
                 .expected(backend)
                 .evidence(via.clone()),
         );
@@ -1010,6 +1091,7 @@ fn backend_hops(
     }) {
         hops.push(
             base(HopStatus::Failed, "portMissing")
+                .because(DiagnosisReason::BackendPortMissing)
                 .with("port", wanted)
                 .expected(wanted)
                 .saw(
@@ -1025,16 +1107,19 @@ fn backend_hops(
     } else if !selects {
         // The service's own diagnosis read every pod: it says whether the Service has any.
         let none = service.diagnoses.iter().any(|d| {
-            d.cause.key == "diagnosis.unreachable.cause.selectsNone"
+            d.reason == Some(DiagnosisReason::SelectsNone)
                 && d.cause.params.get("endpoint").map(String::as_str) == Some(backend)
         });
-        let variant = if none { "selectsNone" } else { "selectsOther" };
+        let reason = if none {
+            DiagnosisReason::SelectsNone
+        } else {
+            DiagnosisReason::SelectsOther
+        };
+        let selector = ObjectReference::field("Service", backend, "spec.selector".to_owned());
         hops.push(
-            base(HopStatus::Failed, variant).evidence(ObjectReference::field(
-                "Service",
-                backend,
-                "spec.selector".to_owned(),
-            )),
+            base(HopStatus::Failed, reason.as_str())
+                .because(reason)
+                .evidence(selector),
         );
         Vec::new()
     } else {
@@ -1085,6 +1170,7 @@ fn target_port_hop(
             TargetPort::Missing => {
                 let target = target_of(port);
                 return hop(HopStep::TargetPort, HopStatus::Failed, "mismatch")
+                    .because(DiagnosisReason::TargetPort)
                     .with("endpoint", backend)
                     .with("targetPort", &target)
                     .with("ports", &ports)
@@ -1131,29 +1217,30 @@ fn ready(service: &Service) -> Hop {
     base(HopStatus::Failed, "noneReady").expected("1")
 }
 
-/// What keeps the addresses of `service` from working, worst first: the first failed hop of each
-/// trace, else its domain's DNS. A hop that could not be checked is never one.
+/// What keeps `trace` from working: its first failed hop, else its domain's DNS. A hop that could
+/// not be checked is never one.
+fn problem(trace: &RouteTrace, service: &Service) -> Option<Diagnosis> {
+    trace.first_failure().map_or_else(
+        || domain_problem(trace, service),
+        |hop| failed_hop(trace, hop, service),
+    )
+}
+
+/// What keeps the addresses of `service` from working, worst first.
 ///
 /// Each problem is told once. One the service's own diagnoses already tell is left out, and so is
 /// an address that only waits for a ready replica: why none is ready is told of the service.
 #[must_use]
 pub fn diagnoses(traces: &[RouteTrace], service: &Service) -> Vec<Diagnosis> {
     let mut out: Vec<Diagnosis> = Vec::new();
-    for trace in traces {
-        let found = trace.first_failure().map_or_else(
-            || domain_problem(trace, service),
-            |hop| failed_hop(trace, hop, service),
-        );
-        let Some(found) = found else {
-            continue;
-        };
+    for found in traces.iter().filter_map(|t| t.problem.as_ref()) {
         if !service
             .diagnoses
             .iter()
             .chain(&out)
-            .any(|told| same_problem(told, &found))
+            .any(|told| same_problem(told, found))
         {
-            out.push(found);
+            out.push(found.clone());
         }
     }
     out.sort_by_key(|d| d.severity);
@@ -1165,62 +1252,39 @@ pub fn diagnoses(traces: &[RouteTrace], service: &Service) -> Vec<Diagnosis> {
 fn same_problem(a: &Diagnosis, b: &Diagnosis) -> bool {
     let shared = a.kind != DiagnosisKind::Domain;
     a.kind == b.kind
-        && a.cause.key == b.cause.key
+        && a.reason == b.reason
         && a.cause.params.iter().all(|(name, value)| {
             (shared && name == "address")
                 || b.cause.params.get(name).is_none_or(|other| other == value)
         })
 }
 
-/// The diagnosis of the hop where `trace` stops.
+/// The diagnosis of the hop where `trace` stops; none for the replicas' readiness, which is the
+/// service's.
 fn failed_hop(trace: &RouteTrace, hop: &Hop, service: &Service) -> Option<Diagnosis> {
-    let (kind, variant) = match (hop.step, variant(&hop.message)) {
-        (HopStep::Route, _) => (DiagnosisKind::RouteNotAccepted, None),
-        (step, sub) => (DiagnosisKind::Unreachable, Some(unreachable_by(step, sub)?)),
+    let with = |message: Message| {
+        let params = hop.message.params.iter();
+        params.fold(about(message, trace, service), |message, (name, value)| {
+            message.with(name, value.clone())
+        })
     };
-    let sentence = |part: &str| {
-        let key = variant.map_or_else(
-            || format!("diagnosis.routeNotAccepted.{part}"),
-            |variant| format!("diagnosis.unreachable.{part}.{variant}"),
-        );
-        hop.message
-            .params
-            .iter()
-            .fold(about(&key, trace, service), |message, (name, value)| {
-                message.with(name, value.clone())
-            })
+    let mut found = if hop.step == HopStep::Route {
+        let sentence =
+            |part: &str| with(Message::new(&format!("diagnosis.routeNotAccepted.{part}")));
+        let sentences = (sentence("cause"), sentence("why"), sentence("fix"));
+        diagnosis(DiagnosisKind::RouteNotAccepted, sentences)
+    } else {
+        unreachable(hop.reason?, with)
     };
-    let mut found = address_problem(kind, DiagnosisSeverity::Fail, sentence);
     found.evidence.clone_from(&hop.evidence);
-    found.caused_by =
-        (variant == Some("controllerDown")).then(|| ComponentKind::IngressController.problem());
     Some(found)
-}
-
-/// The cause a failed hop is; none for the replicas' readiness, which is the service's.
-fn unreachable_by(step: HopStep, sub: &str) -> Option<&'static str> {
-    Some(match (step, sub) {
-        (HopStep::Controller, "classMissing") => "ingressClassMissing",
-        (HopStep::Controller, _) => "controllerDown",
-        (HopStep::Certificate, _) => "certificateNotReady",
-        (HopStep::Service, "missing") => "noService",
-        (HopStep::Service, "portMissing") => "backendPortMissing",
-        (HopStep::Service, "selectsNone") => "selectsNone",
-        (HopStep::Service, _) => "selectsOther",
-        (HopStep::TargetPort, _) => "targetPort",
-        (HopStep::Route | HopStep::Ready | HopStep::Dns | HopStep::Address, _) => return None,
-    })
 }
 
 /// A domain without a DNS record, or with one that points elsewhere, which a CDN or a proxy in
 /// front also does. With no replica ready nothing would answer there, so it is not told yet.
 fn domain_problem(trace: &RouteTrace, service: &Service) -> Option<Diagnosis> {
     let domain = trace.domain.as_ref()?;
-    if service
-        .workload
-        .replicas
-        .is_some_and(|r| r.desired > 0 && r.ready <= 0)
-    {
+    if none_ready(service) {
         return None;
     }
     let (severity, variant) = match (domain.dns, domain.setup) {
@@ -1237,48 +1301,24 @@ fn domain_problem(trace: &RouteTrace, service: &Service) -> Option<Diagnosis> {
         .map(|record| format!("{} {}", record.kind, record.value))
         .collect();
     let sentence = |part: &str| {
-        about(
-            &format!("diagnosis.domain.{part}.{variant}"),
-            trace,
-            service,
-        )
-        .with("resolved", domain.resolved.join(", "))
-        .with("records", records.join(", "))
+        let key = format!("diagnosis.domain.{part}.{variant}");
+        about(Message::new(&key), trace, service)
+            .with("resolved", domain.resolved.join(", "))
+            .with("records", records.join(", "))
     };
-    let mut found = address_problem(DiagnosisKind::Domain, severity, sentence);
-    found.evidence = vec![trace.via.clone().into()];
-    Some(found)
+    let sentences = (sentence("cause"), sentence("why"), sentence("fix"));
+    Some(Diagnosis {
+        severity,
+        evidence: vec![trace.via.clone().into()],
+        browser_check: Some(trace.address.clone()),
+        ..diagnosis(DiagnosisKind::Domain, sentences)
+    })
 }
 
-fn about(key: &str, trace: &RouteTrace, service: &Service) -> Message {
-    Message::new(key)
+fn about(message: Message, trace: &RouteTrace, service: &Service) -> Message {
+    message
         .with("service", &service.workload.name)
         .with("address", &trace.address)
-}
-
-fn address_problem(
-    kind: DiagnosisKind,
-    severity: DiagnosisSeverity,
-    sentence: impl Fn(&str) -> Message,
-) -> Diagnosis {
-    let cause = sentence("cause");
-    let fix = sentence("fix");
-    Diagnosis {
-        kind,
-        severity,
-        container: String::new(),
-        pods: Vec::new(),
-        fault: fault(kind, &cause),
-        remedy: remedy(kind, &cause, &fix),
-        cause,
-        why: sentence("why"),
-        fix,
-        evidence: Vec::new(),
-        last_seen_at: None,
-        caused_by: None,
-        port_fix: None,
-        cause_unknown: false,
-    }
 }
 
 #[cfg(test)]

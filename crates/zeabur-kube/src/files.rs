@@ -23,13 +23,18 @@
 pub mod browse;
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt as _};
 use tar::{EntryType, Header};
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 
-use crate::port::{Cluster, ClusterError, ExecStream, ExitStatus, MAX_ERROR, read_error};
+use crate::port::{
+    Cluster, ClusterError, ExecStream, ExitStatus, MAX_ERROR, read_error, write_until_exit,
+};
 
 /// The longest path accepted, as Linux's `PATH_MAX`.
 const MAX_PATH: usize = 4096;
@@ -37,7 +42,7 @@ const MAX_PATH: usize = 4096;
 const MAX_NAME: usize = 255;
 /// The most of a folder's names read before it counts as larger than can be listed.
 const MAX_NAMES_OUTPUT: usize = 16 * 1024 * 1024;
-/// The most bytes of paths one `stat` is given; kube-apiserver carries them in the URL.
+/// The most URL bytes for the path arguments of one `stat`.
 const STAT_BATCH_BYTES: usize = 24 * 1024;
 /// The most paths one `stat` is given.
 const STAT_BATCH: usize = 200;
@@ -48,8 +53,8 @@ const BLOCK: usize = 512;
 const MAX_SEARCH_OUTPUT: usize = 1024 * 1024;
 /// How long a search runs before it answers with what it has found.
 const SEARCH_TIME: Duration = Duration::from_secs(10);
-/// How long Zeabur waits for a move or a copy.
-const MOVE_TIME: Duration = Duration::from_mins(2);
+/// How long Zeabur waits for the bytes of a move or a copy.
+const COPY_TIME: Duration = Duration::from_hours(1);
 /// The most of a folder's file sizes read before it counts as too large.
 const MAX_SIZES_OUTPUT: usize = 1024 * 1024;
 
@@ -198,6 +203,17 @@ pub struct Stat {
     pub modified: i64,
 }
 
+/// The owner, group and permission bits of a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rights {
+    /// The user id of its owner.
+    pub owner: u32,
+    /// The id of its group.
+    pub group: u32,
+    /// Its permission bits, with the special ones.
+    pub mode: u32,
+}
+
 /// One entry of a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -250,7 +266,7 @@ impl Failure {
     #[must_use]
     pub fn of(message: &str) -> Self {
         let has = |text: &str| message.contains(text);
-        if has("No such file") || has("can't open") || has("cannot stat") {
+        if has("No such file") {
             Self::NotFound
         } else if has("Permission denied") || has("Operation not permitted") {
             Self::PermissionDenied
@@ -301,6 +317,9 @@ pub enum FileError {
     /// The command still runs after the time Zeabur waits for it.
     #[error("still running after {} seconds", .0.as_secs())]
     TooLong(Duration),
+    /// The source of a move changed while it was copied.
+    #[error("changed while it was copied")]
+    Changed,
     /// A replacement did not end, and `at` may hold files that belong elsewhere.
     #[error("{error}")]
     Left {
@@ -508,10 +527,28 @@ pub fn make_dir_command(path: &FilePath) -> Vec<String> {
     argv(&["mkdir", "--", path.as_str()])
 }
 
-/// Renames `from` to `to`.
+/// Makes the folder `path` that only the container's user can open.
+fn make_private_dir_command(path: &FilePath) -> Vec<String> {
+    argv(&["mkdir", "-m", "700", "--", path.as_str()])
+}
+
+/// Renames `from` to `to`, and leaves what is at `to`.
 #[must_use]
 pub fn rename_command(from: &FilePath, to: &FilePath) -> Vec<String> {
-    argv(&["mv", "--", from.as_str(), to.as_str()])
+    argv(&["mv", "-n", "--", from.as_str(), to.as_str()])
+}
+
+/// Puts `from` into `folder` under its own name, and leaves what has that name there. The slash
+/// at the end keeps `mv` from making a file in the place of a folder that is gone.
+fn move_into_command(from: &FilePath, folder: &FilePath) -> Vec<String> {
+    let into = format!("{}/", folder.as_str().trim_end_matches('/'));
+    argv(&["mv", "-n", "--", from.as_str(), &into])
+}
+
+/// Prints the inode, size and time of change of `path` and everything in it.
+fn versions_command(path: &FilePath) -> Vec<String> {
+    let versions = ["-exec", "stat", "-c", "%i %s %y", "--", "{}", "+"];
+    argv(&[&["find", path.as_str()], versions.as_slice()].concat())
 }
 
 /// Copies `from`, and everything in it when it is a folder, to `to`. Times, owners and permission
@@ -678,18 +715,18 @@ fn by_name(a: &str, b: &str) -> std::cmp::Ordering {
 // ── Tar ──────────────────────────────────────────────────────────────────────────────────────
 
 /// One GNU header block: the ustar layout [ustar] with the GNU magic, which GNU tar and BusyBox
-/// both read [gnu-tar]. A name longer than 99 bytes is cut here; [`file_header`] puts the whole
+/// both read [gnu-tar]. A name longer than 99 bytes is cut here; [`entry_header`] puts the whole
 /// name in a GNU long name entry (`L`) before it.
 ///
 /// [ustar]: https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pax.html#tag_20_94_13_06
 /// [gnu-tar]: https://www.gnu.org/software/tar/manual/html_node/Standard.html
-fn header(name: &[u8], size: u64, kind: EntryType, modified: u64) -> Header {
+fn header(name: &[u8], size: u64, kind: EntryType, modified: u64, mode: u32) -> Header {
     let mut header = Header::new_gnu();
     let short = name.get(..99).unwrap_or(name);
     if let Some(field) = header.as_old_mut().name.get_mut(..short.len()) {
         field.copy_from_slice(short);
     }
-    header.set_mode(0o644);
+    header.set_mode(mode);
     header.set_uid(0);
     header.set_gid(0);
     header.set_size(size);
@@ -706,22 +743,30 @@ fn padding(size: u64) -> usize {
 
 /// The headers that come before a file of `name` and `size` in an archive.
 #[must_use]
-pub fn file_header(name: &str, size: u64, modified: u64) -> Vec<u8> {
-    entry_header(name, EntryType::Regular, size, modified)
+pub(crate) fn file_header(name: &str, size: u64, modified: u64, mode: u32) -> Vec<u8> {
+    entry_header(name, EntryType::Regular, size, modified, mode)
 }
 
 /// The headers that come before an entry of `name`, `kind` and `size` in an archive.
-pub(crate) fn entry_header(name: &str, kind: EntryType, size: u64, modified: u64) -> Vec<u8> {
+pub(crate) fn entry_header(
+    name: &str,
+    kind: EntryType,
+    size: u64,
+    modified: u64,
+    mode: u32,
+) -> Vec<u8> {
     let bytes = name.as_bytes();
     let mut out = Vec::with_capacity(3 * BLOCK);
     if bytes.len() > 99 {
         let long = u64::try_from(bytes.len() + 1).unwrap_or(u64::MAX);
-        out.extend_from_slice(header(b"././@LongLink", long, EntryType::GNULongName, 0).as_bytes());
+        out.extend_from_slice(
+            header(b"././@LongLink", long, EntryType::GNULongName, 0, 0o644).as_bytes(),
+        );
         out.extend_from_slice(bytes);
         out.push(0);
         out.resize(out.len() + padding(long), 0);
     }
-    out.extend_from_slice(header(bytes, size, kind, modified).as_bytes());
+    out.extend_from_slice(header(bytes, size, kind, modified, mode).as_bytes());
     out
 }
 
@@ -770,7 +815,7 @@ async fn read_block(
 }
 
 /// Reads the headers of the archive's first entry, skipping pax and GNU long name entries; its
-/// type flag and size. `None` when the stream ends before a header.
+/// type flag and size.
 async fn first_entry(
     input: &mut (impl AsyncRead + Unpin + ?Sized),
 ) -> Result<(u8, u64), FileError> {
@@ -1091,13 +1136,16 @@ fn batches(paths: &[FilePath]) -> Vec<&[FilePath]> {
     let mut start = 0;
     let mut bytes = 0;
     for (index, path) in paths.iter().enumerate() {
-        if index > start && (index - start >= STAT_BATCH || bytes + path.0.len() > STAT_BATCH_BYTES)
-        {
+        let cost = "&command=".len()
+            + form_urlencoded::byte_serialize(path.as_str().as_bytes())
+                .map(str::len)
+                .sum::<usize>();
+        if index > start && (index - start >= STAT_BATCH || bytes + cost > STAT_BATCH_BYTES) {
             out.extend(paths.get(start..index));
             start = index;
             bytes = 0;
         }
-        bytes += path.0.len() + 1;
+        bytes += cost;
     }
     if start < paths.len() {
         out.extend(paths.get(start..));
@@ -1142,14 +1190,47 @@ async fn stat_batch(
 ///
 /// # Errors
 ///
-/// When `stat` is missing, or the stream cannot be opened.
+/// When the command fails or its answer does not describe this path.
 pub async fn stat(target: Target<'_>, path: &FilePath) -> Result<Option<Stat>, FileError> {
-    let paths = [path.clone()];
-    Ok(stat_all(target, &paths, false)
-        .await?
-        .into_iter()
-        .flatten()
-        .next())
+    let command = stat_command(std::slice::from_ref(path), false);
+    let output = run(target, &command, usize::MAX).await?;
+    match output.status {
+        ExitStatus::Exited(0) => parse_stat_line(&output.stdout, path.as_str().as_bytes())
+            .filter(|(_, rest)| rest.is_empty())
+            .map(|(stat, _)| Some(stat))
+            .ok_or_else(|| FileError::Protocol(format!("invalid stat result for {path}"))),
+        ExitStatus::Exited(1)
+            if output.stdout.is_empty()
+                && output.stderr.starts_with("stat:")
+                && output.stderr.ends_with(": No such file or directory") =>
+        {
+            Ok(None)
+        }
+        ExitStatus::Failed(message) if output.stderr.is_empty() => Err(FileError::failed(message)),
+        ExitStatus::Exited(_) | ExitStatus::Failed(_) => Err(FileError::failed(output.stderr)),
+        ExitStatus::CommandNotFound => Err(not_found(&command)),
+    }
+}
+
+/// Who may do what with `path`.
+///
+/// # Errors
+///
+/// When the path does not exist or a command fails.
+pub async fn rights(target: Target<'_>, path: &FilePath) -> Result<Rights, FileError> {
+    let output = succeed(target, &rights_command(path), MAX_ERROR).await?;
+    let printed = String::from_utf8_lossy(&output);
+    parse_rights(&printed).ok_or_else(|| FileError::Protocol(format!("stat printed {printed:?}")))
+}
+
+fn parse_rights(printed: &str) -> Option<Rights> {
+    let (ids, mode) = printed.trim().split_once(' ')?;
+    let (owner, group) = ids.split_once(':')?;
+    Some(Rights {
+        owner: owner.parse().ok()?,
+        group: group.parse().ok()?,
+        mode: u32::from_str_radix(mode, 8).ok()?,
+    })
 }
 
 /// `path` with every link in it resolved.
@@ -1173,6 +1254,7 @@ pub async fn resolve(target: Target<'_>, path: &FilePath) -> Result<FilePath, Fi
             | FileError::TooLarge { .. }
             | FileError::TooLong(_)
             | FileError::Left { .. }
+            | FileError::Changed
             | FileError::Protocol(_) => e,
         })?;
     let text = String::from_utf8_lossy(&output);
@@ -1247,27 +1329,28 @@ pub async fn download(
     let command = pack_command(path).ok_or(FileError::NotAFile(EntryKind::Directory))?;
     let ExecStream {
         input,
-        mut output,
+        output,
         error,
         exit,
     } = open(target, &command).await?;
     drop(input);
     let errors = tokio::spawn(read_error(error));
-    let header = first_entry(&mut output).await;
-    let (flag, size) = match header {
-        Ok(found) => found,
-        Err(protocol) => {
-            // An archive that never started: the command failed or is missing.
-            let stderr = errors.await.unwrap_or_default();
-            return Err(match exit.await {
-                ExitStatus::CommandNotFound => not_found(&command),
-                ExitStatus::Exited(0) => protocol,
-                ExitStatus::Exited(_) | ExitStatus::Failed(_) => {
-                    FileError::failed(error_text(&stderr))
-                }
-            });
-        }
-    };
+    let mut output = BufReader::new(output);
+    if output
+        .fill_buf()
+        .await
+        .map_err(|e| FileError::Protocol(e.to_string()))?
+        .is_empty()
+    {
+        let stderr = errors.await.unwrap_or_default();
+        return Err(match exit.await {
+            ExitStatus::CommandNotFound => not_found(&command),
+            ExitStatus::Exited(0) => FileError::Protocol("the archive is empty".to_owned()),
+            ExitStatus::Failed(message) if stderr.is_empty() => FileError::failed(message),
+            ExitStatus::Exited(_) | ExitStatus::Failed(_) => FileError::failed(error_text(&stderr)),
+        });
+    }
+    let (flag, size) = first_entry(&mut output).await?;
     match entry_kind(flag) {
         EntryKind::File => {}
         kind @ (EntryKind::Directory | EntryKind::Link | EntryKind::Other) => {
@@ -1369,35 +1452,78 @@ pub async fn read(target: Target<'_>, path: &FilePath, limit: u64) -> Result<Vec
     Ok(out)
 }
 
-/// Writes `body`, `size` bytes, as the file `name` in `folder` (replacing one of that name),
-/// inside a tar archive on standard input.
+/// Writes `body`, `size` bytes, as the file `path`, through a folder beside it. What is at `path`
+/// is refused, or replaced with `replace`: the new file then has its owner, group and permission
+/// bits.
+///
+/// A write that breaks off, or a full volume, leaves `path` as it was, and a program that reads it
+/// never sees half of it. A user who may not give the file to its owner becomes the owner.
+///
+/// `later` gives the connection for what follows the last byte of `body`, which can come long after
+/// the first.
 ///
 /// # Errors
 ///
-/// When `body` is not `size` bytes or fails, or the command fails.
+/// When `body` is not `size` bytes or fails, something is at `path` that is not to be replaced, or
+/// a command fails.
 pub async fn upload<E: std::fmt::Display + Send>(
     target: Target<'_>,
-    folder: &FilePath,
-    name: &str,
+    path: &FilePath,
+    size: u64,
+    body: Pin<Box<dyn Stream<Item = Result<Vec<u8>, E>> + Send + '_>>,
+    replace: bool,
+    later: impl Future<Output = Arc<dyn Cluster>> + Send,
+) -> Result<(), FileError> {
+    let staged = Staged::beside(target, path).await?;
+    let unpacked = unpack(target, &staged, size, body).await;
+    let cluster = later.await;
+    let target = Target {
+        cluster: cluster.as_ref(),
+        ..target
+    };
+    let written = async {
+        unpacked?;
+        if replace && stat(target, path).await?.is_some() {
+            let rights = rights(target, path).await?;
+            let owner = format!("{}:{}", rights.owner, rights.group);
+            match succeed(target, &owner_command(&staged.entry, &owner), 0).await {
+                Ok(_)
+                | Err(FileError::Failed {
+                    failure: Failure::PermissionDenied,
+                    ..
+                }) => {}
+                Err(error) => return Err(error),
+            }
+            let mode = format!("{:o}", rights.mode);
+            succeed(target, &mode_command(&staged.entry, &mode), 0).await?;
+        }
+        staged.place(target, path, replace).await
+    }
+    .await;
+    staged.clean(target, written).await
+}
+
+/// Writes `body` as the entry of `staged`, inside a tar archive on standard input.
+async fn unpack<E: std::fmt::Display + Send>(
+    target: Target<'_>,
+    staged: &Staged,
     size: u64,
     mut body: Pin<Box<dyn Stream<Item = Result<Vec<u8>, E>> + Send + '_>>,
 ) -> Result<(), FileError> {
-    if !valid_name(name) {
-        return Err(FileError::Protocol(format!("{name:?} is not a name")));
-    }
-    let command = unpack_command(folder);
+    let name = staged.entry.name().unwrap_or_default();
+    let command = unpack_command(&staged.folder);
     let ExecStream {
         mut input,
         output,
         error,
-        mut exit,
+        exit,
     } = open(target, &command).await?;
     let modified = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let write = async {
         input
-            .write_all(&file_header(name, size, modified))
+            .write_all(&file_header(name, size, modified, 0o644))
             .await
             .map_err(|e| FileError::failed(e.to_string()))?;
         let mut sent = 0_u64;
@@ -1428,15 +1554,7 @@ pub async fn upload<E: std::fmt::Display + Send>(
         drop(input);
         Ok(())
     };
-    let sending = async {
-        tokio::select! {
-            biased;
-            written = write => (exit.await, written),
-            // Nobody reads the input now, so a write would wait forever. `tar` exits with 0 only
-            // after it has read the whole file.
-            status = &mut exit => (status, Ok(())),
-        }
-    };
+    let sending = write_until_exit(exit, write);
     let ((status, written), _, stderr) =
         tokio::join!(sending, read_error(output), read_error(error));
     // A missing tar or a failed unpack says more than the broken pipe it leaves the writer.
@@ -1451,52 +1569,6 @@ pub async fn upload<E: std::fmt::Display + Send>(
     }
 }
 
-/// Writes `size` bytes of `body` in the place of the file `path`, which keeps its owner, group and
-/// permission bits.
-///
-/// The bytes go to a file beside it first, so a write that breaks off, or a full volume, leaves
-/// the old file as it was, and a program that reads it never sees half of it. A user who may not
-/// give the file to its owner becomes the owner.
-///
-/// # Errors
-///
-/// As [`upload`], and when the file does not exist.
-pub async fn replace<E: std::fmt::Display + Send>(
-    target: Target<'_>,
-    path: &FilePath,
-    size: u64,
-    body: Pin<Box<dyn Stream<Item = Result<Vec<u8>, E>> + Send + '_>>,
-) -> Result<(), FileError> {
-    let folder = path.parent().unwrap_or_else(FilePath::root);
-    let beside = beside(path, "upload")?;
-    let name = beside.name().unwrap_or_default().to_owned();
-    let rights = succeed(target, &rights_command(path), MAX_ERROR).await?;
-    let rights = String::from_utf8_lossy(&rights);
-    let (owner, mode) = rights
-        .trim()
-        .split_once(' ')
-        .ok_or_else(|| FileError::Protocol(format!("stat printed {rights:?}")))?;
-    let written = async {
-        upload(target, &folder, &name, size, body).await?;
-        match succeed(target, &owner_command(&beside, owner), 0).await {
-            Ok(_)
-            | Err(FileError::Failed {
-                failure: Failure::PermissionDenied,
-                ..
-            }) => {}
-            Err(error) => return Err(error),
-        }
-        succeed(target, &mode_command(&beside, mode), 0).await?;
-        succeed(target, &swap_command(&beside, path), 0).await
-    }
-    .await;
-    if written.is_err() {
-        // The write's own error says more than a failed clean-up.
-        let _cleaned = remove(target, &beside).await;
-    }
-    written.map(drop)
-}
-
 /// Makes the folder `path`.
 ///
 /// # Errors
@@ -1509,20 +1581,26 @@ pub async fn make_dir(target: Target<'_>, path: &FilePath) -> Result<(), FileErr
 /// How an entry gets to its new path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transfer {
-    /// It leaves the old one.
+    /// It leaves the old one, within one mount.
+    Rename,
+    /// It leaves the old one, for another mount.
     Move,
     /// It stays at the old one too.
     Copy,
 }
 
-/// Moves or copies `from` to `to`. What is at `to` is refused, or replaced with `replace`: it
-/// stays until all of `from` is beside it.
+/// Moves or copies `from` to `to`. What is at `to` is refused, or replaced with `replace`.
+///
+/// A copy, and a move from another mount, writes beside `to` first and takes the name `to` when
+/// all of it is there. So a command that Zeabur no longer waits for never changes `to`, and a move
+/// deletes `from` last.
 ///
 /// # Errors
 ///
-/// When `to` exists and is not to be replaced, `from` does not exist, the command fails, or it
-/// still runs after `MOVE_TIME` ([`FileError::TooLong`]). [`FileError::Left`] names the files a
-/// replacement left beside `to`.
+/// When `to` exists and is not to be replaced, `from` does not exist, or a command fails.
+/// [`FileError::Changed`] when `from` changed while a move copied it, [`FileError::TooLong`] when
+/// the copy still runs after `COPY_TIME`, and [`FileError::Left`] with what a replacement left
+/// beside `to`.
 pub async fn transfer(
     target: Target<'_>,
     how: Transfer,
@@ -1530,12 +1608,8 @@ pub async fn transfer(
     to: &FilePath,
     replace: bool,
 ) -> Result<(), FileError> {
-    let taken = stat(target, to).await?.is_some();
-    if taken && !replace {
-        return Err(FileError::Failed {
-            failure: Failure::Exists,
-            message: format!("{to} exists"),
-        });
+    if !replace && stat(target, to).await?.is_some() {
+        return Err(exists(to));
     }
     if stat(target, from).await?.is_none() {
         return Err(FileError::Failed {
@@ -1543,79 +1617,150 @@ pub async fn transfer(
             message: format!("{from}: No such file or directory"),
         });
     }
-    if !taken {
-        return put(target, how, from, to).await;
+    if how == Transfer::Rename {
+        return place(target, from, to, &rename_command(from, to), replace).await;
     }
-    let new = beside(to, "new")?;
-    let old = beside(to, "replaced")?;
-    let replaced = async {
-        put(target, how, from, &new).await?;
-        succeed(target, &rename_command(to, &old), 0).await?;
-        succeed(target, &rename_command(&new, to), 0).await?;
-        remove(target, &old).await
+    let staged = Staged::beside(target, to).await?;
+    let copied = async {
+        let before = versions(target, how, from).await?;
+        succeed(target, &copy_command(from, &staged.entry), 0).await?;
+        let after = versions(target, how, from).await?;
+        Ok::<_, FileError>(before == after)
     };
-    let error = match replaced.await {
-        Ok(()) => return Ok(()),
-        // The container still writes `new`, and `to` is as it was.
-        Err(error @ FileError::TooLong(_)) => {
-            return Err(FileError::Left {
-                error: Box::new(error),
-                at: vec![new],
-            });
+    let Ok(copied) = tokio::time::timeout(COPY_TIME, copied).await else {
+        // The container still writes the entry.
+        return Err(FileError::TooLong(COPY_TIME));
+    };
+    let placed = async {
+        if !copied? {
+            return Err(FileError::Changed);
         }
-        Err(error) => error,
-    };
-    // The command's own error says more than a failed clean-up.
+        staged.place(target, to, replace).await
+    }
+    .await;
+    staged.clean(target, placed).await?;
     match how {
-        Transfer::Copy => {
-            let _cleaned = remove(target, &new).await;
-        }
-        Transfer::Move => {
-            if matches!(stat(target, from).await, Ok(None)) {
-                let _back = put(target, how, &new, from).await;
-            }
-        }
+        Transfer::Move => remove(target, from).await,
+        Transfer::Copy | Transfer::Rename => Ok(()),
     }
-    if matches!(stat(target, to).await, Ok(None)) {
-        let _back = succeed(target, &rename_command(&old, to), 0).await;
-    }
-    let mut at = Vec::new();
-    for path in [new, old] {
-        if !matches!(stat(target, &path).await, Ok(None)) {
-            at.push(path);
-        }
-    }
-    Err(if at.is_empty() {
-        error
-    } else {
-        FileError::Left {
-            error: Box::new(error),
-            at,
-        }
-    })
 }
 
-/// Moves or copies `from` to `to`, where nothing is.
-async fn put(
+/// What tells whether a move may delete `from` after it copied it.
+async fn versions(
     target: Target<'_>,
     how: Transfer,
     from: &FilePath,
+) -> Result<Vec<u8>, FileError> {
+    match how {
+        Transfer::Move => {
+            let versions = succeed(target, &versions_command(from), MAX_NAMES_OUTPUT).await?;
+            // A listing that was cut can hide a change.
+            if versions.len() >= MAX_NAMES_OUTPUT {
+                return Err(FileError::failed(format!(
+                    "{from}: too many files to compare"
+                )));
+            }
+            Ok(versions)
+        }
+        Transfer::Copy | Transfer::Rename => Ok(Vec::new()),
+    }
+}
+
+/// A new folder beside a path, with one entry that gets the path's name.
+struct Staged {
+    folder: FilePath,
+    entry: FilePath,
+}
+
+impl Staged {
+    async fn beside(target: Target<'_>, path: &FilePath) -> Result<Self, FileError> {
+        let folder = beside(path, "new")?;
+        let entry = path
+            .name()
+            .and_then(|name| folder.join(name))
+            .ok_or_else(|| FileError::Protocol(format!("{path} is too long a path")))?;
+        succeed(target, &make_private_dir_command(&folder), 0).await?;
+        Ok(Self { folder, entry })
+    }
+
+    /// Puts the entry at `path`.
+    async fn place(
+        &self,
+        target: Target<'_>,
+        path: &FilePath,
+        replace: bool,
+    ) -> Result<(), FileError> {
+        let folder = path.parent().unwrap_or_else(FilePath::root);
+        let command = move_into_command(&self.entry, &folder);
+        place(target, &self.entry, path, &command, replace).await
+    }
+
+    /// Deletes the folder. `done` says more than a failed clean-up.
+    async fn clean(
+        &self,
+        target: Target<'_>,
+        done: Result<(), FileError>,
+    ) -> Result<(), FileError> {
+        let _cleaned = remove(target, &self.folder).await;
+        done
+    }
+}
+
+/// Puts `from` at `to` with `command`, which leaves what is at `to`. With `replace`, a file takes
+/// the place of a file in one step, and anything else is set aside until `from` is there.
+async fn place(
+    target: Target<'_>,
+    from: &FilePath,
     to: &FilePath,
+    command: &[String],
+    replace: bool,
 ) -> Result<(), FileError> {
-    let command = match how {
-        Transfer::Move => rename_command(from, to),
-        Transfer::Copy => copy_command(from, to),
+    let taken = if replace {
+        stat(target, to).await?
+    } else {
+        None
     };
-    let done = tokio::time::timeout(MOVE_TIME, succeed(target, &command, 0))
-        .await
-        .unwrap_or(Err(FileError::TooLong(MOVE_TIME)));
-    let failed = |error: &FileError| !matches!(error, FileError::TooLong(_));
-    // A move between file systems can fail after it has copied everything and deleted a part of
-    // `from`, so what a move left at `to` stays.
-    if how == Transfer::Copy && done.as_ref().is_err_and(failed) {
-        let _cleaned = remove(target, to).await;
+    let Some(taken) = taken else {
+        return put(target, from, to, command).await;
+    };
+    let is_file = |stat: &Stat| stat.kind == EntryKind::File;
+    if is_file(&taken) && stat(target, from).await?.is_some_and(|s| is_file(&s)) {
+        return succeed(target, &swap_command(from, to), 0).await.map(drop);
+    }
+    let old = beside(to, "replaced")?;
+    put(target, to, &old, &rename_command(to, &old)).await?;
+    let Err(error) = put(target, from, to, command).await else {
+        return remove(target, &old).await;
+    };
+    match put(target, &old, to, &rename_command(&old, to)).await {
+        Ok(()) => Err(error),
+        Err(_) => Err(FileError::Left {
+            error: Box::new(error),
+            at: vec![old],
+        }),
+    }
+}
+
+/// Runs `command`, which renames `from` to `to` unless something is there. Some versions of `mv`
+/// then end without an error.
+async fn put(
+    target: Target<'_>,
+    from: &FilePath,
+    to: &FilePath,
+    command: &[String],
+) -> Result<(), FileError> {
+    let done = succeed(target, command, 0).await;
+    if stat(target, from).await?.is_some() && stat(target, to).await?.is_some() {
+        return Err(exists(to));
     }
     done.map(drop)
+}
+
+fn exists(path: &FilePath) -> FileError {
+    FileError::Failed {
+        failure: Failure::Exists,
+        message: format!("{path} exists"),
+    }
 }
 
 /// A path in the folder of `path` that nothing has, for a file Zeabur makes and removes.
@@ -1655,15 +1800,15 @@ pub async fn remove(target: Target<'_>, path: &FilePath) -> Result<(), FileError
     succeed(target, &remove_command(path), 0).await.map(drop)
 }
 
-/// Reads one tar archive of a single file from `input`: its name and contents. For the in-memory
-/// cluster and tests.
+/// Reads the name, contents and mode of a single file for the in-memory cluster.
 ///
 /// # Errors
 ///
 /// When the archive is not one file.
-pub async fn read_archive(
+#[cfg(feature = "memory")]
+pub(crate) async fn read_archive(
     input: &mut (impl AsyncRead + Unpin + ?Sized),
-) -> Result<(String, Vec<u8>), FileError> {
+) -> Result<(String, Vec<u8>, u32), FileError> {
     let mut name = None;
     loop {
         let block = read_block(input).await?;
@@ -1686,7 +1831,10 @@ pub async fn read_archive(
         let name = name.unwrap_or_else(|| {
             String::from_utf8_lossy(short.get(..end).unwrap_or_default()).into_owned()
         });
-        return Ok((name, data));
+        let mode = Header::from_byte_slice(&block)
+            .mode()
+            .map_err(|e| FileError::Protocol(e.to_string()))?;
+        return Ok((name, data, mode));
     }
 }
 
@@ -1740,6 +1888,8 @@ mod tests {
                 resolve_command(&file),
                 pack_command(&file).unwrap(),
                 make_dir_command(&file),
+                move_into_command(&file, &folder),
+                versions_command(&file),
                 rename_command(&file, &folder.join("new").unwrap()),
                 copy_command(&file, &folder.join("new").unwrap()),
                 sizes_command(&file),
@@ -1899,6 +2049,31 @@ mod tests {
     }
 
     #[test]
+    fn unicode_stat_batches_fit_the_exec_uri() {
+        let paths: Vec<_> = (0..95)
+            .map(|i| path(&format!("/data/{}{i:02}", "檔".repeat(80))))
+            .collect();
+        let request = kube::core::Request::new("/api/v1/namespaces/shop/pods".to_owned());
+        let split = batches(&paths);
+        for batch in &split {
+            let params = kube::api::AttachParams::default()
+                .container("web")
+                .stdin(true);
+            let exec = request
+                .exec("web", stat_command(batch, true), &params)
+                .unwrap();
+            let (_, paths) = exec
+                .uri()
+                .query()
+                .unwrap()
+                .split_once("&command=--")
+                .unwrap();
+            assert!(paths.len() <= STAT_BATCH_BYTES);
+        }
+        assert_eq!(split.concat(), paths);
+    }
+
+    #[test]
     fn stat_batches_keep_every_path_once_and_in_order() {
         let paths: Vec<FilePath> = (0..450).map(|i| path(&format!("/d/{i:0200}"))).collect();
         let split = batches(&paths);
@@ -1917,11 +2092,12 @@ mod tests {
         let long = "x".repeat(200);
         for name in ODD.iter().copied().chain([long.as_str()]) {
             let data = b"hello\0world".repeat(100);
-            let mut archive = file_header(name, data.len() as u64, 0);
+            let mut archive = file_header(name, data.len() as u64, 0, 0o644);
             archive.extend_from_slice(&data);
             archive.extend(archive_end(data.len() as u64));
             assert_eq!(archive.len() % BLOCK, 0);
-            let (read, contents) = read_archive(&mut archive.as_slice()).await.unwrap();
+            let (read, contents, mode) = read_archive(&mut archive.as_slice()).await.unwrap();
+            assert_eq!(mode, 0o644);
             assert_eq!(read, name);
             assert_eq!(contents, data);
             let (kind, size) = first_entry(&mut archive.as_slice()).await.unwrap();
@@ -1937,7 +2113,7 @@ mod tests {
 
     #[test]
     fn a_header_reads_back_and_a_wrong_checksum_is_refused() {
-        let mut block = *header(b"a.txt", 5, EntryType::Regular, 0).as_bytes();
+        let mut block = *header(b"a.txt", 5, EntryType::Regular, 0, 0o644).as_bytes();
         assert_eq!(parse_header(&block).unwrap(), (b'0', 5));
         if let Some(byte) = block.get_mut(0) {
             *byte = b'b';
@@ -1963,6 +2139,10 @@ mod tests {
             (
                 "mkdir: cannot create directory '/d/x': File exists",
                 Failure::Exists,
+            ),
+            (
+                "stat: cannot stat '/data': Permission denied",
+                Failure::PermissionDenied,
             ),
             ("weird", Failure::Other),
         ] {

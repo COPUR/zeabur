@@ -1,25 +1,32 @@
 import type { Page, Route } from "@playwright/test"
 
 import type { Schemas } from "../../src/api/client"
+import { answer as answerGateways } from "../api"
 import { expect, test } from "../fixtures"
 
 const url = "/projects/shop/services/Deployment/web?tab=networking"
 const host = "www.shop.example.com"
 
-/** Answers the checks of web with www.shop.example.com's DNS as `dns()` has it. */
-async function answer(page: Page, dns: () => Partial<Schemas.DomainCheck>) {
+type Found = Partial<Schemas.DomainCheck> & Partial<Pick<Schemas.RouteTraceView, "state">>
+
+/** Answers the checks of web with www.shop.example.com as `found()` has it. */
+async function answer(page: Page, found: () => Found) {
   await page.route("**/services/deployment/web/trace", async (route: Route) => {
     const response = await route.fetch()
     const trace = (await response.json()) as Schemas.ServiceTrace
+    const { state, ...dns } = found()
     const routes = trace.routes.map((r) =>
-      r.address === host && r.domain ? { ...r, domain: { ...r.domain, ...dns() } } : r,
+      r.address === host && r.domain
+        ? { ...r, state: state ?? r.state, domain: { ...r.domain, ...dns } }
+        : r,
     )
     await route.fulfill({ response, json: { ...trace, routes } })
   })
 }
 
 test("a domain without a record is finished from its block", async ({ page }) => {
-  let dns: Partial<Schemas.DomainCheck> = {}
+  await page.setViewportSize({ width: 860, height: 900 })
+  let dns: Found = {}
   await answer(page, () => dns)
   await page.goto(url)
   const row = page.getByRole("listitem").filter({ hasText: host })
@@ -29,19 +36,44 @@ test("a domain without a record is finished from its block", async ({ page }) =>
   for (const name of ["Copy name", "Copy value"])
     await expect(block.getByRole("button", { name })).toBeVisible()
 
-  dns = { dns: "elsewhere", setup: "elsewhere", resolved: ["198.51.100.7"] }
+  const name = block.getByText(host, { exact: true })
+  await expect(name).toBeVisible()
+  expect(
+    await name.evaluate((node) => {
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      const rect = range.getBoundingClientRect()
+      return rect.height <= parseFloat(getComputedStyle(node).lineHeight)
+    }),
+  ).toBe(true)
+
+  dns = { state: "elsewhere", dns: "elsewhere", setup: "elsewhere", resolved: ["198.51.100.7"] }
   await block.getByRole("button", { name: "Check again" }).click()
   await expect(block).toContainText("Now 198.51.100.7")
   await expect(block).toContainText("203.0.113.10")
 
-  dns = { dns: "unknown", setup: "unknown" }
+  dns = { state: "unknown", dns: "unknown", setup: "unknown" }
   await block.getByRole("button", { name: "Check again" }).click()
-  await expect(block).toContainText("Couldn't look up this domain")
+  await expect(block).toContainText("The cluster got no DNS result")
   await expect(row).not.toContainText("No DNS record found")
 
-  dns = { dns: "pointsHere", setup: "valid", resolved: ["203.0.113.10"] }
+  dns = { state: "reachable", dns: "pointsHere", setup: "valid", resolved: ["203.0.113.10"] }
   await block.getByRole("button", { name: "Check again" }).click()
   await expect(block).toContainText("Record found")
+})
+
+test("a domain's check that was not read again keeps what the last one found", async ({ page }) => {
+  await answer(page, () => ({}))
+  await page.goto(url)
+  const block = page.getByRole("group", { name: `DNS record for ${host}` })
+  await expect(block).toContainText("Add this record at your DNS provider")
+  await page.route("**/services/deployment/web/trace", (route) => route.abort())
+  await block.getByRole("button", { name: "Check again" }).click()
+  await expect(block.getByRole("status")).toContainText("Couldn't read the connection check", {
+    timeout: 20_000,
+  })
+  await expect(block.getByRole("status")).not.toContainText("Checked just now")
+  await expect(block).toContainText("Add this record at your DNS provider")
 })
 
 test("a domain is added in a dialog that says what it still needs", async ({ page }) => {
@@ -66,7 +98,7 @@ test("a domain's page has every setting, by keyboard on a phone", async ({ page 
   for (const name of [
     "HTTPS certificate",
     "Redirect",
-    "Password",
+    "Password protection",
     "Allowed IP addresses",
     "Error page",
   ])
@@ -92,7 +124,7 @@ test("a setting waits in the draft and is taken back on its row", async ({ page 
   await drawer.getByRole("button", { name: "Generate" }).click()
   await expect(drawer.getByRole("textbox", { name: "Password" })).not.toHaveValue("")
   await drawer.getByRole("button", { name: "Add to changes" }).click()
-  await expect(access).toContainText("Visitors enter a password")
+  await expect(access).toContainText("Visitors need a password")
   await expect(access).toContainText("Changed")
   await access.getByRole("button", { name: "Undo Password" }).click()
   await expect(access).not.toContainText("Changed")
@@ -110,7 +142,7 @@ test("an allow list without the person's own address says so", async ({ page }) 
   const first = drawer.getByRole("textbox", { name: "IP address 1" })
   await expect(first).toHaveValue("198.51.100.24")
   await first.fill("203.0.113.0/24")
-  await expect(drawer).toContainText("Your address 198.51.100.24 isn't in the list")
+  await expect(drawer).toContainText("Your current IP 198.51.100.24 isn't in the list")
   await drawer.getByRole("button", { name: "Add my address" }).click()
   await expect(drawer.getByRole("textbox", { name: "IP address 2" })).toHaveValue("198.51.100.24")
   await expect(drawer).not.toContainText("isn't in the list")
@@ -121,4 +153,56 @@ test("Overview and Networking say the same about a domain", async ({ page }) => 
   await expect(page.getByRole("main").getByText("No DNS record found")).toBeVisible()
   await page.goto(url)
   await expect(page.getByRole("main").getByText("No DNS record found")).toBeVisible()
+})
+
+test("a chosen Gateway stays when the new domain does not fit", async ({ page }) => {
+  await answerGateways(page, "listProjectGateways", ["shop"], {
+    gateways: {
+      items: [
+        { namespace: "edge", name: "public", listeners: [{ name: "web", hostname: "*.a.test" }] },
+      ],
+    },
+  })
+  await page.goto(url)
+  await page.getByRole("button", { name: "Add domain" }).click()
+  const dialog = page.getByRole("dialog", { name: "Add domain" })
+  const field = dialog.getByRole("textbox", { name: "Domain" })
+  const route = dialog.getByRole("combobox", { name: "Route" })
+  await field.fill("shop.a.test")
+  await route.click()
+  await page.getByRole("option", { name: /edge\/public/ }).click()
+  await field.fill("shop.b.test")
+  await expect(route).toContainText("edge/public")
+  await expect(dialog).toContainText("Choose another Gateway or Ingress")
+  await expect(dialog.getByRole("button", { name: "Add to changes" })).toBeDisabled()
+  await field.press("Enter")
+  await route.click()
+  await page.getByRole("option", { name: /Ingress/ }).click()
+  await dialog.getByRole("button", { name: "Add to changes" }).click()
+  await expect(dialog).toBeHidden()
+})
+
+test("a rule for Pods without labels says why it can't be added", async ({ page }) => {
+  await page.route("**/network-policy/presets?*", (route) => route.fulfill({ json: { items: [] } }))
+  await page.goto(url)
+  await page.getByTestId("reach-add").click()
+  await page.getByRole("menuitem", { name: "Isolate this service" }).click()
+  await expect(page.getByRole("main")).toContainText("the Pods of web have no labels")
+})
+
+test("a failed domain check can be retried and a missing result is inconclusive", async ({
+  page,
+}) => {
+  let failed = true
+  await page.route("**/services/deployment/web/trace", async (route) => {
+    if (failed) return route.fulfill({ status: 500, json: {} })
+    const response = await route.fetch()
+    await route.fulfill({ response, json: { ...(await response.json()), routes: [] } })
+  })
+  await page.goto(`${url}&domain=shop.example.com`)
+  const state = page.getByRole("region", { name: "Status" })
+  await expect(state).toContainText("Couldn't read the connection check", { timeout: 15000 })
+  failed = false
+  await state.getByRole("button", { name: "Check again" }).click()
+  await expect(state).toContainText("Not confirmed")
 })

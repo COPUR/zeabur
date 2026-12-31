@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { Schemas } from "@/api/client"
 import {
+  domainCheckLabel,
   cleanDomain,
   dnsSetup,
   domainEntries,
@@ -12,7 +13,6 @@ import {
   plainFirst,
   recordsFor,
   recordType,
-  traceOf,
   wildcardFor,
   domainPlace,
   entryAt,
@@ -180,27 +180,6 @@ describe("needsDns", () => {
   })
 })
 
-test("a domain with a broken path shows that path, whichever Service is checked first", () => {
-  const checked = (
-    backend: string,
-    status: Schemas.HopStatus,
-    { ingress = "web", step = "targetPort" as Schemas.HopStep } = {},
-  ) => ({
-    address: "a.example.com",
-    via: { kind: "Ingress", name: ingress },
-    status,
-    hops: [{ step, status, message: { key: "trace.step.ready" as const } }],
-    backend,
-  })
-  const of = (...routes: ReturnType<typeof checked>[]) =>
-    traceOf(routes, { host: "a.example.com", ingress: "web" })?.backend
-  expect(of(checked("web", "ok"), checked("api", "failed"))).toBe("api")
-  expect(of(checked("web", "ok"), checked("api", "unknown"))).toBe("api")
-  expect(of(checked("web", "ok"), checked("docs", "failed", { ingress: "docs" }))).toBe("web")
-  expect(of(checked("web", "failed", { step: "ready" }), checked("api", "failed"))).toBe("api")
-  expect(of()).toBeUndefined()
-})
-
 describe("the domain of new services", () => {
   const records = [{ type: "A", value: "203.0.113.10" }]
   const suffix = (name: string, more: Partial<Schemas.SuffixCheck> = {}): Schemas.SuffixCheck => ({
@@ -281,4 +260,10 @@ describe("the address of a domain's page", () => {
     expect(entryAt(entries, "c.example.com")).toBeUndefined()
     expect(entryAt(entries)).toBeUndefined()
   })
+})
+
+test("a pending domain check takes precedence over an unread trace", () => {
+  expect(domainCheckLabel(true, true)).toBe("domain.checking")
+  expect(domainCheckLabel(false, true)).toBe("domain.checkUnread")
+  expect(domainCheckLabel(false, false)).toBe("domain.unknown")
 })

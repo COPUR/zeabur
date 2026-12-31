@@ -118,6 +118,117 @@ mod tests {
         );
     }
 
+    /// `web` runs three pods of 200m and `api` one, and `compute` allows `hard` of CPU.
+    fn two_services(hard: &str) -> MemoryCluster {
+        let cluster = cluster("800m");
+        cluster.update(|s| {
+            let deployments = &mut s.objects.get_mut("shop").unwrap().deployments;
+            let mut api = deployments[0].clone();
+            api.metadata.name = Some("api".to_owned());
+            deployments[0].spec.as_mut().unwrap().replicas = Some(3);
+            deployments.push(api);
+            let quota = &mut s.resource_quotas.get_mut("shop").unwrap()[0];
+            quota.status.as_mut().unwrap().hard =
+                serde_json::from_value(json!({"requests.cpu": hard})).unwrap();
+        });
+        cluster
+    }
+
+    /// kube-apiserver refuses one more pod of `name`, as `status`.
+    fn refuses_pod(cluster: &MemoryCluster, name: &str, code: u16, reason: &str, message: &str) {
+        let status = zeabur_core::problem::Status::new(code, reason, message);
+        cluster.update(|s| {
+            s.admission_refusals
+                .insert(format!("Pod/{name}-dry-run-"), status);
+        });
+    }
+
+    const NO_ROOM: &str = "pods \"api-dry-run\" is forbidden: exceeded quota: compute, requested: \
+                           requests.cpu=200m, used: requests.cpu=800m, limited: requests.cpu=800m";
+
+    fn scaled(name: &str, replicas: u32) -> Value {
+        json!({"op": "scale", "workload": {"kind": "Deployment", "name": name},
+               "replicas": replicas})
+    }
+
+    fn asks(name: &str, cpu: &str) -> Value {
+        json!({"op": "resources", "workload": {"kind": "Deployment", "name": name},
+               "requests": {"cpu": cpu}})
+    }
+
+    /// The pods that the plan removes can still run when the new ones start.
+    #[tokio::test]
+    async fn a_full_quota_refuses_new_pods_whatever_else_the_plan_frees() {
+        for (changes, at) in [
+            (json!([scaled("web", 1), scaled("api", 2)]), 1),
+            (json!([scaled("api", 2), scaled("web", 1)]), 0),
+            (json!([asks("web", "100m"), scaled("api", 2)]), 1),
+            (json!([asks("api", "100m"), scaled("api", 2)]), 1),
+        ] {
+            let cluster = two_services("800m");
+            refuses_pod(&cluster, "api", 403, "Forbidden", NO_ROOM);
+            let problem = refused(&cluster, changes).await;
+            assert_eq!(problem["kind"], "quota-exceeded", "{problem}");
+            assert_eq!(problem["at"]["change"], at, "{problem}");
+        }
+    }
+
+    /// Each scale fits alone, so the refusal is at the second.
+    #[tokio::test]
+    async fn of_two_scales_that_fit_alone_the_second_is_refused() {
+        let cluster = two_services("1");
+        for one in [scaled("web", 4), scaled("api", 2)] {
+            preview(&cluster, json!([one])).await;
+        }
+        let problem = refused(&cluster, json!([scaled("web", 4), scaled("api", 2)])).await;
+        assert_eq!(problem["kind"], "quota-exceeded", "{problem}");
+        assert_eq!(problem["at"]["change"], 1, "{problem}");
+    }
+
+    /// The new pod replaces one, but the Pod of the dry run is one more.
+    #[tokio::test]
+    async fn a_full_quota_does_not_refuse_another_request_for_the_same_replicas() {
+        let cluster = two_services("800m");
+        refuses_pod(&cluster, "api", 403, "Forbidden", NO_ROOM);
+        for cpu in ["100m", "250m"] {
+            preview(&cluster, json!([asks("api", cpu)])).await;
+        }
+    }
+
+    /// A `LimitRange` maximum refuses the Pod, and its default limit makes a request above it
+    /// invalid. Neither shows in the Deployment's own dry run.
+    #[tokio::test]
+    async fn a_larger_request_that_the_limit_range_does_not_allow_is_refused() {
+        for (code, reason, kind, words) in [
+            (
+                403,
+                "Forbidden",
+                "policy-denied",
+                "maximum cpu usage per Container is 250m, but request is 300m",
+            ),
+            (
+                422,
+                "Invalid",
+                "invalid",
+                "must be less than or equal to cpu limit of 250m",
+            ),
+        ] {
+            let cluster = cluster("0");
+            refuses_pod(&cluster, "web", code, reason, words);
+            let (_, problem) = send(
+                &app(&cluster),
+                "POST",
+                "/api/v1/projects/shop/plan",
+                Some(&json!({"changes": [asks("web", "300m")]})),
+            )
+            .await;
+            assert_eq!(problem["kind"], kind, "{problem}");
+            assert_eq!(problem["at"]["change"], 0, "{problem}");
+            assert!(problem.to_string().contains(words), "{problem}");
+            preview(&cluster, json!([asks("web", "100m")])).await;
+        }
+    }
+
     /// A roll replaces pods without adding any, so a full quota does not refuse it.
     #[tokio::test]
     async fn a_roll_is_not_held_to_the_quota() {
@@ -185,6 +296,90 @@ mod tests {
                 "mountPaths": ["/cache"]}])
         );
         assert_eq!(preview["removals"], json!([]));
+    }
+
+    /// The dry run answers with the strategy, and the changed container's readiness probe holds the
+    /// old pod until the new command works.
+    #[tokio::test]
+    async fn a_start_command_warns_when_the_old_pods_do_not_wait_for_it() {
+        let checked = json!({"tcpSocket": {"port": 80}});
+        for (strategy, probe, replicas, warned) in [
+            ("RollingUpdate", json!(null), 1, Some("noReadinessProbe")),
+            ("RollingUpdate", checked.clone(), 1, None),
+            ("Recreate", checked, 1, Some("stopsFirst")),
+            ("Recreate", json!(null), 0, None),
+        ] {
+            let cluster = cluster("0");
+            cluster.update(|s| {
+                let spec = s.objects.get_mut("shop").unwrap().deployments[0]
+                    .spec
+                    .as_mut()
+                    .unwrap();
+                spec.replicas = Some(replicas);
+                if strategy == "Recreate" {
+                    spec.strategy = serde_json::from_value(json!({"type": strategy})).unwrap();
+                }
+                spec.template.spec.as_mut().unwrap().containers[0].readiness_probe =
+                    serde_json::from_value(probe.clone()).unwrap();
+            });
+            let (_, body) = send(
+                &app(&cluster),
+                "POST",
+                "/api/v1/projects/shop/plan",
+                Some(
+                    &json!({"changes": [{"op": "startCommand", "workload": workload(),
+                    "set": {"type": "shell", "line": "exec web"}}]}),
+                ),
+            )
+            .await;
+            let expected: Vec<Value> = warned
+                .iter()
+                .map(|reason| {
+                    json!({"type": "commandUnproven", "workload": workload(), "reason": reason})
+                })
+                .collect();
+            assert_eq!(
+                body["warnings"],
+                json!(expected),
+                "{strategy} {probe}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_roll_says_whether_the_serving_container_has_a_readiness_check() {
+        let probe = json!({"tcpSocket": {"port": 80}});
+        let side =
+            |probe: &Value| json!({"name": "side", "image": "side:1", "readinessProbe": probe});
+        let web = |probe: &Value| {
+            json!({"name": "web", "image": "web:1", "ports": [{"containerPort": 80}],
+                "readinessProbe": probe})
+        };
+        for (containers, ready) in [
+            (json!([side(&probe), web(&json!(null))]), false),
+            (json!([side(&json!(null)), web(&probe)]), true),
+            (json!([side(&probe)]), true),
+        ] {
+            let cluster = cluster("0");
+            cluster.update(|s| {
+                let deployment = &mut s.objects.get_mut("shop").unwrap().deployments[0];
+                let spec = deployment
+                    .spec
+                    .as_mut()
+                    .unwrap()
+                    .template
+                    .spec
+                    .as_mut()
+                    .unwrap();
+                spec.containers = serde_json::from_value(containers.clone()).unwrap();
+            });
+            let preview =
+                preview(&cluster, json!([{"op": "restart", "workload": workload()}])).await;
+            assert_eq!(
+                preview["rollouts"][0]["readinessProbe"], ready,
+                "{containers}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -259,5 +454,52 @@ mod tests {
         )
         .await;
         assert_eq!(preview["domains"], json!([]), "{preview}");
+    }
+
+    /// A route that may not be read is not a route that is gone, and no page server helps it.
+    #[tokio::test]
+    async fn a_page_on_a_route_that_was_not_read_says_what_was_not_read() {
+        for (resource, op) in [
+            ("ingresses.networking.k8s.io", "maintenance"),
+            ("ingresses.networking.k8s.io", "errorPages"),
+            ("services", "errorPages"),
+        ] {
+            let cluster = cluster("0");
+            cluster.update(|s| {
+                s.served.push(ServedResource::readable(
+                    "traefik.io",
+                    "v1alpha1",
+                    "middlewares",
+                    "Middleware",
+                    true,
+                ));
+                s.forbidden_in_namespaces.insert(resource.to_owned());
+                s.forbidden_resources.insert(resource.to_owned());
+                let objects = s.objects.get_mut("shop").unwrap();
+                objects.ingresses.push(
+                    serde_json::from_value(json!({
+                        "metadata": {"name": "web", "namespace": "shop", "uid": "u-1"},
+                        "spec": {"ingressClassName": "traefik",
+                            "rules": [{"host": "shop.example.com"}]}
+                    }))
+                    .unwrap(),
+                );
+            });
+            let mut change = json!({"op": op, "enabled": true,
+                "route": {"kind": "Ingress", "name": "web"}});
+            if op == "maintenance" {
+                change["hostname"] = json!("shop.example.com");
+            }
+            let (status, problem) = send(
+                &app(&cluster),
+                "POST",
+                "/api/v1/projects/shop/plan",
+                Some(&json!({"changes": [change]})),
+            )
+            .await;
+            assert_eq!(status.as_u16(), 503, "{resource}: {problem}");
+            assert_eq!(problem["code"], "unread", "{problem}");
+            assert!(problem.to_string().contains(resource), "{problem}");
+        }
     }
 }

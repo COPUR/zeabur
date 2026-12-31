@@ -4,17 +4,20 @@ import type { Schemas } from "@/api/client"
 import {
   add,
   addable,
+  buildsWait,
   isChanged,
   isTicked,
   labelChange,
   labelProblem,
   labelsElsewhere,
   listed,
+  nextReservation,
+  otherArchitectures,
   reservationForm,
   reservationRequest,
+  stayingHere,
   tick,
   allowAll,
-  unticked,
   validKey,
 } from "@/model/reservation"
 
@@ -30,93 +33,101 @@ const service = (
 
 const helm = { type: "tool", tool: "Helm" } as const
 
-const reservation = (
-  services: Schemas.ReservationService[],
-  state: Partial<Schemas.Reservation> = {},
-): Schemas.Reservation => ({
-  id: "cluster/nodes/vps-3/reservation",
-  reserved: false,
-  now: false,
-  limited: false,
-  services,
-  others: [],
-  ...state,
-})
-
 const names = (services: Schemas.ReservationService[]) => services.map((s) => s.workload.name)
+
+describe("a server for builds", () => {
+  it("lists the services that still run there", () => {
+    const services = [
+      service("api", { here: true }),
+      service("agent", { here: true, fixed: { type: "everywhere" } }),
+      service("elsewhere"),
+    ]
+    expect(stayingHere(services).map((s) => s.name)).toEqual(["api"])
+  })
+
+  it("names the processors its images don't run on", () => {
+    const [own, same, other] = [
+      { name: "vps-1", architecture: "arm64" },
+      { name: "vps-2", architecture: "arm64" },
+      { name: "vps-3", architecture: "amd64" },
+    ] as const
+    expect(otherArchitectures(own, [own, same, other])).toEqual(["amd64"])
+    expect(otherArchitectures(own, [own, same])).toEqual([])
+  })
+
+  it("can be asked for the same choice again only while Zeabur Builder does not follow it", () => {
+    const again = (who: "all" | "builds", only: boolean, servers: string[]) =>
+      nextReservation({
+        who,
+        now: who,
+        builds: { only, servers },
+        services: [],
+        form: undefined,
+      })
+    expect(again("all", false, [])).toBeUndefined()
+    expect(again("all", true, [])).toEqual({ type: "all" })
+    expect(again("builds", true, ["vps-3"])).toBeUndefined()
+    expect(again("builds", false, ["vps-3"])).toEqual({ type: "builds" })
+  })
+
+  it("has builds wait only while none is left for them", () => {
+    expect(buildsWait({ only: true, servers: [] })).toBe(true)
+    expect(buildsWait({ only: true, servers: ["vps-1"] })).toBe(false)
+    expect(buildsWait({ only: false, servers: [] })).toBe(false)
+    expect(buildsWait(undefined)).toBe(false)
+  })
+})
 
 describe("who can use a server", () => {
   it("clears and selects the whole list, except what another tool writes", () => {
-    const data = reservation([
+    const services = [
       service("api", { here: true }),
       service("web", { here: true }),
       service("chart", { here: true, allowed: true, fixed: helm }),
       service("elsewhere"),
-    ])
+    ]
     const ticked = (form: ReturnType<typeof reservationForm>) =>
-      names(data.services.filter((s) => isTicked(s, form)))
-    const cleared = allowAll(data.services, reservationForm(data), false)
+      names(services.filter((s) => isTicked(s, form)))
+    const cleared = allowAll(services, reservationForm(false, services), false)
     expect(ticked(cleared)).toEqual(["chart"])
-    expect(ticked(allowAll(data.services, cleared, true))).toEqual(["api", "web", "chart"])
+    expect(ticked(allowAll(services, cleared, true))).toEqual(["api", "web", "chart"])
   })
 
   it("starts with what runs on an open server, except what another tool writes", () => {
-    const data = reservation([
+    const services = [
       service("api", { here: true }),
       service("chart", { here: true, fixed: helm }),
       service("web"),
-    ])
-    const form = { ...reservationForm(data), who: "chosen" as const }
-    expect(names(listed(data.services, form))).toStrictEqual(["api", "chart"])
-    expect(names(addable(data.services, form))).toStrictEqual(["web"])
-    expect(names(unticked(data.services, form))).toStrictEqual(["chart"])
-    expect(reservationRequest(data.services, form)).toStrictEqual({
+    ]
+    const form = reservationForm(false, services)
+    expect(names(listed(services, form))).toStrictEqual(["api", "chart"])
+    expect(names(addable(services, form))).toStrictEqual(["web"])
+    expect(reservationRequest(services, form)).toStrictEqual({
       type: "chosen",
       services: [{ namespace: "shop", kind: "Deployment", name: "api" }],
-      now: false,
     })
-  })
-
-  it("starts with the permitted services of a reserved one", () => {
-    const data = reservation([service("api", { allowed: true }), service("web", { here: true })], {
-      reserved: true,
-      now: true,
-    })
-    const form = reservationForm(data)
-    expect(form).toMatchObject({ who: "chosen", now: true })
-    expect(names(unticked(data.services, form))).toStrictEqual(["web"])
   })
 
   it("lists the permitted services first, and has nothing to review until one changes", () => {
-    const data = reservation(
-      [service("api", { here: true }), service("web", { here: true, allowed: true })],
-      { reserved: true },
-    )
-    const form = reservationForm(data)
-    expect(names(listed(data.services, form))).toStrictEqual(["web", "api"])
-    expect(isChanged(data, form)).toBe(false)
-    expect(isChanged(data, { ...form, now: true })).toBe(true)
-    expect(isChanged(data, { ...form, who: "all" })).toBe(true)
+    const services = [service("api", { here: true }), service("web", { here: true, allowed: true })]
+    const form = reservationForm(true, services)
+    expect(names(listed(services, form))).toStrictEqual(["web", "api"])
+    expect(isChanged(services, form)).toBe(false)
+    expect(isChanged(services, allowAll(services, form, true))).toBe(true)
   })
 
-  it("asks for what is ticked and added, and for nothing more when all may use it", () => {
+  it("asks for what is ticked and added", () => {
     const services = [service("api", { here: true }), service("web")]
     const [api, web] = services.map((s) => s.workload)
-    let form = { ...reservationForm(reservation(services)), who: "chosen" as const }
     if (!api || !web) throw new Error("two services")
-    form = { ...add(tick(form, api, false), web), who: "chosen" }
+    const form = add(tick(reservationForm(false, services), api, false), web)
     expect(reservationRequest(services, form)).toMatchObject({ services: [web] })
     expect(names(listed(services, form))).toStrictEqual(["web", "api"])
-    expect(reservationRequest(services, { ...form, who: "all" })).toStrictEqual({ type: "all" })
-  })
-
-  it("shows a server only another tool limits as open", () => {
-    expect(reservationForm(reservation([], { limited: true })).who).toBe("all")
   })
 
   it("shows what another tool writes as it is, and never asks for it", () => {
     const services = [service("chart", { allowed: true, fixed: helm }), service("web")]
-    const form = reservationForm(reservation(services, { reserved: true }))
+    const form = reservationForm(true, services)
     expect(names(services.filter((s) => isTicked(s, form)))).toStrictEqual(["chart"])
     expect(reservationRequest(services, form)).toMatchObject({ services: [] })
   })

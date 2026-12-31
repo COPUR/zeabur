@@ -11,13 +11,14 @@
 //! them again, whatever their names. A `roleRef` cannot change, so a role change creates the new
 //! binding, then deletes the old one: a refused create leaves the old role.
 //!
-//! An API token gets the same bindings as a member ([`Holder::Token`]), named
-//! `zeabur-api-token-<name>`, labelled [`TOKEN_LABEL`]. A token is never an admin.
+//! An API token gets the same project bindings as a member ([`Holder::Token`]), named
+//! `zeabur-api-token-<name>:<role>`, labelled [`TOKEN_LABEL`]. The chart binds the baseline to all
+//! tokens at once, by the group of their namespace. A token is never an admin.
 //!
 //! A holder who is a Developer in at least one project also gets a `RoleBinding` named
 //! `zeabur-registry-<binding>` in the build registry's namespace to [`REGISTRY_ROLE`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use k8s_openapi::api::rbac::v1::{RoleRef, Subject};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -185,6 +186,39 @@ impl Holder {
         }
     }
 
+    /// Whether a binding in `namespace` with `subjects` gives its role to the holder. A
+    /// `ClusterRoleBinding` has no namespace.
+    #[must_use]
+    pub fn named_in(&self, subjects: Option<&[Subject]>, namespace: Option<&str>) -> bool {
+        subjects
+            .into_iter()
+            .flatten()
+            .any(|s| self.is(s, namespace))
+    }
+
+    /// Whether `subject` is the holder. A token's ServiceAccount is also the user
+    /// `system:serviceaccount:<namespace>:<name>` [k8s-authn]. A ServiceAccount without a
+    /// namespace is in the `namespace` of the binding [k8s-rbac].
+    ///
+    /// [k8s-authn]: https://kubernetes.io/docs/reference/access-authn-authz/authentication/#service-account-tokens
+    /// [k8s-rbac]: https://github.com/kubernetes/kubernetes/blob/v1.34.0/pkg/registry/rbac/validation/rule.go
+    #[must_use]
+    pub fn is(&self, subject: &Subject, namespace: Option<&str>) -> bool {
+        match (self, subject.kind.as_str()) {
+            (Self::Member(username), "User") => {
+                subject.name.strip_prefix(USER_PREFIX) == Some(username.as_str())
+            }
+            (Self::Token(name), "User") => {
+                subject.name == format!("system:serviceaccount:{API_TOKENS_NAMESPACE}:{name}")
+            }
+            (Self::Token(name), "ServiceAccount") => {
+                subject.namespace.as_deref().or(namespace) == Some(API_TOKENS_NAMESPACE)
+                    && subject.name == *name
+            }
+            _ => false,
+        }
+    }
+
     /// The subject a binding names: the user, or the token's ServiceAccount.
     #[must_use]
     pub fn subjects(&self) -> Vec<Subject> {
@@ -224,7 +258,7 @@ pub fn role_binding(project: &str, holder: &Holder, role: ProjectRole) -> RoleBi
     }
 }
 
-/// The `ClusterRoleBinding` that gives `holder` the baseline.
+/// The `ClusterRoleBinding` that gives a member the baseline.
 #[must_use]
 pub fn baseline_binding(holder: &Holder) -> ClusterRoleBinding {
     ClusterRoleBinding {
@@ -261,7 +295,8 @@ pub struct Binding {
     pub name: String,
     /// The project (its namespace).
     pub project: String,
-    /// `None`: it names another role (edited by hand), so it is replaced like a changed one.
+    /// `None`: it names another role or not the holder (edited by hand), so it is replaced like a
+    /// changed one.
     pub role: Option<ProjectRole>,
     /// Its `uid`, for a deletion that holds only while it is the same object.
     pub uid: Option<String>,
@@ -278,9 +313,12 @@ pub fn bindings_of(objects: Vec<RoleBinding>) -> Vec<Binding> {
             if name == holder.registry_binding_name() {
                 return None;
             }
+            let project = object.metadata.namespace?;
+            let role = ProjectRole::of(&object.role_ref)
+                .filter(|_| holder.named_in(object.subjects.as_deref(), Some(&project)));
             Some(Binding {
-                project: object.metadata.namespace?,
-                role: ProjectRole::of(&object.role_ref),
+                project,
+                role,
                 uid: object.metadata.uid,
                 holder,
                 name,
@@ -294,17 +332,18 @@ pub fn bindings_of(objects: Vec<RoleBinding>) -> Vec<Binding> {
 
 /// Each member's projects, from `bindings`; a binding to another role is left out.
 #[must_use]
-pub fn grants_by_member(bindings: &[Binding]) -> BTreeMap<String, Vec<ProjectGrant>> {
-    let members: BTreeSet<&Holder> = bindings.iter().map(|binding| &binding.holder).collect();
+pub fn grants_by_member<'a>(
+    bindings: impl IntoIterator<Item = &'a Binding>,
+) -> BTreeMap<String, Vec<ProjectGrant>> {
+    let mut members: BTreeMap<&str, BTreeMap<&str, ProjectRole>> = BTreeMap::new();
+    for binding in bindings {
+        if let (Holder::Member(username), Some(role)) = (&binding.holder, binding.role) {
+            record_role(members.entry(username).or_default(), &binding.project, role);
+        }
+    }
     members
         .into_iter()
-        .filter_map(|holder| {
-            let Holder::Member(username) = holder else {
-                return None;
-            };
-            let grants = grants_of(bindings, holder);
-            (!grants.is_empty()).then(|| (username.clone(), grants))
-        })
+        .map(|(name, roles)| (name.to_owned(), project_grants(roles)))
         .collect()
 }
 
@@ -315,12 +354,24 @@ pub fn grants_of(bindings: &[Binding], holder: &Holder) -> Vec<ProjectGrant> {
     let mut roles: BTreeMap<&str, ProjectRole> = BTreeMap::new();
     for binding in bindings.iter().filter(|b| b.holder == *holder) {
         if let Some(role) = binding.role {
-            let held = roles.entry(&binding.project).or_insert(role);
-            if role == ProjectRole::Developer {
-                *held = role;
-            }
+            record_role(&mut roles, &binding.project, role);
         }
     }
+    project_grants(roles)
+}
+
+fn record_role<'a>(
+    roles: &mut BTreeMap<&'a str, ProjectRole>,
+    project: &'a str,
+    role: ProjectRole,
+) {
+    let held = roles.entry(project).or_insert(role);
+    if role == ProjectRole::Developer {
+        *held = role;
+    }
+}
+
+fn project_grants(roles: BTreeMap<&str, ProjectRole>) -> Vec<ProjectGrant> {
     roles
         .into_iter()
         .map(|(project, role)| ProjectGrant {
@@ -340,22 +391,34 @@ pub enum Step {
 }
 
 /// The writes that take `holder`'s `current` bindings to `wanted`. Creates come first, so a
-/// refused one leaves the member what they had.
+/// refused one leaves the member what they had. Only a binding that has the name of a new one goes
+/// before it.
 #[must_use]
 pub fn steps(holder: &Holder, current: &[Binding], wanted: &[ProjectGrant]) -> Vec<Step> {
     let mine: Vec<&Binding> = current.iter().filter(|b| b.holder == *holder).collect();
     let gives = |binding: &Binding, grant: &ProjectGrant| {
         binding.project == grant.project && binding.role == Some(grant.role)
     };
-    let creates = wanted
+    let missing: Vec<&ProjectGrant> = wanted
         .iter()
         .filter(|grant| !mine.iter().any(|binding| gives(binding, grant)))
-        .map(|grant| Step::Create(grant.clone()));
-    let deletes = mine
-        .iter()
+        .collect();
+    let (first, last): (Vec<&Binding>, Vec<&Binding>) = mine
+        .into_iter()
         .filter(|binding| !wanted.iter().any(|grant| gives(binding, grant)))
-        .map(|binding| Step::Delete((*binding).clone()));
-    creates.chain(deletes).collect()
+        .partition(|binding| {
+            missing.iter().any(|grant| {
+                binding.project == grant.project
+                    && binding.name == holder.project_binding_name(grant.role)
+            })
+        });
+    let delete = |binding: &Binding| Step::Delete(binding.clone());
+    first
+        .into_iter()
+        .map(delete)
+        .chain(missing.into_iter().map(|grant| Step::Create(grant.clone())))
+        .chain(last.into_iter().map(delete))
+        .collect()
 }
 
 /// The wanted projects, checked: each a namespace name, each once.
@@ -457,8 +520,23 @@ pub fn own_change(person: &str, change: &MemberChange) -> Result<(), Refusal> {
         | MemberChange::CreateToken { .. }
         | MemberChange::TokenAccess { .. }
         | MemberChange::RenewToken { .. }
-        | MemberChange::DeleteToken { .. } => Ok(()),
+        | MemberChange::DeleteToken { .. }
+        | MemberChange::ConnectApp { .. }
+        | MemberChange::EditApp { .. }
+        | MemberChange::ReplaceAppSecret { .. }
+        | MemberChange::DisconnectApp { .. } => Ok(()),
     }
+}
+
+/// Where an app that members sign in to runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum AppKind {
+    /// On a server, which can keep a secret.
+    Server,
+    /// In a browser or on a person's device, which cannot.
+    Device,
 }
 
 /// A change to the members, as a person asks for it.
@@ -512,8 +590,8 @@ pub enum MemberChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<ProjectRole>,
     },
-    /// Remove a member: the role bindings Zeabur made for them, their links, passkeys, linked
-    /// accounts and sessions, then the member. Nobody removes themselves.
+    /// Remove a member: the role bindings Zeabur made for them, then the member, whose links,
+    /// passkeys, linked accounts and sessions end with them. Nobody removes themselves.
     #[serde(rename_all = "camelCase")]
     Remove {
         /// The member.
@@ -556,6 +634,54 @@ pub enum MemberChange {
     DeleteToken {
         /// The token.
         name: String,
+    },
+    /// Connect an app, so that members can sign in to it: its `OAuthClient`, with a client ID
+    /// made from its name, and a secret when it runs on a server.
+    #[serde(rename_all = "camelCase")]
+    ConnectApp {
+        /// Its name, which members see when they sign in.
+        #[cfg_attr(feature = "openapi", schema(max_length = 128))]
+        name: String,
+        /// Where it runs. This cannot change later.
+        kind: AppKind,
+        /// The addresses a sign-in may return to (redirect URIs), compared exactly.
+        #[cfg_attr(feature = "openapi", schema(max_items = 16))]
+        addresses: Vec<String>,
+        /// Where people open it. Anyone who opens the sign-in page can see it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home_url: Option<String>,
+        /// Whether it can act on the cluster as each person who signs in.
+        #[serde(default)]
+        cluster_access: bool,
+    },
+    /// Change an app: all of these replace what it has.
+    #[serde(rename_all = "camelCase")]
+    EditApp {
+        /// The app.
+        client_id: String,
+        /// Its name.
+        #[cfg_attr(feature = "openapi", schema(max_length = 128))]
+        name: String,
+        /// The addresses a sign-in may return to; none for an app that uses no address.
+        #[cfg_attr(feature = "openapi", schema(max_items = 16))]
+        addresses: Vec<String>,
+        /// Where people open it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        home_url: Option<String>,
+        /// Whether it can act on the cluster as each person who signs in.
+        cluster_access: bool,
+    },
+    /// Give an app on a server another secret. The one it has stops working at once.
+    #[serde(rename_all = "camelCase")]
+    ReplaceAppSecret {
+        /// The app.
+        client_id: String,
+    },
+    /// Disconnect an app: members can no longer sign in to it with Zeabur.
+    #[serde(rename_all = "camelCase")]
+    DisconnectApp {
+        /// The app.
+        client_id: String,
     },
 }
 
@@ -616,10 +742,6 @@ mod tests {
             object["subjects"],
             json!([{"kind": "ServiceAccount", "name": "ci", "namespace": API_TOKENS_NAMESPACE}])
         );
-        assert_eq!(
-            value(baseline_binding(&token))["roleRef"]["name"],
-            BASELINE_ROLE
-        );
         let read = bindings_of(vec![serde_json::from_value(object).unwrap()]);
         assert_eq!(read[0].holder, token);
         assert_eq!(read[0].role, Some(ProjectRole::Developer));
@@ -641,7 +763,7 @@ mod tests {
                 "metadata": {"name": name, "namespace": "shop",
                              "labels": {MANAGED_BY: by, MEMBER_LABEL: label}},
                 "roleRef": {"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": role},
-                "subjects": [],
+                "subjects": Holder::member(label).subjects(),
             }))
             .unwrap()
         };
@@ -691,6 +813,85 @@ mod tests {
                 "ada".to_owned(),
                 vec![grant("shop", ProjectRole::Developer)]
             )])
+        );
+    }
+
+    /// A `RoleBinding` gives its role to its subjects alone, whatever its labels say.
+    #[test]
+    fn a_binding_that_does_not_name_its_holder_gives_them_no_role_and_is_replaced() {
+        let ada = Holder::member("ada");
+        let developer = [grant("shop", ProjectRole::Developer)];
+        for subjects in [
+            None,
+            Some(Vec::new()),
+            Some(Holder::member("cy").subjects()),
+        ] {
+            let mut object = role_binding("shop", &ada, ProjectRole::Developer);
+            object.subjects = subjects;
+            let read = bindings_of(vec![object]);
+            assert_eq!(grants_of(&read, &ada), []);
+            assert_eq!(
+                steps(&ada, &read, &developer),
+                [
+                    Step::Delete(read[0].clone()),
+                    Step::Create(developer[0].clone())
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_binding_that_names_a_tokens_user_gives_the_token_its_role() {
+        let ci = Holder::token("ci");
+        let wanted = [grant("shop", ProjectRole::Developer)];
+        let mut object = role_binding("shop", &ci, ProjectRole::Developer);
+        object.subjects = Some(vec![Subject {
+            api_group: Some(RBAC_GROUP.to_owned()),
+            kind: "User".to_owned(),
+            name: "system:serviceaccount:zeabur-api-tokens:ci".to_owned(),
+            namespace: None,
+        }]);
+        let read = bindings_of(vec![object]);
+        assert_eq!(grants_of(&read, &ci), wanted);
+        assert_eq!(steps(&ci, &read, &wanted), []);
+    }
+
+    /// As `appliesToUser` in Kubernetes' RBAC authorizer.
+    #[test]
+    fn a_service_account_without_a_namespace_is_in_that_of_the_binding() {
+        let ci = Holder::token("ci");
+        let mut subject = ci.subjects().remove(0);
+        subject.namespace = None;
+        assert!(ci.is(&subject, Some(API_TOKENS_NAMESPACE)));
+        assert!(!ci.is(&subject, Some("shop")));
+        assert!(!ci.is(&subject, None));
+    }
+
+    #[test]
+    fn member_grants_from_one_pass_keep_the_strongest_role_per_project() {
+        use ProjectRole::{Developer, Viewer};
+        let first = [
+            binding("ada", "shop", Some(Viewer)),
+            binding("bob", "shop", Some(Viewer)),
+            binding("cy", "shop", None),
+        ];
+        let second = [
+            binding("ada", "api", Some(Viewer)),
+            binding("ada", "shop", Some(Developer)),
+            Binding {
+                holder: Holder::token("ada"),
+                ..binding("ada", "api", Some(Developer))
+            },
+        ];
+        assert_eq!(
+            grants_by_member(first.iter().chain(&second)),
+            BTreeMap::from([
+                (
+                    "ada".to_owned(),
+                    vec![grant("api", Viewer), grant("shop", Developer)]
+                ),
+                ("bob".to_owned(), vec![grant("shop", Viewer)]),
+            ])
         );
     }
 

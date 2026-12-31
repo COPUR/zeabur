@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test"
 
+import { change } from "../api"
 import { expect, filesIdle, test } from "../fixtures"
 
 const web = "/projects/shop/services/Deployment/web"
@@ -46,6 +47,29 @@ async function drop(page: Page, names: string[], text = "text") {
   )
   await list(page).dispatchEvent("dragover", { dataTransfer })
   await list(page).dispatchEvent("drop", { dataTransfer })
+}
+
+/** The address of the next file written to a container. */
+async function written(page: Page) {
+  const socket = await page.waitForEvent("websocket", (s) => s.url().includes("/files/upload?"))
+  const file = new URL(socket.url().replace(/^ws/, "http").replace("/upload?", "/content?"))
+  for (const name of ["size", "replace"]) file.searchParams.delete(name)
+  return file.href
+}
+
+/** Lets a test hold the files written to a container until it calls what `hold` gives. Call this
+ * before the page opens. */
+async function holding(page: Page) {
+  let held = Promise.resolve()
+  await page.routeWebSocket(/\/files\/upload\?/, async (socket) => {
+    await held
+    socket.connectToServer()
+  })
+  return () => {
+    let write = () => {}
+    held = new Promise<void>((resolve) => (write = resolve))
+    return write
+  }
 }
 
 test("the files open where the program starts, and a link opens the same folder", async ({
@@ -277,43 +301,177 @@ test("what comes from the cluster stays where it is", async ({ page }) => {
   await expect(item(page, "Copy")).toHaveCount(0)
 })
 
+async function saveOnce(page: Page) {
+  await panel(page).getByRole("button", { name: "More ways to save" }).click()
+  await page.getByRole("menuitem", { name: /Change only this replica/ }).click()
+}
+
+test("a kept image file can be restored at phone width", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 })
+  await page.goto(`${web}?tab=files&path=/app&file=package.json`)
+  const editor = panel(page).getByRole("textbox", { name: /Contents of package.json/ })
+  await editor.fill("kept")
+  const more = panel(page).getByRole("button", { name: "More ways to save" })
+  await more.press("Enter")
+  await expect(page.getByRole("menuitem", { name: /Save as a secret/ })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await page.keyboard.press("Escape")
+  await panel(page).getByRole("button", { name: "Save and keep" }).press("Enter")
+  const review = dialog(page, "Keep /app/package.json")
+  await expect(review).toContainText("can't change it")
+  await expect(review).toContainText("You can restore the original file in Files")
+  await expect(review).toContainText("stay online while replicas are replaced")
+  await expect(review).toContainText("password or key")
+  await review.getByRole("button", { name: "Save and keep" }).click()
+  await expect(page.getByText("Applied", { exact: true })).toBeVisible()
+  await expect(async () => {
+    await page.goto(`${web}?tab=files&path=/app`)
+    await expect(row(page, "package.json")).toContainText("Config file", { timeout: 3000 })
+  }).toPass({ timeout: 15000 })
+  await row(page, "package.json").dblclick()
+  await expect(editor).toHaveText("kept")
+  await editor.fill("kept again")
+  await panel(page).getByRole("button", { name: "Review changes" }).click()
+  await expect(review).toContainText("Reloader then restarts web")
+  await review.getByRole("button", { name: "Save and keep" }).click()
+  await expect(review).toBeHidden()
+  await expect(editor).toHaveText("kept again")
+  await panel(page).getByRole("button", { name: "Up one folder" }).click()
+  await row(page, "package.json").click({ button: "right" })
+  await item(page, "Restore the original file").click()
+  const restore = dialog(page, "Restore the original file")
+  await restore.getByRole("button", { name: "Restore the original file" }).click()
+  await expect(restore).toBeHidden()
+  await expect(async () => {
+    await page.goto(`${web}?tab=files&path=/app&file=package.json`)
+    await expect(editor).toContainText("node server.js", { timeout: 3000 })
+  }).toPass({ timeout: 15000 })
+})
+
+test("a stopped service can keep a secret without showing its contents", async ({ page }) => {
+  await page.goto("/projects/shop/services/CronJob/nightly-report?tab=files")
+  await panel(page).getByRole("button", { name: "New file" }).click()
+  const path = page.getByRole("textbox", { name: "Path", exact: true })
+  await path.fill("/app/token")
+  await path.press("Enter")
+  await page.getByRole("textbox", { name: "Contents of token" }).fill("keep-me-private")
+  await page.getByRole("button", { name: "More ways to save" }).press("Enter")
+  await expect(page.getByRole("menuitem", { name: /Save and keep/ })).toBeVisible()
+  await expect(page.getByRole("menuitem", { name: /Change only this replica/ })).toHaveCount(0)
+  await page.keyboard.press("End")
+  await page.keyboard.press("Enter")
+  const review = dialog(page, "Keep /app/token")
+  await expect(review).toContainText(
+    "Files in the image can't be read while the service is stopped",
+  )
+  await expect(review).toContainText("You can delete the file in Files")
+  await expect(review).not.toContainText("keep-me-private")
+  await review.getByRole("button", { name: "Save as a secret" }).click()
+  await expect(panel(page).getByText("/app/token", { exact: true })).toBeVisible()
+  await panel(page).getByRole("button", { name: "Delete", exact: true }).click()
+  await expect(dialog(page, "Delete")).toContainText("/app/token")
+})
+
+test("a new binary file is kept byte for byte", async ({ page }) => {
+  await page.goto("/projects/shop/services/CronJob/nightly-report?tab=files")
+  await panel(page).getByRole("button", { name: "New file" }).click()
+  const path = page.getByRole("textbox", { name: "Path", exact: true })
+  await path.fill("/app/data.bin")
+  await path.press("Enter")
+  const picker = page.getByRole("dialog").locator('input[type="file"]')
+  const upload = (buffer: Buffer) =>
+    picker.setInputFiles({ name: "data.bin", mimeType: "application/octet-stream", buffer })
+  const save = page.getByRole("button", { name: "Save and keep", exact: true })
+  await upload(Buffer.alloc(1024 * 1024 + 1))
+  await save.click()
+  await expect(page.getByRole("dialog")).toContainText("disk")
+  await upload(Buffer.from([0, 255, 1]))
+  const planned = page.waitForResponse("**/projects/shop/plan")
+  await save.click()
+  const response = await planned
+  expect((await response.json()).objects[0].write.body.binaryData.file).toBe("AP8B")
+  await dialog(page, "Keep /app/data.bin").getByRole("button", { name: "Save and keep" }).click()
+  await expect(panel(page).getByText("/app/data.bin", { exact: true })).toBeVisible()
+})
+
 test("a file is edited in place, and typed text is not lost by leaving", async ({ page }) => {
   await page.goto(`${web}?tab=files&path=/app&file=server.js`)
   const contents = panel(page).getByRole("textbox", { name: "Contents of server.js" })
   const text = `console.log(${Date.now()})`
   await contents.fill(text)
   await page.getByRole("tab", { name: "Overview" }).click()
-  const leave = dialog(page, "server.js is not saved")
+  const leave = dialog(page, "server.js hasn't been saved")
   await leave.getByRole("button", { name: "Stay" }).click()
   await expect(contents).toHaveText(text)
-  await panel(page).getByRole("button", { name: "Save changes" }).click()
+  await saveOnce(page)
   await expect(said(page, "Saved server.js")).toBeVisible()
   await page.reload()
   await expect(contents).toHaveText(text)
 })
 
+test("an edit keeps the Windows line ends of a file, and shows them when Unix ones are there too", async ({
+  page,
+}) => {
+  for (const [name, text, marks, saved] of [
+    ["dos.txt", "one\r\ntwo\r\n", 0, "new\r\none\r\ntwo\r\n"],
+    ["mixed.txt", "one\ntwo\r\nthree\r\n", 2, "new\none\ntwo\r\nthree\r\n"],
+  ] as const) {
+    await scratch(page, `${web}?tab=files&path=/tmp`)
+    await drop(page, [name], text)
+    await row(page, name).dblclick()
+    const contents = panel(page).getByRole("textbox", { name: `Contents of ${name}` })
+    await expect(contents).toContainText("one")
+    await expect(contents.getByLabel("Control character carriage return")).toHaveCount(marks)
+    await contents.press("ControlOrMeta+Home")
+    await contents.pressSequentially("new\n")
+    const url = written(page)
+    await saveOnce(page)
+    await expect(said(page, `Saved ${name}`)).toBeVisible()
+    expect(await (await page.request.get(await url)).text()).toBe(saved)
+  }
+})
+
 test("what is typed while a file is saved stays", async ({ page }) => {
+  const hold = await holding(page)
   await page.goto(`${web}?tab=files&path=/app&file=server.js`)
   const contents = panel(page).getByRole("textbox", { name: "Contents of server.js" })
-  const save = panel(page).getByRole("button", { name: "Save changes" })
-  let write = () => {}
-  const written = new Promise<void>((resolve) => (write = resolve))
-  await page.route("**/files**", async (route) => {
-    if (route.request().method() !== "GET") await written
-    await route.continue()
-  })
+  const save = panel(page).getByRole("button", { name: "Save and keep" })
+  const write = hold()
   const text = `first ${Date.now()}`
   await contents.fill(text)
-  await save.click()
+  await saveOnce(page)
   await expect(save).toBeDisabled()
   await contents.fill(`${text}, then more`)
   write()
   await expect(said(page, "Saved server.js")).toBeVisible()
   await expect(contents).toHaveText(`${text}, then more`)
-  await save.click()
+  await saveOnce(page)
   await expect(save).toHaveCount(0)
   await page.reload()
   await expect(contents).toHaveText(`${text}, then more`)
+})
+
+test("what is typed while a save leaves only Windows line ends doubles none of them", async ({
+  page,
+}) => {
+  const hold = await holding(page)
+  await scratch(page, `${web}?tab=files&path=/tmp`)
+  await drop(page, ["mixed.txt"], "one\ntwo\r\n")
+  await row(page, "mixed.txt").dblclick()
+  const contents = panel(page).getByRole("textbox", { name: "Contents of mixed.txt" })
+  await expect(contents).toContainText("one")
+  const write = hold()
+  await contents.press("ControlOrMeta+Home")
+  for (let i = 0; i < 4; i++) await contents.press("Delete")
+  await saveOnce(page)
+  await contents.press("ControlOrMeta+End")
+  await contents.pressSequentially("three")
+  write()
+  await expect(said(page, "Saved mixed.txt")).toBeVisible()
+  const again = written(page)
+  await saveOnce(page)
+  await expect(panel(page).getByRole("button", { name: "Save and keep" })).toHaveCount(0)
+  expect(await (await page.request.get(await again)).text()).toBe("two\r\nthree")
 })
 
 test("saving does not replace a file that someone else changed, however often it is tried", async ({
@@ -325,17 +483,17 @@ test("saving does not replace a file that someone else changed, however often it
       .getByRole("textbox", { name: /^Contents/ })
       .fill(text)
   }
-  const save = (tab: Page) => panel(tab).getByRole("button", { name: "Save changes" })
+  const save = (tab: Page) => panel(tab).getByRole("button", { name: "Save and keep" })
   await edit(page, `mine ${Date.now()}`)
   const other = await page.context().newPage()
   const theirs = `theirs ${Date.now()}`
   await edit(other, theirs)
-  await save(other).click()
+  await saveOnce(other)
   await expect(said(other, "Saved package.json")).toBeVisible()
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const read = page.waitForResponse((answer) => answer.url().includes("/preview"))
-    await save(page).click()
+    await saveOnce(page)
     await read
     await expect(panel(page).getByRole("alert")).toContainText("The file changed")
     await expect(save(page)).toBeEnabled()
@@ -367,6 +525,95 @@ test("a secret's file shows only on request", async ({ page }) => {
   await expect(panel(page).getByText("BEGIN DEMO")).toBeVisible()
 })
 
+test("an unavailable secret key stays out of the editor after reveal", async ({ page }) => {
+  await page.route("**/objects/core/v1/secrets/web-certs", async (route) => {
+    const response = await route.fetch()
+    const object = await response.json()
+    await route.fulfill({ response, json: { ...object, secretData: {} } })
+  })
+  await page.goto(`${web}?tab=files&path=/app/certs&file=client.key`)
+  await expect(panel(page).getByText("The contents are hidden")).toBeVisible()
+  await panel(page).getByRole("button", { name: "Show contents" }).last().click()
+  await expect(panel(page).getByText(/Couldn’t read the contents or their version/)).toBeVisible()
+  await expect(panel(page).getByRole("textbox", { name: /^Contents/ })).toBeHidden()
+  await expect(panel(page).getByRole("button", { name: "Review changes" })).toBeHidden()
+})
+
+test("restoring the saved text leaves nothing to review", async ({ page }) => {
+  await page.goto(`${web}?tab=files&path=/app/config&file=app.yaml`)
+  const contents = panel(page).getByRole("textbox", { name: /^Contents/ })
+  const review = panel(page).getByRole("button", { name: "Review changes" })
+  await contents.press("x")
+  await expect(review).toBeEnabled()
+  await contents.press("Backspace")
+  await expect(review).toBeHidden()
+})
+
+test("a secret file keeps the version another editor saved before review", async ({ page }) => {
+  const edit = async (tab: Page, value: string) => {
+    await tab.goto(`${web}?tab=files&path=/app/certs&file=client.key`)
+    await panel(tab).getByRole("button", { name: "Show contents" }).last().click()
+    const contents = panel(tab).getByRole("textbox", { name: /^Contents/ })
+    await expect(contents).toContainText("BEGIN DEMO")
+    await contents.fill(value)
+  }
+  const review = (tab: Page) => panel(tab).getByRole("button", { name: "Review changes" })
+  await edit(page, "first draft")
+  const other = await page.context().newPage()
+  await edit(other, "saved later")
+  await review(other).click()
+  const dialogBox = dialog(other, /web-certs/)
+  await expect(dialogBox).toContainText("client.key")
+  await expect(dialogBox).not.toContainText("saved later")
+  await dialogBox.getByRole("button", { name: /^Save/ }).click()
+  await expect(other.getByText("Applied", { exact: true })).toBeVisible()
+  await review(page).click()
+  await expect(page.getByText(/A newer version was saved/).first()).toBeVisible()
+  const response = await page.request.get("/api/v1/projects/shop/objects/core/v1/secrets/web-certs")
+  expect((await response.json()).secretData["client.key"]).toBe(btoa("saved later"))
+})
+
+test("typing on while a secret file is saved leaves edits that can be saved too", async ({
+  page,
+}) => {
+  await page.goto(`${web}?tab=files&path=/app/certs&file=client.key`)
+  await panel(page).getByRole("button", { name: "Show contents" }).last().click()
+  const contents = panel(page).getByRole("textbox", { name: /^Contents/ })
+  const review = panel(page).getByRole("button", { name: "Review changes" })
+  await contents.fill("first")
+  await review.click()
+  let release = () => {}
+  const typed = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route("**/apply", async (route) => {
+    await typed
+    await route.continue()
+  })
+  await page.getByRole("dialog").getByRole("button", { name: /^Save/ }).click()
+  await contents.fill("first and more")
+  let answer = () => {}
+  const asked = new Promise<void>((resolve) => {
+    answer = resolve
+  })
+  await page.route("**/objects/core/v1/secrets/web-certs", async (route) => {
+    await asked
+    await route.continue()
+  })
+  release()
+  await expect(said(page, "Applied")).toBeVisible()
+  await expect(review).toBeDisabled()
+  await expect(contents).toBeEditable()
+  answer()
+  await review.click()
+  const next = dialog(page, /web-certs/)
+  await expect(next).toContainText("client.key")
+  await next.getByRole("button", { name: /^Save/ }).click()
+  await expect(review).toBeHidden()
+  const response = await page.request.get("/api/v1/projects/shop/objects/core/v1/secrets/web-certs")
+  expect((await response.json()).secretData["client.key"]).toBe(btoa("first and more"))
+})
+
 test("the terminal opens in the folder, with the command still to be sent", async ({ page }) => {
   await page.goto(`${web}?tab=files`)
   await row(page, "public").click({ button: "right" })
@@ -380,7 +627,7 @@ test("a replica that is not running offers its config files and a running replic
   await page.goto(
     "/projects/shop/services/Deployment/worker?tab=files&pod=worker-84c2d-w2e5r&path=/app",
   )
-  await expect(panel(page).getByText(/^Replica w2e5r is not running/)).toBeVisible()
+  await expect(panel(page).getByText(/^Replica w2e5r isn't running/)).toBeVisible()
   await panel(page)
     .getByRole("button", { name: /^config/ })
     .click()
@@ -393,7 +640,7 @@ test("a replica that is not running offers its config files and a running replic
 
 test("an image without tar says so, and an empty folder says something else", async ({ page }) => {
   await page.goto("/projects/shop/services/Deployment/error-pages?tab=files")
-  await expect(panel(page).getByText("The files of this image can't be shown")).toBeVisible()
+  await expect(panel(page).getByText("Can't show the files in this image")).toBeVisible()
   await expect(panel(page).getByRole("button", { name: "Add a debug container" })).toBeEnabled()
   await page.goto(`${web}?tab=files&path=/app/node_modules`)
   await expect(panel(page).getByRole("button", { name: "Choose files" })).toBeVisible()
@@ -488,4 +735,58 @@ test("a replica or a bucket in the address that is gone is not replaced by anoth
   await page.goto(`${store}?tab=files&bucket=gone`)
   await expect(panel(page)).toContainText("The bucket gone is gone")
   await expect(list(page)).toBeHidden()
+})
+
+test("an unread bucket list does not mean there are no buckets or that the requested one is gone", async ({
+  page,
+}) => {
+  let partial = false
+  let kind = "Bucket"
+  await change(page, "getProject", ["lab"], (project) => {
+    const files = project.objectStorage.items.find(({ name }) => name === "files")
+    if (!files) throw new Error("lab has no store named files")
+    files.errors = [
+      { code: 422, reason: "Invalid", message: "Could not decode", details: { kind } },
+    ]
+    files.buckets = partial ? files.buckets.filter((b) => b.s3Name === "uploads") : []
+    return project
+  })
+  const unread = "Couldn't read some buckets"
+  await page.goto(store)
+  await expect(page.getByRole("region", { name: "Buckets", exact: true })).toContainText(unread)
+  await page.goto(`${store}?tab=files`)
+  await expect(panel(page)).toContainText(unread)
+  partial = true
+  await page.goto(`${store}?tab=files&bucket=products`)
+  await expect(panel(page)).toContainText(unread)
+  await expect(panel(page)).not.toContainText("is gone")
+  kind = "S3Credentials"
+  await page.goto(`${store}?tab=files&bucket=uploads`)
+  await expect(list(page)).toBeVisible()
+})
+
+test("a bucket can report its size and its objects independently", async ({ page }) => {
+  await change(page, "getProject", ["lab"], (project) => {
+    const files = project.objectStorage.items.find(({ name }) => name === "files")
+    if (!files) throw new Error("lab has no store named files")
+    const bucket = files.buckets[0]
+    files.buckets = [{ usedBytes: 1048576 }, { objects: 1 }, { usedBytes: 0, objects: 0 }, {}].map(
+      (usage, i) => ({
+        ...bucket,
+        name: `bucket-${i}`,
+        s3Name: `bucket-${i}`,
+        usedBytes: null,
+        objects: null,
+        ...usage,
+      }),
+    )
+    return project
+  })
+  await page.goto(store)
+  const buckets = page.getByRole("region", { name: "Buckets", exact: true })
+  const row = (name: string) => buckets.getByRole("listitem").filter({ hasText: name })
+  await expect(row("bucket-0").getByText("1 MiB", { exact: true })).toBeVisible()
+  await expect(row("bucket-1")).toContainText("1 object")
+  await expect(row("bucket-2")).toContainText("0 MiB, 0 objects")
+  await expect(row("bucket-3")).toContainText("Not counted yet")
 })

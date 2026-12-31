@@ -234,6 +234,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claim_says_since_when_no_pod_uses_it_only_while_kubernetes_and_the_pods_agree() {
+        let cluster = cluster();
+        let since = async |status: &str, pods: Value| {
+            let condition = json!([{"type": "Unused", "status": status,
+                "reason": "NoPodsUsingPVC", "lastTransitionTime": "2026-12-03T08:00:00Z"}]);
+            cluster.update(|s| {
+                let shop = s.objects.get_mut("shop").unwrap();
+                shop.pods = from_value(pods).unwrap();
+                for claim in &mut shop.persistent_volume_claims {
+                    claim.status.as_mut().unwrap().conditions =
+                        Some(from_value(condition.clone()).unwrap());
+                }
+            });
+            let body = storage(&cluster).await;
+            let claims = body["claims"]["items"].as_array().unwrap();
+            let data = claims.iter().find(|c| c["claim"] == "web-data").unwrap();
+            data["unusedSince"].clone()
+        };
+        let running = json!([{"metadata": {"name": "copy", "namespace": "shop"},
+            "spec": {"containers": [], "volumes": [{"name": "data",
+                "persistentVolumeClaim": {"claimName": "web-data"}}]},
+            "status": {"phase": "Running"}}]);
+
+        assert_eq!(since("True", json!([])).await, "2026-12-03T08:00:00Z");
+        assert_eq!(since("False", json!([])).await, Value::Null);
+        assert_eq!(since("True", running).await, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn catalog_local_path_disks_share_the_space_of_one_server() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            let id = "local-path-provisioner";
+            let driver = "cluster.local/local-path-provisioner";
+            let mut installed = class("installed", driver, false, false);
+            installed["metadata"]["annotations"] = json!({
+                "meta.helm.sh/release-name": id, "meta.helm.sh/release-namespace": id
+            });
+            s.storage_classes = Some(vec![
+                from_value(class("local-path", driver, false, true)).unwrap(),
+                from_value(installed).unwrap(),
+            ]);
+            let data = &mut s.objects.get_mut("shop").unwrap().persistent_volume_claims[0];
+            data.metadata.annotations = Some(BTreeMap::from([(
+                "volume.kubernetes.io/storage-provisioner".to_owned(),
+                driver.to_owned(),
+            )]));
+        });
+        let project = storage(&cluster).await;
+        let (_, all) = send(&app(&cluster), "GET", "/api/v1/cluster/disks", None).await;
+        for classes in [&project["classes"]["items"], &all["classes"]] {
+            assert_eq!(classes[0]["kind"], "local", "{classes}");
+            assert_eq!(classes[0]["ignoresSize"], true);
+        }
+        let claims = project["claims"]["items"].as_array().unwrap();
+        assert!(
+            claims
+                .iter()
+                .any(|c| c["claim"] == "web-data" && c["ignoresSize"] == true)
+        );
+    }
+
+    #[tokio::test]
     async fn a_claim_says_whether_its_size_is_ignored_also_when_the_classes_are_refused() {
         let cluster = cluster();
         let ignored = async |cluster: &MemoryCluster| -> BTreeMap<String, Value> {
@@ -409,6 +472,12 @@ mod tests {
                 .unwrap(),
             );
         });
+        let claims = || {
+            cluster
+                .inspect(|s| s.objects["shop"].persistent_volume_claims.clone())
+                .unwrap()
+        };
+        let before = claims();
         let app = app(&cluster);
         crate::support::planned_and_applied(
             &app,
@@ -426,10 +495,7 @@ mod tests {
             "web-data-restored"
         );
         assert_eq!(web["spec"]["strategy"], json!({"type": "Recreate"}));
-        let claims = cluster
-            .inspect(|s| s.objects["shop"].persistent_volume_claims.len())
-            .unwrap();
-        assert_eq!(claims, 3, "the old claim stays");
+        assert_eq!(claims(), before);
 
         let (status, _) = crate::common::plan_and_apply(
             &app,

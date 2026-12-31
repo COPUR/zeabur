@@ -1,5 +1,6 @@
 // A database's Backups tab: how far back it can be restored, its backups, and what a restore left
 // to do.
+import { BackUpNow, startable } from "@/components/database-backup/now"
 import { useState, type ReactNode } from "react"
 import ArchiveIcon from "~icons/ph/archive"
 import CaretRightIcon from "~icons/ph/caret-right"
@@ -22,7 +23,6 @@ import { isRefused } from "@/lib/status"
 import { timeZoneChoice } from "@/lib/stores"
 import { backupStanding, isStalled } from "@/model/backup-standing"
 import {
-  backUpNowSummary,
   backupFieldsUnknown,
   backupsOn,
   daysOf,
@@ -32,14 +32,15 @@ import {
   type BackupTarget,
   type Database,
 } from "@/model/databases"
-import { restorePoints } from "@/model/database-restore"
+import { earlierPlace, restorePoints } from "@/model/database-restore"
 import {
   BackupSettings,
   useFirstTarget,
   useKeysFrom,
   useStartBackups,
-} from "@/routes/database/backup-settings"
-import { DatabaseRestore, DatabaseRestores } from "@/routes/database/restore"
+} from "@/components/database-backup/settings"
+import { RestoreRows } from "@/components/restore-rows"
+import { DatabaseRestore, DatabaseRestores } from "@/components/database-backup/restore"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Container } from "@zeabur-oss/design-system/components/container"
 import {
@@ -62,12 +63,14 @@ interface TabProps {
 }
 
 export function DatabaseBackups({
+  all,
   project,
   database,
   operator,
 }: {
   project: string
   database: Database
+  all: Database[]
   /** The component that installs the engine's operator and what takes its backups. */
   operator?: Schemas.ComponentRef
 }) {
@@ -85,7 +88,9 @@ export function DatabaseBackups({
   const props = { project, database, onOpen: setOpen }
   return (
     <div className="flex flex-col gap-5">
-      <DatabaseRestores project={project} database={database} />
+      <RestoreRows>
+        <DatabaseRestores all={all} project={project} database={database} />
+      </RestoreRows>
       {database.backups.standing.state === "notInstalled" && operator ? (
         <InstallAlert
           variant="warn"
@@ -197,11 +202,6 @@ function CheckSettings({
   )
 }
 
-/** Backups are known to be off, so starting them overwrites none that could not be read. */
-export const startable = (database: Database) =>
-  !backupFieldsUnknown(database) &&
-  !["unknown", "notInstalled"].includes(database.backups.standing.state)
-
 /** Zeabur set these backups up, and could read them, so its form can change them. */
 const changeable = (database: Database) => ownBackups(database) && !backupFieldsUnknown(database)
 
@@ -241,48 +241,6 @@ function StartButtons({
       </GateTip>
       <GateTip gate={gate}>
         <Button onClick={plan}>{t("dbBackups.start")}</Button>
-      </GateTip>
-      {planner.dialog}
-    </>
-  )
-}
-
-export function BackUpNow({
-  project,
-  database,
-  size,
-  name,
-}: {
-  project: string
-  database: Database
-  size?: "sm"
-  /** The database, where the button is one of a list. */
-  name?: string
-}) {
-  const t = useT()
-  const planner = useDraftPlanner(project)
-  const gate = useGate(project, "backUpDatabases")
-  // A base backup needs the log that is not archived, so it would fail too.
-  if (!database.backupAbilities?.onDemand || database.backups.archiveFailure) return null
-  const waits = database.backups.ready ? undefined : t("db.backup.starting")
-  const plan = () =>
-    planner.ask(zeabur.planDatabaseBackupNow(project, database.engine, database.name), {
-      title: t("db.backup.planNow", database.name),
-      summary: backUpNowSummary(t, database),
-    })
-  return (
-    <>
-      <GateTip gate={gate}>
-        <Button
-          variant="secondary"
-          size={size}
-          disabled={!!waits}
-          title={waits}
-          aria-label={name ? `${t("db.backup.now")} ${name}` : undefined}
-          onClick={plan}
-        >
-          {t("db.backup.now")}
-        </Button>
       </GateTip>
       {planner.dialog}
     </>
@@ -336,31 +294,41 @@ function CurrentFacts(props: { project: string; database: Database }) {
 function Schedules({ database }: { database: Database }) {
   const t = useT()
   const retention = useRetention(database)
-  const { schedules } = database.backups
+  const { schedules, standing } = database.backups
   if (schedules.length === 0) return <span>{t("db.backup.unscheduled")}</span>
-  return schedules.map((s) => (
-    <span key={s.name}>
-      <ScheduleWords cron={s.cron} />
-      {s.paused ? `${t("common.sep")}${t("backups.paused")}` : null}
-      {retention ? `${t("common.sep")}${retention}` : null}
-    </span>
-  ))
+  return schedules.map((s) => {
+    const name = s.name.split("/").at(-1)
+    return (
+      <span key={s.name} className="flex flex-wrap items-center gap-x-2">
+        {name === standing.missedSchedule ? <WarnDot /> : null}
+        {schedules.length > 1 ? <span className="wrap-anywhere">{name}</span> : null}
+        <span>
+          <ScheduleWords cron={s.cron} />
+          {s.paused ? `${t("common.sep")}${t("backups.paused")}` : null}
+          {retention ? `${t("common.sep")}${retention}` : null}
+        </span>
+      </span>
+    )
+  })
 }
+
+const WarnDot = () => <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-warn" />
+
+const placeName = (store: Database["backups"]["store"]) => store?.destination ?? store?.name
 
 function Place({ project, database }: { project: string; database: Database }) {
   const { from, known } = useKeysFrom(project, database)
   const { store, standing } = database.backups
+  const broken = standing.state === "failing" && !standing.missedSchedule
   return (
     <span className="flex min-w-0 items-center gap-2">
-      {standing.state === "failing" ? (
-        <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-warn" />
-      ) : null}
+      {broken ? <WarnDot /> : null}
       <span
         className="min-w-0 wrap-anywhere"
         translate="no"
         title={store?.destination ?? undefined}
       >
-        {known ? (from ?? store?.destination ?? store?.name) : "\u00a0"}
+        {known ? (from ?? placeName(store)) : "\u00a0"}
       </span>
     </span>
   )
@@ -499,7 +467,7 @@ function RunRow({ project, database, onOpen, run }: TabProps & { run: Schemas.Ba
     <ListRow
       tone={stalled ? "warn" : TONE[run.outcome]}
       title={title}
-      sub={<RunNote run={run} stalled={stalled} />}
+      sub={<RunNote database={database} run={run} stalled={stalled} />}
     >
       {stalled ? <RemoveBackup project={project} database={database} run={run} /> : null}
       {restorable ? (
@@ -518,7 +486,13 @@ function RunRow({ project, database, onOpen, run }: TabProps & { run: Schemas.Ba
   )
 }
 
-function RunNote({ run, stalled }: { run: Schemas.BackupRun; stalled: boolean }) {
+interface RunNoteProps {
+  database: Database
+  run: Schemas.BackupRun
+  stalled: boolean
+}
+
+function RunNote({ database, run, stalled }: RunNoteProps) {
   const t = useT()
   if (run.error)
     return isRefused(run.error) ? (
@@ -530,15 +504,19 @@ function RunNote({ run, stalled }: { run: Schemas.BackupRun; stalled: boolean })
       </>
     )
   if (stalled) return t("db.backup.stalledNote")
-  if (run.outcome === "succeeded")
-    return run.location && !run.restoreFrom ? (
+  if (run.locationUnknown)
+    return t(
+      database.engine === "postgresql" ? "dbBackups.placeUntilNext" : "dbBackups.placeUnknown",
+    )
+  if (run.outcome === "succeeded") {
+    const place = earlierPlace(database, run)
+    return place ? (
       <>
-        {t("dbBackups.elsewhere")}
-        <Said
-          message={[run.location.destination, run.location.endpoint].filter(Boolean).join(" ")}
-        />
+        {t(run.restoreFrom ? "dbBackups.earlier" : "dbBackups.elsewhere")}
+        <Said message={place} />
       </>
     ) : null
+  }
   return (
     <>
       {t(`dbBackups.outcome.${run.outcome}`)}

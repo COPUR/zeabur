@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
     reason = "a plan write carries the raw object of any kind"
 )]
 use serde_json::Value;
-use zeabur_apply::effect;
 use zeabur_apply::redact::SecretValues;
 use zeabur_apply::refusals::{already_exist, refused, refused_field};
+use zeabur_apply::{effect, waits};
 use zeabur_core::problem::{FailedWrite, Kind, Problem, ProblemAt};
 use zeabur_kube::{Cluster, ClusterError, ServedResource, WriteRequest};
 use zeabur_model::Gap;
@@ -27,9 +27,11 @@ pub(super) fn creates(request: &PlanRequest) -> bool {
         matches!(
             c,
             Change::Create { .. }
+                | Change::KeepFile { .. }
                 | Change::CopyS3Keys(_)
                 | Change::CreateBuiltService(_)
                 | Change::SetBuild(_)
+                | Change::BuildOptions(_)
                 | Change::CreateImageService(_)
         )
     })
@@ -78,7 +80,8 @@ pub(super) fn served_kind(served: &ServedResource) -> ServedKind {
     }
 }
 
-/// Sends every write of a plan as a dry run, as the person. What their rights, validation (an
+/// Sends the writes of a plan as dry runs, as the person, but for those that need an earlier one
+/// made first ([`zeabur_apply::waits`]). What their rights, validation (an
 /// object's name too), quotas and admission policies would refuse is refused now, at the object
 /// it is about. What kube-apiserver warns about goes on the object.
 ///
@@ -100,20 +103,28 @@ pub(super) async fn dry_run(
     ownership: &mut BTreeMap<String, Value>,
 ) -> Result<(), ApiError> {
     let values = secret_values(plan);
+    let waits = waits(&super::steps(project, &super::reviewed(plan)))?;
+    for (object, waits) in plan.objects.iter_mut().zip(waits) {
+        object.waits = waits;
+    }
     let mut served: Option<Vec<ServedResource>> = None;
     for i in 0..plan.objects.len() {
         let Some(object) = plan.objects.get(i) else {
             break;
         };
+        if object.waits {
+            continue;
+        }
         let read = if object.after_from_dry_run {
             Some(read(cluster, project, &object.target).await?)
         } else {
             object.raw_before.clone()
         };
-        let write = WriteRequest {
-            dry_run: true,
-            ..super::write_request(project, &object.target, &object.write)
-        };
+        let write = zeabur_apply::trial(&super::write_request(
+            project,
+            &object.target,
+            &object.write,
+        ));
         match cluster.write(&write).await {
             Ok(written) => {
                 if let Some(object) = plan.objects.get_mut(i) {
@@ -143,7 +154,7 @@ pub(super) async fn dry_run(
                         // Only the dry-run answer carries managedFields. Expand the sparse
                         // claim here so the plan need not retain an unredacted response.
                         if !ownership.is_empty()
-                            && let Write::Create { body }
+                            && let Write::Create { body, .. }
                             | Write::Apply {
                                 body,
                                 field_manager: zeabur_plan::FieldManager::Catalog,
@@ -197,7 +208,7 @@ async fn every_taken(
     let mut later = plan.objects.iter().skip(first);
     let mut taken: Vec<String> = later.next().map(name).into_iter().collect();
     for object in later {
-        if !matches!(object.write, Write::Create { .. }) {
+        if object.waits || !matches!(object.write, Write::Create { .. }) {
             continue;
         }
         let write = WriteRequest {
@@ -292,7 +303,7 @@ pub(super) fn gaps(project: &str, plan: &Plan) -> Vec<Gap> {
     };
     let mut any = false;
     for object in &plan.objects {
-        if let Write::Create { body } = &object.write
+        if let Write::Create { body, .. } = &object.write
             && object.change.is_some()
         {
             any |= snapshot.insert(body.clone()).unwrap_or(false);

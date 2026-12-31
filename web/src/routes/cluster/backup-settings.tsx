@@ -4,7 +4,7 @@ import type { ReactNode } from "react"
 
 import type { Schemas } from "@/api/client"
 import { ObjectName } from "@/components/backups"
-import { GateTip, type Gate } from "@/components/gate"
+import type { Gate } from "@/components/gate"
 import { FormDrawer } from "@/components/plan/plan-drawer"
 import { UnreadList } from "@/components/refused"
 import { Schedule } from "@/components/schedule"
@@ -20,17 +20,13 @@ import {
   mainSchedule,
   otherSchedules,
   scheduleForm,
+  scopeWords,
   scheduleSetup,
 } from "@/model/cluster-backups"
 import { BackupCoverage } from "@/routes/cluster/backup-coverage"
 import { LocationEditor, LocationView } from "@/routes/cluster/backup-location"
 import type { OnPlan } from "@/routes/cluster/backup-plan"
-import {
-  ScheduleDestination,
-  ScheduleEditor,
-  ScheduleRows,
-  useScope,
-} from "@/routes/cluster/backup-schedule"
+import { ScheduleDestination, ScheduleEditor, ScheduleRows } from "@/routes/cluster/backup-schedule"
 import { S3DestinationRows } from "@/routes/cluster/s3-destinations"
 import { Button, buttonVariants } from "@zeabur-oss/design-system/components/button"
 import { Card } from "@zeabur-oss/design-system/components/card"
@@ -103,7 +99,6 @@ function Row({
 /** When it runs, how long it keeps them and what it covers, in one line. */
 function ScheduleLine({ schedule }: { schedule: Schemas.VeleroSchedule }) {
   const t = useT()
-  const scope = useScope()
   return (
     <>
       <Schedule cron={schedule.cron} />
@@ -111,9 +106,7 @@ function ScheduleLine({ schedule }: { schedule: Schemas.VeleroSchedule }) {
         "",
         schedule.paused ? t("backups.paused") : undefined,
         schedule.keepDays ? t("dbBackups.keepsDays", schedule.keepDays) : undefined,
-        schedule.namespaces.length === 0
-          ? t("clusterBackups.settings.allProjects")
-          : scope(schedule.namespaces),
+        scopeWords(t, schedule, t("clusterBackups.settings.allProjects")),
       ]
         .filter((part) => part !== undefined)
         .join(t("common.sep"))}
@@ -166,56 +159,49 @@ function ScheduleWith({ schedule }: { schedule: Schemas.VeleroSchedule }) {
   )
 }
 
-function BackUpNow({ gate, onPlan }: Pick<SettingsProps, "gate" | "onPlan">) {
+function BackUpNow({ onPlan }: Pick<SettingsProps, "onPlan">) {
   const t = useT()
   return (
-    <GateTip gate={gate}>
-      <Button
-        size="sm"
-        variant="ghost"
-        onClick={() =>
-          onPlan({ op: "backupNow" }, t("clusterBackups.plan.now"), t("clusterBackups.now"))
-        }
-      >
-        {t("clusterBackups.now")}
-      </Button>
-    </GateTip>
+    <Button
+      size="sm"
+      variant="ghost"
+      onClick={() =>
+        onPlan({ op: "backupNow" }, t("clusterBackups.plan.now"), t("clusterBackups.now"))
+      }
+    >
+      {t("clusterBackups.now")}
+    </Button>
   )
 }
 
 function ScheduleActions({ data, gate, onEdit, onPlan, runNow }: SettingsProps) {
   const t = useT()
   const schedule = mainSchedule(data)
+  if (!gate.open) return null
   if (!schedule) {
     if (locationSetup(data) === "none" || scheduleSetup(data) !== "none") return null
     return (
-      <GateTip gate={gate}>
-        <Button size="sm" variant="secondary" onClick={() => onEdit("schedule")}>
-          {t("clusterBackups.step.addSchedule")}
-        </Button>
-      </GateTip>
+      <Button size="sm" variant="secondary" onClick={() => onEdit("schedule")}>
+        {t("clusterBackups.step.addSchedule")}
+      </Button>
     )
   }
   const action = schedule.paused ? "resume" : "pause"
   return (
     <>
-      {runNow ? <BackUpNow gate={gate} onPlan={onPlan} /> : null}
-      <GateTip gate={gate}>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() =>
-            onPlan({ op: "pause", paused: !schedule.paused }, t(`clusterBackups.plan.${action}`))
-          }
-        >
-          {t(`clusterBackups.${action}`)}
-        </Button>
-      </GateTip>
-      <GateTip gate={gate}>
-        <Button size="sm" variant="secondary" onClick={() => onEdit("schedule")}>
-          {t("clusterBackups.edit")}
-        </Button>
-      </GateTip>
+      {runNow ? <BackUpNow onPlan={onPlan} /> : null}
+      <Button
+        size="sm"
+        variant="ghost"
+        onClick={() =>
+          onPlan({ op: "pause", paused: !schedule.paused }, t(`clusterBackups.plan.${action}`))
+        }
+      >
+        {t(`clusterBackups.${action}`)}
+      </Button>
+      <Button size="sm" variant="secondary" onClick={() => onEdit("schedule")}>
+        {t("clusterBackups.edit")}
+      </Button>
     </>
   )
 }
@@ -292,59 +278,56 @@ function LocationRows({ data, gate, onEdit }: SettingsProps) {
           key={l.name}
           data={data}
           location={l}
-          gate={gate}
-          onEdit={l.name === main?.name ? () => onEdit("location") : undefined}
+          onEdit={gate.open && l.name === main?.name ? () => onEdit("location") : undefined}
         />
       ))}
       {locationSetup(data) === "none" ? (
         <Row title={t("clusterBackups.location")} sub={t("clusterBackups.needLocation")}>
-          <GateTip gate={gate}>
+          {gate.open ? (
             <Button size="sm" variant="secondary" onClick={() => onEdit("location")}>
               {t("clusterBackups.step.addLocation")}
             </Button>
-          </GateTip>
+          ) : null}
         </Row>
       ) : null}
     </>
   )
 }
 
-/** Why it fails, else where it is. */
-function locationState(
-  location: Schemas.VeleroLocation,
-  badge?: { health: string; label: string },
-) {
+/** The storage address when the location could be read. */
+function locationState(location: Schemas.VeleroLocation) {
   if (location.error) return reasonOf(location.error)
-  if (badge && badge.health !== "ok") return badge.label
   return location.prefix ? `${location.bucket}/${location.prefix}` : location.bucket
 }
 
 function LocationRow({
   data,
   location,
-  gate,
   onEdit,
 }: {
   data: Data
   location: Schemas.VeleroLocation
-  gate: Gate
   onEdit: (() => void) | undefined
 }) {
   const t = useT()
   const badge = location.error ? undefined : locationBadge(t, location)
-  const state = locationState(location, badge)
+  const state = locationState(location)
   return (
     <Row
       lead={<StatusDot health={badge?.health ?? "fail"} />}
       title={<span translate="no">{locationName(data, location)}</span>}
-      sub={[t("clusterBackups.location"), state].filter(Boolean).join(t("common.sep"))}
+      sub={[
+        t("clusterBackups.location"),
+        state,
+        badge && badge.health !== "ok" ? badge.label : undefined,
+      ]
+        .filter(Boolean)
+        .join(t("common.sep"))}
     >
       {onEdit ? (
-        <GateTip gate={gate}>
-          <Button size="sm" variant="secondary" onClick={onEdit}>
-            {t("clusterBackups.edit")}
-          </Button>
-        </GateTip>
+        <Button size="sm" variant="secondary" onClick={onEdit}>
+          {t("clusterBackups.edit")}
+        </Button>
       ) : null}
     </Row>
   )

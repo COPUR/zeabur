@@ -23,6 +23,7 @@ import { route as clusterSettings } from "@/routes/cluster/settings.route"
 import { route as database } from "@/routes/database/page.route"
 import { route as home } from "@/routes/home.route"
 import { route as apiTokens } from "@/routes/api-tokens.route"
+import { route as connectedApps } from "@/routes/connected-apps.route"
 import { route as members } from "@/routes/members.route"
 import { route as objectStorage } from "@/routes/object-storage/page.route"
 import { route as problem } from "@/routes/problem.route"
@@ -33,7 +34,7 @@ import { route as changes } from "@/routes/project/changes.route"
 import { route as suggestions } from "@/routes/project/suggestions.route"
 import { route as data } from "@/routes/project/data-page.route"
 import { route as createTemplate } from "@/routes/project/create-template.route"
-import { route as objects } from "@/routes/project/objects.route"
+import { route as objects } from "@/routes/objects/page.route"
 import { route as project } from "@/routes/project/page.route"
 import { route as projectMembers } from "@/routes/project/members.route"
 import { route as projectSettings } from "@/routes/project/settings.route"
@@ -96,6 +97,8 @@ import { route as settings } from "@/routes/settings.route"
 //                                              links, reset, remove
 //   /members/tokens                            the API tokens of scripts and CI: create, renew,
 //                                              access, delete
+//   /members/apps                              the apps members sign in to: connect, edit,
+//                                              replace the secret, disconnect
 //   /problems/$kind                            what one kind of problem means, and what to do
 //
 
@@ -134,6 +137,7 @@ export const router = createRouter({
     account,
     members,
     apiTokens,
+    connectedApps,
     problem,
   ]),
   defaultPreload: "intent",

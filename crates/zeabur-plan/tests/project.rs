@@ -10,6 +10,7 @@
 
 #[cfg(test)]
 mod tests {
+    use json_patch::PatchOperation;
     use serde_json::{Value, json};
     use zeabur_graph::Snapshot;
     use zeabur_model::{GapRule, ProjectIcon, WorkloadKind, WorkloadRef};
@@ -47,7 +48,7 @@ mod tests {
         let snapshot = Snapshot::default();
         plan(
             Input {
-                reads: Reads {
+                reads: &Reads {
                     namespace,
                     ..Reads::default()
                 },
@@ -62,7 +63,7 @@ mod tests {
     }
 
     /// The one patch of the plan, applied to `stored`, and its operations.
-    fn applied(plan: &Plan, stored: &Value) -> (Value, Vec<Value>) {
+    fn applied(plan: &Plan, stored: &Value) -> (Value, Vec<PatchOperation>) {
         assert_eq!(plan.objects.len(), 1);
         let object = &plan.objects[0];
         assert_eq!(
@@ -78,7 +79,7 @@ mod tests {
         };
         assert_eq!(
             operations[0],
-            json!({"op": "test", "path": "/metadata/resourceVersion", "value": "7"})
+            zeabur_plan::json::test("/metadata/resourceVersion", json!("7"))
         );
         (apply_patch(stored, operations).unwrap(), operations.clone())
     }
@@ -113,8 +114,11 @@ mod tests {
         assert_eq!(
             operations[1..],
             [
-                json!({"op": "add", "path": "/metadata/labels/zeabur.com~1project",
-                    "value": "true"})
+                zeabur_plan::json::test(
+                    "/metadata/labels",
+                    json!(stored.pointer("/metadata/labels"))
+                ),
+                zeabur_plan::json::add("/metadata/labels/zeabur.com~1project", json!("true"))
             ]
         );
         assert_eq!(plan.impact, []);
@@ -159,8 +163,7 @@ mod tests {
         let (after, operations) = applied(&plan, &stored);
         only(&stored, &after, "labels", LABEL, None);
         // The value removed is tested first.
-        assert_eq!(operations[1]["op"], "test");
-        assert_eq!(operations[1]["value"], "true");
+        assert!(matches!(&operations[1], PatchOperation::Test(op) if op.value == "true"));
         // A patch planned against an older Namespace does not apply to a newer one.
         let mut newer = stored;
         newer["metadata"]["resourceVersion"] = json!("8");
@@ -347,9 +350,10 @@ mod tests {
             "zeabur.com/display-name",
             Some("Store"),
         );
-        assert!(operations.contains(
-            &json!({"op": "test", "path": "/metadata/annotations/zeabur.com~1display-name", "value": "Shop"})
-        ));
+        assert!(operations.contains(&zeabur_plan::json::test(
+            "/metadata/annotations/zeabur.com~1display-name",
+            json!("Shop")
+        )));
         let plan = planned(Some(&stored), vec![details(Some("Shop"), None, None)]).unwrap();
         let (after, _) = applied(&plan, &stored);
         only(&stored, &after, "annotations", "zeabur.com/icon", None);
@@ -413,10 +417,10 @@ mod tests {
         );
         assert_eq!(changed["metadata"]["annotations"]["owner"], "web-team");
         assert!(changed["metadata"]["annotations"]["builder.zeabur.com/build-cpu"].is_null());
-        assert!(operations.contains(&json!({
-            "op": "test", "path": "/metadata/annotations/builder.zeabur.com~1build-memory",
-            "value": "2Gi"
-        })));
+        assert!(operations.contains(&zeabur_plan::json::test(
+            "/metadata/annotations/builder.zeabur.com~1build-memory",
+            json!("2Gi")
+        )));
 
         let plan = planned(Some(&with_limits), vec![limits(None, None)]).unwrap();
         let (cleared, _) = applied(&plan, &with_limits);
@@ -448,7 +452,7 @@ mod tests {
         let snapshot = Snapshot::default();
         plan(
             Input {
-                reads: Reads {
+                reads: &Reads {
                     namespace: Some(namespace),
                     ..Reads::default()
                 },
@@ -527,7 +531,7 @@ mod tests {
             changes: vec![change],
         };
         let input = Input {
-            reads: Reads {
+            reads: &Reads {
                 namespace: Some(&stored),
                 ..Reads::default()
             },
@@ -543,9 +547,9 @@ mod tests {
         assert!(after["metadata"]["labels"].get(LABEL).is_none());
 
         let named = Input {
-            reads: Reads {
+            reads: &Reads {
                 namespace: Some(&after),
-                ..input.reads
+                ..*input.reads
             },
             ..input
         };
@@ -566,9 +570,9 @@ mod tests {
         );
         let zeaburs = shop(true);
         let theirs = Input {
-            reads: Reads {
+            reads: &Reads {
                 namespace: Some(&zeaburs),
-                ..input.reads
+                ..*input.reads
             },
             ..input
         };
@@ -595,7 +599,7 @@ mod tests {
         };
         plan(
             Input {
-                reads: Reads {
+                reads: &Reads {
                     namespace: existing,
                     ..Reads::default()
                 },
@@ -618,14 +622,17 @@ mod tests {
             .find(|o| o.target.plural == "serviceaccounts")
             .expect("a ServiceAccount");
         assert_eq!(account.target.name, "default");
-        let Write::Create { body } = &account.write else {
-            panic!("the account is created");
+        let Write::Apply {
+            uid: None, body, ..
+        } = &account.write
+        else {
+            panic!("the account is applied, made by Kubernetes or not");
         };
         assert_eq!(body["automountServiceAccountToken"], false);
         let object = &plan.objects[0];
         assert_eq!(object.target.plural, "namespaces");
         assert!(!object.target.namespaced());
-        let Write::Create { body } = &object.write else {
+        let Write::Create { body, .. } = &object.write else {
             panic!("a new Namespace is created");
         };
         assert_eq!(
@@ -643,7 +650,7 @@ mod tests {
         );
         assert_eq!(object.target.plural, "namespaces");
         let unnamed = create("my-app", None, Some(" ")).unwrap();
-        let Write::Create { body } = &unnamed.objects[0].write else {
+        let Write::Create { body, .. } = &unnamed.objects[0].write else {
             panic!("a new Namespace is created");
         };
         assert!(body["metadata"].get("annotations").is_none(), "{body}");
@@ -670,7 +677,7 @@ mod tests {
             }];
             plan(
                 Input {
-                    reads: Reads {
+                    reads: &Reads {
                         objects: &reads,
                         ..Reads::default()
                     },
@@ -733,7 +740,7 @@ mod tests {
             .iter()
             .find(|o| o.target.plural == "networkpolicies")
             .expect("a NetworkPolicy");
-        let Write::Create { body } = &policy.write else {
+        let Write::Create { body, .. } = &policy.write else {
             panic!("the policy is created");
         };
         assert_eq!(
