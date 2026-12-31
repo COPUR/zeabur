@@ -31,6 +31,7 @@ pub(super) fn creates(request: &PlanRequest) -> bool {
                 | Change::CopyS3Keys(_)
                 | Change::CreateBuiltService(_)
                 | Change::SetBuild(_)
+                | Change::BuildOptions(_)
                 | Change::CreateImageService(_)
         )
     })
@@ -119,10 +120,11 @@ pub(super) async fn dry_run(
         } else {
             object.raw_before.clone()
         };
-        let write = WriteRequest {
-            dry_run: true,
-            ..super::write_request(project, &object.target, &object.write)
-        };
+        let write = zeabur_apply::trial(&super::write_request(
+            project,
+            &object.target,
+            &object.write,
+        ));
         match cluster.write(&write).await {
             Ok(written) => {
                 if let Some(object) = plan.objects.get_mut(i) {
