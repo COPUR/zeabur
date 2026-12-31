@@ -1,21 +1,21 @@
+**Türkçe** · [English](README.en.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/cover-en-dark.avif">
-  <img alt="Zeabur OSS: let AI deploy, no DevOps team required. Below, the dashboard lists a service's deployments, each with a button to roll back to it." src="docs/images/cover-en-light.avif">
+  <img alt="Zeabur OSS: dağıtımı yapay zekâya bırakın, DevOps ekibine gerek kalmasın. Alt kısımda, panel bir servisin dağıtımlarını listeliyor ve her dağıtım için o sürüme geri dönme düğmesi gösteriyor." src="docs/images/cover-en-light.avif">
 </picture>
-
-**English** · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md)
 
 # Zeabur OSS
 
-**Let AI deploy. No DevOps team required.** Deploy to your own server with Claude Code or Codex,
-and see every change in the Zeabur OSS dashboard. When a service fails, the dashboard shows the
-cause and the fix, and you can roll back to an earlier deployment. Start with one server, no
-Kubernetes experience needed.
+**Dağıtımı yapay zekâya bırakın. DevOps ekibine gerek kalmasın.** Claude Code veya Codex ile kendi
+sunucunuza dağıtım yapın ve her değişikliği Zeabur OSS panelinde görün. Bir servis hata verdiğinde
+panel, sorunun nedenini ve çözümünü gösterir; daha önceki bir dağıtıma geri dönebilirsiniz. Tek bir
+sunucuyla başlayın, Kubernetes deneyimi gerekmez.
 
-## Install with AI
+## Yapay zekâ ile kurulum
 
-Paste this prompt into Claude Code or Codex. It shows the install plan first and waits for your
-approval.
+Aşağıdaki istemi (prompt) Claude Code veya Codex'e yapıştırın. Yapay zekâ önce kurulum planını gösterir
+ve onayınızı bekler.
 
 ```text
 Read https://oss.zeabur.com/prompts/vps-cluster.md and install Zeabur OSS on my server.
@@ -23,75 +23,75 @@ If I don't have a server yet, follow https://oss.zeabur.com/prompts/create-hosts
 Before each change, tell me what you will do and wait for my OK. Give me the link that creates the admin account, and don't open it yourself.
 ```
 
-[Let an agent install for you](https://oss.zeabur.com/docs/zeabur/install/agent/) says what the agent
-does and what stays with you.
+[Kurulumu bir ajan yapsın](https://oss.zeabur.com/docs/zeabur/install/agent/) sayfası, ajanın neler
+yaptığını ve hangi işlemlerin size kaldığını açıklar.
 
-## Install it yourself
+## Kendiniz kurun
 
-- On a new Linux server: [Install with Zeatend](https://oss.zeabur.com/docs/zeabur/install/one-command/)
-- On a Kubernetes cluster you already run: [Install Zeabur OSS in an existing cluster](https://oss.zeabur.com/docs/zeabur/install/existing-cluster/)
-- On your own computer, with nothing to install in the cluster: [Zeabur Desktop](https://oss.zeabur.com/docs/zeabur/install/desktop/)
+- Yeni bir Linux sunucuda: [Zeatend ile kurulum](https://oss.zeabur.com/docs/zeabur/install/one-command/)
+- Hâlihazırda çalıştırdığınız bir Kubernetes kümesinde: [Zeabur OSS'i mevcut bir kümeye kurun](https://oss.zeabur.com/docs/zeabur/install/existing-cluster/)
+- Kümeye hiçbir şey kurmadan, kendi bilgisayarınızda: [Zeabur Desktop](https://oss.zeabur.com/docs/zeabur/install/desktop/)
 
-The server is yours: you pay its provider directly, and you or your team upgrade it and back up
-your data. Zeabur OSS runs on Kubernetes, open-source software that runs containers on one or more
-servers, and Zeatend sets it up on a new server.
+Sunucu sizindir: ücretini doğrudan sağlayıcısına ödersiniz; sunucuyu siz veya ekibiniz günceller ve
+verilerinizi yedekler. Zeabur OSS, bir veya daha fazla sunucuda konteyner çalıştıran açık kaynaklı bir
+yazılım olan Kubernetes üzerinde çalışır; Zeatend, Kubernetes'i yeni bir sunucuda kurar.
 
-## What it does
+## Neler yapar
 
-**Deploy**
+**Dağıtım**
 
-- **From where your code is.** [Push to GitHub](https://oss.zeabur.com/docs/zeabur/deploy/git/), import [Docker Compose](https://oss.zeabur.com/docs/zeabur/deploy/compose/), run an [image](https://oss.zeabur.com/docs/zeabur/deploy/image/), or [upload a folder](https://oss.zeabur.com/docs/zeabur/deploy/upload/).
-- **Apps and databases.** Deploy apps such as n8n from a [template](https://oss.zeabur.com/docs/zeabur/deploy/templates/), and create [databases](https://oss.zeabur.com/docs/zeabur/deploy/databases/) such as PostgreSQL and MySQL.
-- **Domains with HTTPS.** Add a [domain](https://oss.zeabur.com/docs/zeabur/configure/domains/), and Zeabur OSS issues and renews its certificate.
+- **Kodunuz nerede olursa olsun.** [GitHub'a gönderin](https://oss.zeabur.com/docs/zeabur/deploy/git/), [Docker Compose](https://oss.zeabur.com/docs/zeabur/deploy/compose/) içe aktarın, bir [imaj](https://oss.zeabur.com/docs/zeabur/deploy/image/) çalıştırın veya [bir klasör yükleyin](https://oss.zeabur.com/docs/zeabur/deploy/upload/).
+- **Uygulamalar ve veritabanları.** n8n gibi uygulamaları bir [şablondan](https://oss.zeabur.com/docs/zeabur/deploy/templates/) dağıtın; PostgreSQL ve MySQL gibi [veritabanları](https://oss.zeabur.com/docs/zeabur/deploy/databases/) oluşturun.
+- **HTTPS destekli alan adları.** Bir [alan adı](https://oss.zeabur.com/docs/zeabur/configure/domains/) ekleyin; Zeabur OSS bu alan adının sertifikasını oluşturur ve yeniler.
 
-**Operate**
+**İşletim**
 
-- **See why a service failed.** Its page says [what went wrong and how to fix it](https://oss.zeabur.com/docs/zeabur/cluster/diagnosis/). Copy the diagnosis into an AI chat to ask more.
-- **Look closer.** Read [logs and open a terminal](https://oss.zeabur.com/docs/zeabur/configure/logs-terminal/) in the browser, and compare CPU and memory use with their limits.
-- **Work as a team.** [Invite members](https://oss.zeabur.com/docs/zeabur/cluster/members/) by link, and choose what each person can do in each project.
+- **Bir servisin neden hata verdiğini görün.** Servisin sayfası, [sorunun ne olduğunu ve nasıl düzeltileceğini](https://oss.zeabur.com/docs/zeabur/cluster/diagnosis/) açıklar. Daha fazla soru sormak için tanı bilgisini bir yapay zekâ sohbetine kopyalayın.
+- **Daha yakından inceleyin.** [Günlükleri tarayıcıda okuyun ve bir terminal açın](https://oss.zeabur.com/docs/zeabur/configure/logs-terminal/); CPU ve bellek kullanımını belirlenen sınırlarla karşılaştırın.
+- **Ekip olarak çalışın.** [Üyeleri bağlantı yoluyla davet edin](https://oss.zeabur.com/docs/zeabur/cluster/members/) ve her kişinin her projede neler yapabileceğini belirleyin.
 
-**Recover**
+**Kurtarma**
 
-- **Roll back a bad release.** Pick an [earlier deployment](https://oss.zeabur.com/docs/zeabur/configure/restart-rollback/), and see what changes before you apply it.
-- **Restore your data.** [Back up databases and files](https://oss.zeabur.com/docs/zeabur/cluster/backups/) to S3 on a schedule.
-- **Survive a failed server.** With [three servers in one cluster](https://oss.zeabur.com/docs/zeabur/cluster/nodes/), a service that keeps no data on the failed server's disk moves to the other two.
+- **Hatalı bir sürümü geri alın.** [Önceki bir dağıtımı](https://oss.zeabur.com/docs/zeabur/configure/restart-rollback/) seçin ve uygulamadan önce nelerin değişeceğini görün.
+- **Verilerinizi geri yükleyin.** [Veritabanlarını ve dosyaları](https://oss.zeabur.com/docs/zeabur/cluster/backups/) belirli aralıklarla S3'e yedekleyin.
+- **Bir sunucu arızalansa da çalışmaya devam edin.** [Tek kümede üç sunucu](https://oss.zeabur.com/docs/zeabur/cluster/nodes/) kullandığınızda, arızalanan sunucunun diskinde veri tutmayan bir servis diğer iki sunucuya taşınır.
 
 <table>
 <tr>
-<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-home-dark.avif"><img src="docs/images/readme-home-light.avif" alt="Home: what needs your attention across the cluster, grouped by where each problem comes from"></picture><br><b>What needs your attention</b>, across every project, grouped by where each problem comes from.</td>
-<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-project-dark.avif"><img src="docs/images/readme-project-light.avif" alt="A project as a map of its services, databases and the connections between them"></picture><br><b>One page per project</b>: a map or a list, with what needs attention and what changed recently.</td>
+<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-home-dark.avif"><img src="docs/images/readme-home-light.avif" alt="Ana sayfa: küme genelinde ilgilenmeniz gereken sorunlar, kaynaklarına göre gruplandırılmış"></picture><br><b>İlgilenmeniz gerekenler</b>, tüm projeler genelinde, her sorunun kaynağına göre gruplandırılmış olarak gösterilir.</td>
+<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-project-dark.avif"><img src="docs/images/readme-project-light.avif" alt="Servislerini, veritabanlarını ve aralarındaki bağlantıları gösteren bir harita olarak proje"></picture><br><b>Her proje için tek sayfa</b>: ilgilenilmesi gerekenleri ve son değişiklikleri gösteren bir harita veya liste.</td>
 </tr>
 <tr>
-<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-diagnosis-dark.avif"><img src="docs/images/readme-diagnosis-light.avif" alt="A service that keeps crashing: why, in plain words, and what to do"></picture><br><b>Diagnoses in plain words</b>, with what to do and the evidence.</td>
-<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-rollout-dark.avif"><img src="docs/images/readme-rollout-light.avif" alt="A service rolling out, with its usage and a domain that the browser can't reach"></picture><br><b>Updates, usage, and domains</b>: how far an update has gone, CPU and memory against the limits, and whether each domain opens.</td>
+<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-diagnosis-dark.avif"><img src="docs/images/readme-diagnosis-light.avif" alt="Sürekli çöken bir servis: sade bir dille nedeni ve yapılması gerekenler"></picture><br><b>Sade bir dille tanılar</b>; yapılması gerekenler ve kanıtlarla birlikte.</td>
+<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-rollout-dark.avif"><img src="docs/images/readme-rollout-light.avif" alt="Güncellenmekte olan bir servis, kaynak kullanımı ve tarayıcıdan erişilemeyen bir alan adı"></picture><br><b>Güncellemeler, kullanım ve alan adları</b>: güncellemenin ilerlemesi, sınırlara göre CPU ve bellek kullanımı ve her alan adının açılıp açılmadığı.</td>
 </tr>
 <tr>
-<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-database-dark.avif"><img src="docs/images/readme-database-light.avif" alt="A PostgreSQL database: its state, private address, password, backups, space used and recent history"></picture><br><b>Databases</b> with their connection details, and a warning when no standby would take over.</td>
-<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-cluster-dark.avif"><img src="docs/images/readme-cluster-light.avif" alt="The cluster: an end-of-life Kubernetes version and nodes running out of memory and disk"></picture><br><b>The cluster</b>: Kubernetes support dates, servers low on memory or disk, backups, notifications, and components.</td>
+<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-database-dark.avif"><img src="docs/images/readme-database-light.avif" alt="Bir PostgreSQL veritabanı: durumu, özel adresi, parolası, yedekleri, kullanılan alanı ve yakın geçmişi"></picture><br><b>Veritabanları</b> ve bağlantı bilgileri; devreye girecek bir yedek veritabanı olmadığında da bir uyarı.</td>
+<td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/readme-cluster-dark.avif"><img src="docs/images/readme-cluster-light.avif" alt="Küme: destek süresi sona ermiş bir Kubernetes sürümü ile belleği ve diski tükenmek üzere olan düğümler"></picture><br><b>Küme</b>: Kubernetes destek tarihleri, belleği veya diski azalan sunucular, yedeklemeler, bildirimler ve bileşenler.</td>
 </tr>
 </table>
 
-<sub>Screenshots of the built-in demo data (`cargo run -p zeabur-api --example demo`), taken by `scripts/docs-shots.sh readme`.</sub>
+<sub>Yerleşik demo verilerinin (`cargo run -p zeabur-api --example demo`) `scripts/docs-shots.sh readme` ile alınmış ekran görüntüleri.</sub>
 
-## More ways to use it
+## Diğer kullanım yolları
 
-`zeaburctl ui` opens Zeabur OSS in your browser with your kubeconfig, the file `kubectl` uses to
-reach a cluster. See [zeaburctl](https://oss.zeabur.com/docs/zeabur/reference/zeaburctl/).
+`zeaburctl ui`, Zeabur OSS'i `kubectl` aracının bir kümeye erişmek için kullandığı kubeconfig
+dosyasıyla tarayıcınızda açar. Bkz. [zeaburctl](https://oss.zeabur.com/docs/zeabur/reference/zeaburctl/).
 
-To let a coding agent use a Zeabur OSS you already have, add the `zeabur-oss` skill, the only skill
-this repository has:
+Bir kodlama ajanının mevcut Zeabur OSS kurulumunuzu kullanmasını sağlamak için, bu depodaki tek
+beceri (skill) olan `zeabur-oss` becerisini ekleyin:
 
 ```sh
 npx skills add zeabur-oss/zeabur
 ```
 
-[Releases](https://oss.zeabur.com/docs/zeabur/reference/releases/) lists what a release contains
-and how to verify it.
+[Sürümler](https://oss.zeabur.com/docs/zeabur/reference/releases/) sayfası, bir sürümün içeriğini ve
+bu içeriğin nasıl doğrulanacağını açıklar.
 
-## Build from source
+## Kaynak koddan derleme
 
-These commands download the source, enter the [Nix](https://nixos.org) dev shell, which has every
-tool, and build and start Zeabur OSS:
+Aşağıdaki komutlar kaynak kodu indirir, gerekli tüm araçları içeren [Nix](https://nixos.org)
+geliştirme ortamına girer, ardından Zeabur OSS'i derler ve başlatır:
 
 ```sh
 git clone https://github.com/zeabur-oss/zeabur && cd zeabur
@@ -101,34 +101,35 @@ ZEABUR_UI_DIST="$PWD/web/dist" cargo build --release --locked -p zeaburctl
 ./target/release/zeaburctl ui                  # --context <name> for another context
 ```
 
-`zeaburctl ui` listens on a random loopback port, opens the browser, and makes every request
-with your current kubeconfig context.
+`zeaburctl ui`, geri döngü (loopback) arayüzünde rastgele bir bağlantı noktasını dinler, tarayıcıyı
+açar ve tüm istekleri mevcut kubeconfig bağlamınızla gönderir.
 
-## Contributing
+## Katkıda bulunma
 
-- [Contributing](CONTRIBUTING.md): environment, checks, dependency policy, tests.
-- [Developer docs](docs/internal/): crates, testing, wording, releasing.
-- [`docs/`](docs/) holds the sources of the documentation, which are published to [oss.zeabur.com](https://oss.zeabur.com/docs/zeabur/).
+- [Katkıda bulunma](CONTRIBUTING.md): ortam, kontroller, bağımlılık politikası, testler.
+- [Geliştirici belgeleri](docs/internal/): crate'ler, testler, dil ve anlatım, sürüm yayımlama.
+- [`docs/`](docs/) dizini, [oss.zeabur.com](https://oss.zeabur.com/docs/zeabur/) adresinde yayımlanan belgelerin kaynaklarını içerir.
 
-## License and credits
+## Lisans ve teşekkürler
 
-Apache-2.0. Contributions are accepted under the [Developer Certificate of Origin](DCO).
+Apache-2.0. Katkılar [Developer Certificate of Origin](DCO) kapsamında kabul edilir.
 
-Third-party content in this repository:
+Bu depodaki üçüncü taraf içerikler:
 
-- [Zeabur Catalog](https://github.com/zeabur-oss/catalog), embedded from its release bundle at the
-  commit in `flake.lock` (Apache-2.0).
-- Kubernetes' release schedule in `crates/zeabur-catalog/src/versions.rs`, from
-  [kubernetes/website](https://github.com/kubernetes/website) `data/releases` (CC BY 4.0, The
-  Kubernetes Authors).
-- Rendered manifests of upstream Helm charts in `fixtures/charts`, and the CRDs of some of them
-  in `fixtures/crds`, test input only, each under its chart's license (Apache-2.0 or MIT; listed
-  in `fixtures/charts/README.md` and `fixtures/crds/README.md`).
+- [Zeabur Catalog](https://github.com/zeabur-oss/catalog); `flake.lock` dosyasında belirtilen
+  commit'e ait sürüm paketinden alınarak gömülmüştür (Apache-2.0).
+- `crates/zeabur-catalog/src/versions.rs` içindeki Kubernetes sürüm takvimi;
+  [kubernetes/website](https://github.com/kubernetes/website) deposundaki `data/releases`
+  dizininden alınmıştır (CC BY 4.0, The Kubernetes Authors).
+- `fixtures/charts` içindeki üst kaynak Helm chart'larının işlenmiş manifest dosyaları ve bunların
+  bazılarına ait, `fixtures/crds` içindeki CRD'ler; yalnızca test girdisi olarak kullanılır ve her biri
+  ilgili chart'ın lisansına tabidir (Apache-2.0 veya MIT; `fixtures/charts/README.md` ve
+  `fixtures/crds/README.md` dosyalarında listelenmiştir).
 
-The web interface is built with [@zeabur-oss/design-system](https://github.com/zeabur-oss/design-system)
-(Apache-2.0), which contains shadcn/ui's components, theme and base styles (MIT), the Inter and
-JetBrains Mono fonts (SIL Open Font License 1.1) and the Zeabur logo; its README lists their
-notices. The built interface, embedded in the binary and the image, includes those fonts and
-the logo.
+Web arayüzü [@zeabur-oss/design-system](https://github.com/zeabur-oss/design-system) (Apache-2.0) ile
+oluşturulmuştur. Bu paket, shadcn/ui bileşenlerini, temasını ve temel stillerini (MIT), Inter ve
+JetBrains Mono yazı tiplerini (SIL Open Font License 1.1) ve Zeabur logosunu içerir; bunların
+bildirimleri paketin README dosyasında listelenir. İkili dosyaya ve imaja gömülen derlenmiş arayüz,
+bu yazı tiplerini ve logoyu içerir.
 
-The container image includes Mozilla's CA certificate bundle as packaged by nixpkgs (MPL-2.0).
+Konteyner imajı, nixpkgs tarafından paketlenen Mozilla CA sertifika paketini içerir (MPL-2.0).
